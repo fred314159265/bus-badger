@@ -18,8 +18,8 @@ import {
 import {
   buildChannelGlitchIndex,
   computeMaxFrameDuration,
-  computePointEventBadgeSpan,
   isPointEventFrame,
+  layoutPointEventMarker,
   visibleFrameIndexRange,
   visibleGlitchIndexRange,
 } from "../utils/rangeIndex";
@@ -1111,9 +1111,11 @@ export function WaveformViewport({
         const midY = pillTop + pillH / 2;
         const chm = Math.min(5, pillH * 0.35);
 
-        // Two-pass / coalesced draw: render standard span pills first, then point-event
-        // badges (I2C S / Sr / P) cleanly on top so 1-sample markers are always unmistakable.
-        const pointEvents: DecodedFrame[] = [];
+        // Two-pass / coalesced draw: render standard span pills first while recording their
+        // pixel bounds, then lay out point-event markers (I2C S / Sr / P) with 3-tier zoom LOD:
+        // full non-overlapping badge -> slim color-coded bar -> hidden when zoomed out.
+        const spanPills: { x1: number; x2: number; width: number }[] = [];
+        const pointEvents: { frame: DecodedFrame; prevPillIdx: number; nextPillIdx: number }[] = [];
         let lastDenseNormalPx = -10;
         let lastDenseAlertPx = -10;
 
@@ -1125,12 +1127,20 @@ export function WaveformViewport({
           }
 
           if (isPointEventFrame(f)) {
-            pointEvents.push(f);
+            pointEvents.push({
+              frame: f,
+              prevPillIdx: spanPills.length - 1,
+              nextPillIdx: spanPills.length,
+            });
             continue;
           }
 
-          const x1 = Math.max(-2, sampleToX(f.startSample));
-          const x2 = Math.min(canvasWidth + 2, sampleToX(f.endSample));
+          const rawX1 = sampleToX(f.startSample);
+          const rawX2 = sampleToX(f.endSample);
+          spanPills.push({ x1: rawX1, x2: rawX2, width: Math.max(0, rawX2 - rawX1) });
+
+          const x1 = Math.max(-2, rawX1);
+          const x2 = Math.min(canvasWidth + 2, rawX2);
           const pw = x2 - x1;
           if (pw < 1.5) {
             // Pixel-coalesce ultra-dense zoomed-out frames so 50k+ frames render at 60fps
@@ -1221,17 +1231,47 @@ export function WaveformViewport({
           }
         }
 
-        // Draw point-event badges (I2C START `S`, REPEATED START `Sr`, STOP `P`)
-        // with semantic color coding and guaranteed readable badge width when not densely packed.
+        // Draw point-event markers (I2C START `S`, REPEATED START `Sr`, STOP `P`)
+        // using 3-tier LOD: full non-overlapping badge -> slim color-coded bar -> hidden.
         if (pointEvents.length > 0) {
-          let lastBadgeRight = -Infinity;
-          let lastTickPx = -10;
+          let lastMarkerRightX = -Infinity;
           ctx.font = "700 10px 'JetBrains Mono', monospace";
 
           for (let pi = 0; pi < pointEvents.length; pi++) {
-            const f = pointEvents[pi];
+            const { frame: f, prevPillIdx, nextPillIdx } = pointEvents[pi];
             const centerX = sampleToX((f.startSample + f.endSample) * 0.5);
-            if (centerX < -16 || centerX > canvasWidth + 16) continue;
+            if (centerX < -18 || centerX > canvasWidth + 18) continue;
+
+            const prevPill = prevPillIdx >= 0 ? spanPills[prevPillIdx] : null;
+            const nextPill = nextPillIdx < spanPills.length ? spanPills[nextPillIdx] : null;
+            const adjWidths: number[] = [];
+            if (prevPill) adjWidths.push(prevPill.width);
+            if (nextPill) adjWidths.push(nextPill.width);
+            // Prefer the tighter adjacent pill width so badges scale cleanly with the nearest byte pill
+            const adjacentPillWidthPx = adjWidths.length > 0 ? Math.min(...adjWidths) : null;
+
+            const nextCenterX =
+              pi + 1 < pointEvents.length
+                ? sampleToX(
+                    (pointEvents[pi + 1].frame.startSample + pointEvents[pi + 1].frame.endSample) *
+                      0.5
+                  )
+                : Infinity;
+
+            const isSelected = f.id === selectedFrameId;
+            const layout = layoutPointEventMarker({
+              centerX,
+              label: f.label,
+              frameType: f.frameType,
+              prevPillRightX: prevPill ? prevPill.x2 : null,
+              nextPillLeftX: nextPill ? nextPill.x1 : null,
+              adjacentPillWidthPx,
+              lastMarkerRightX,
+              nextEventCenterX: nextCenterX,
+              isSelected,
+            });
+
+            if (layout.mode === "hidden") continue;
 
             const isStop = f.frameType === "stop";
             const isRepStart = f.frameType === "repeated_start";
@@ -1246,27 +1286,24 @@ export function WaveformViewport({
                 ? theme === "dark" ? "#0e2b3d" : "#e0f2fe"
                 : theme === "dark" ? "#0d2f29" : "#d1fae5";
 
-            const nextCenterX =
-              pi + 1 < pointEvents.length
-                ? sampleToX((pointEvents[pi + 1].startSample + pointEvents[pi + 1].endSample) * 0.5)
-                : Infinity;
-            const badge = computePointEventBadgeSpan(centerX, f.label);
-
-            // If zoomed out so tightly that consecutive S/Sr/P events are < 16px apart,
-            // fall back to a crisp colored tick so zoomed-out views never smear.
-            if (badge.x1 < lastBadgeRight + 2 || nextCenterX - centerX < 16) {
-              const pxCol = Math.floor(centerX);
-              if (pxCol - lastTickPx >= 2) {
-                lastTickPx = pxCol;
-                ctx.fillStyle = strokeCol;
-                ctx.fillRect(centerX - 0.75, pillTop, 1.6, pillH);
+            if (layout.mode === "slim") {
+              // Intermediate zoom: crisp slim color-coded rounded marker bar in the seam
+              ctx.beginPath();
+              ctx.roundRect(layout.x1, pillTop + 1, layout.width, pillH - 2, 1.5);
+              ctx.fillStyle = strokeCol;
+              ctx.fill();
+              if (isSelected) {
+                ctx.strokeStyle = textPrimary;
+                ctx.lineWidth = 1.2;
+                ctx.stroke();
               }
+              lastMarkerRightX = layout.x2;
               continue;
             }
 
-            const isSelected = f.id === selectedFrameId;
+            // Zoomed in: full readable pill badge positioned strictly outside adjacent pills
             ctx.beginPath();
-            ctx.roundRect(badge.x1, pillTop, badge.width, pillH, 4);
+            ctx.roundRect(layout.x1, pillTop, layout.width, pillH, 4);
             ctx.fillStyle = fillCol;
             ctx.fill();
             ctx.strokeStyle = isSelected ? textPrimary : strokeCol;
@@ -1275,9 +1312,9 @@ export function WaveformViewport({
 
             ctx.fillStyle = strokeCol;
             ctx.textAlign = "center";
-            ctx.fillText(f.label, centerX, midY + 3.5);
+            ctx.fillText(f.label, layout.centerX, midY + 3.5);
             ctx.textAlign = "left";
-            lastBadgeRight = badge.x2;
+            lastMarkerRightX = layout.x2;
           }
         }
       }

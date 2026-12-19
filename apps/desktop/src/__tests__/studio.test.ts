@@ -56,6 +56,7 @@ import {
   computeMaxFrameDuration,
   computePointEventBadgeSpan,
   isPointEventFrame,
+  layoutPointEventMarker,
   visibleFrameIndexRange,
   visibleGlitchIndexRange,
 } from "../utils/rangeIndex";
@@ -1063,6 +1064,49 @@ describe("I2C point-event badges, ACK/NACK formatting, ruler precision, and O(lo
     expect(computePointEventBadgeSpan(120, "S").width).toBe(18);
     expect(computePointEventBadgeSpan(120, "Sr").width).toBe(22);
     expect(computePointEventBadgeSpan(120, "P").width).toBe(18);
+
+    // 3-tier LOD for S / Sr / P markers:
+    // 1) Zoomed in (adjacent pill >= 52px, open left idle space): full badge shifted cleanly left of address pill
+    const zoomedInS = layoutPointEventMarker({
+      centerX: 100,
+      label: "S",
+      frameType: "start",
+      prevPillRightX: null,
+      nextPillLeftX: 104,
+      adjacentPillWidthPx: 90,
+      lastMarkerRightX: -Infinity,
+      nextEventCenterX: 300,
+    });
+    expect(zoomedInS.mode).toBe("badge");
+    expect(zoomedInS.x2).toBeLessThanOrEqual(102); // never overlaps nextPillLeftX (104)
+
+    // 2) Intermediate zoom (tight gap between 0xD5 ACK and 0x0B R ACK, or 36px data pill): slim color-coded bar
+    const midZoomSr = layoutPointEventMarker({
+      centerX: 202,
+      label: "Sr",
+      frameType: "repeated_start",
+      prevPillRightX: 199,
+      nextPillLeftX: 206,
+      adjacentPillWidthPx: 38,
+      lastMarkerRightX: -Infinity,
+      nextEventCenterX: 400,
+    });
+    expect(midZoomSr.mode).toBe("slim");
+    expect(midZoomSr.x1).toBeGreaterThanOrEqual(199);
+    expect(midZoomSr.x2).toBeLessThanOrEqual(206);
+
+    // 3) Zoomed far out (data pill < 18px): hidden completely so only clean data pills remain
+    const zoomedOutP = layoutPointEventMarker({
+      centerX: 300,
+      label: "P",
+      frameType: "stop",
+      prevPillRightX: 298,
+      nextPillLeftX: null,
+      adjacentPillWidthPx: 12,
+      lastMarkerRightX: -Infinity,
+      nextEventCenterX: 330,
+    });
+    expect(zoomedOutP.mode).toBe("hidden");
   });
 
   it("binary-searches 50,000 decoded frames and 10,000 glitches to exact visible viewport slices", () => {
