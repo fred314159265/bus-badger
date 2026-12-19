@@ -12,13 +12,77 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
+use std::fs::OpenOptions;
 use std::hash::{Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
 use tokio::task::JoinHandle;
+
+const MAX_DESKTOP_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Log any `Err` from a Tauri command into `desktop.log` before returning it.
+fn log_err<T>(source: &str, result: Result<T, String>) -> Result<T, String> {
+    if let Err(ref err) = result {
+        append_desktop_log("ERROR", source, err);
+    }
+    result
+}
+
+/// Platform-standard path for persistent Bus Badger desktop diagnostics (`desktop.log`).
+pub fn default_desktop_log_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from));
+    #[cfg(not(target_os = "windows"))]
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+        });
+    base.map(|dir| dir.join("bus-badger").join("desktop.log"))
+}
+
+/// Append a single timestamped diagnostic line to `desktop.log` (auto-truncating past 2 MB).
+pub fn append_desktop_log(level: &str, source: &str, message: &str) {
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let clean = message.replace(['\r', '\n'], " | ");
+    let line = format!("[{ts_ms}] [{level}] [{source}] {clean}\n");
+    eprint!("{line}");
+
+    let Some(path) = default_desktop_log_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > MAX_DESKTOP_LOG_BYTES {
+            let backup = path.with_extension("log.1");
+            let _ = std::fs::rename(&path, backup);
+        }
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+#[tauri::command]
+fn log_frontend_event(level: String, source: String, message: String) {
+    append_desktop_log(&level, &source, &message);
+}
+
+#[tauri::command]
+fn get_desktop_log_path() -> Option<String> {
+    default_desktop_log_path().map(|p| p.to_string_lossy().to_string())
+}
 
 pub struct DesktopState {
     drivers: DriverRegistry,
@@ -227,11 +291,30 @@ async fn run_capture(
     state: State<'_, DesktopState>,
     request: RunCaptureRequest,
 ) -> Result<CaptureSessionInfo, String> {
+    append_desktop_log(
+        "INFO",
+        "backend:run_capture",
+        &format!(
+            "device={} rate={} samples={} mode={:?} rle={} vth={:?} chs={} trig={}",
+            request.device,
+            request.sample_rate,
+            request.sample_count,
+            request.mode,
+            request.rle_enabled,
+            request.voltage_threshold_v,
+            request.enabled_channels.len(),
+            request.trigger.is_some()
+        ),
+    );
     let mut dev = state
         .drivers
         .open_device(&request.device)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            append_desktop_log("ERROR", "backend:open_device", &msg);
+            msg
+        })?;
     let mut cfg = CaptureConfig {
         sample_rate: request.sample_rate,
         sample_count: request.sample_count,
@@ -291,7 +374,11 @@ async fn run_capture(
         map.remove(&session_id);
     }
 
-    let store = capture_res.map_err(|e| e.to_string())?;
+    let store = capture_res.map_err(|e| {
+        let msg = e.to_string();
+        append_desktop_log("ERROR", "backend:run_capture", &msg);
+        msg
+    })?;
     let sid_for_summary = session_id.clone();
     let (store, info) = tokio::task::spawn_blocking(move || {
         let mut store = store;
@@ -347,40 +434,44 @@ async fn load_sr_file(
 ) -> Result<CaptureSessionInfo, String> {
     let sid_clone = session_id.clone();
     let app_clone = app.clone();
-    let (store, info) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let mut last_chunks_total = 0usize;
-        let (mut store, session_json) = load_sr_with_session_progress(&path, |p| {
-            last_chunks_total = p.chunks_total;
-            emit_sr_progress(&app_clone, &sid_clone, p);
+    let (store, info) = log_err(
+        "backend:load_sr_file",
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let mut last_chunks_total = 0usize;
+            let (mut store, session_json) = load_sr_with_session_progress(&path, |p| {
+                last_chunks_total = p.chunks_total;
+                emit_sr_progress(&app_clone, &sid_clone, p);
+            })
+            .map_err(|e| e.to_string())?;
+            let _ = app_clone.emit(
+                "sr-load-progress",
+                SrLoadProgressEvent {
+                    session_id: sid_clone.clone(),
+                    phase: "indexing".to_string(),
+                    chunks_done: last_chunks_total,
+                    chunks_total: last_chunks_total,
+                    percent: 84,
+                },
+            );
+            store.build_pyramids();
+            let _ = app_clone.emit(
+                "sr-load-progress",
+                SrLoadProgressEvent {
+                    session_id: sid_clone.clone(),
+                    phase: "done".to_string(),
+                    chunks_done: last_chunks_total,
+                    chunks_total: last_chunks_total,
+                    percent: 100,
+                },
+            );
+            let info = summarize_capture(sid_clone, &store, session_json);
+            Ok((store, info))
         })
-        .map_err(|e| e.to_string())?;
-        let _ = app_clone.emit(
-            "sr-load-progress",
-            SrLoadProgressEvent {
-                session_id: sid_clone.clone(),
-                phase: "indexing".to_string(),
-                chunks_done: last_chunks_total,
-                chunks_total: last_chunks_total,
-                percent: 84,
-            },
-        );
-        store.build_pyramids();
-        let _ = app_clone.emit(
-            "sr-load-progress",
-            SrLoadProgressEvent {
-                session_id: sid_clone.clone(),
-                phase: "done".to_string(),
-                chunks_done: last_chunks_total,
-                chunks_total: last_chunks_total,
-                percent: 100,
-            },
-        );
-        let info = summarize_capture(sid_clone, &store, session_json);
-        Ok((store, info))
-    })
-    .await
-    .map_err(|e| format!("load_sr_file worker failed: {e}"))??;
-    state.insert_session(session_id, store)?;
+        .await
+        .map_err(|e| format!("load_sr_file worker failed: {e}"))
+        .and_then(|r| r),
+    )?;
+    log_err("backend:load_sr_file", state.insert_session(session_id, store))?;
     Ok(info)
 }
 
@@ -393,40 +484,44 @@ async fn load_sr_bytes(
 ) -> Result<CaptureSessionInfo, String> {
     let sid_clone = session_id.clone();
     let app_clone = app.clone();
-    let (store, info) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let mut last_chunks_total = 0usize;
-        let (mut store, session_json) = load_sr_bytes_with_session_progress(&bytes, |p| {
-            last_chunks_total = p.chunks_total;
-            emit_sr_progress(&app_clone, &sid_clone, p);
+    let (store, info) = log_err(
+        "backend:load_sr_bytes",
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let mut last_chunks_total = 0usize;
+            let (mut store, session_json) = load_sr_bytes_with_session_progress(&bytes, |p| {
+                last_chunks_total = p.chunks_total;
+                emit_sr_progress(&app_clone, &sid_clone, p);
+            })
+            .map_err(|e| e.to_string())?;
+            let _ = app_clone.emit(
+                "sr-load-progress",
+                SrLoadProgressEvent {
+                    session_id: sid_clone.clone(),
+                    phase: "indexing".to_string(),
+                    chunks_done: last_chunks_total,
+                    chunks_total: last_chunks_total,
+                    percent: 84,
+                },
+            );
+            store.build_pyramids();
+            let _ = app_clone.emit(
+                "sr-load-progress",
+                SrLoadProgressEvent {
+                    session_id: sid_clone.clone(),
+                    phase: "done".to_string(),
+                    chunks_done: last_chunks_total,
+                    chunks_total: last_chunks_total,
+                    percent: 100,
+                },
+            );
+            let info = summarize_capture(sid_clone, &store, session_json);
+            Ok((store, info))
         })
-        .map_err(|e| e.to_string())?;
-        let _ = app_clone.emit(
-            "sr-load-progress",
-            SrLoadProgressEvent {
-                session_id: sid_clone.clone(),
-                phase: "indexing".to_string(),
-                chunks_done: last_chunks_total,
-                chunks_total: last_chunks_total,
-                percent: 84,
-            },
-        );
-        store.build_pyramids();
-        let _ = app_clone.emit(
-            "sr-load-progress",
-            SrLoadProgressEvent {
-                session_id: sid_clone.clone(),
-                phase: "done".to_string(),
-                chunks_done: last_chunks_total,
-                chunks_total: last_chunks_total,
-                percent: 100,
-            },
-        );
-        let info = summarize_capture(sid_clone, &store, session_json);
-        Ok((store, info))
-    })
-    .await
-    .map_err(|e| format!("load_sr_bytes worker failed: {e}"))??;
-    state.insert_session(session_id, store)?;
+        .await
+        .map_err(|e| format!("load_sr_bytes worker failed: {e}"))
+        .and_then(|r| r),
+    )?;
+    log_err("backend:load_sr_bytes", state.insert_session(session_id, store))?;
     Ok(info)
 }
 
@@ -455,15 +550,17 @@ async fn save_sr_file(
     path: String,
     session_json: Option<String>,
 ) -> Result<(), String> {
-    let session = state.get_session(&session_id)?;
-    tokio::task::spawn_blocking(move || {
+    let session = log_err("backend:save_sr_file", state.get_session(&session_id))?;
+    let res = tokio::task::spawn_blocking(move || {
         let store = session
             .read()
             .map_err(|_| "session lock poisoned".to_string())?;
         save_sr_with_session(&store, &path, session_json.as_deref()).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("save_sr_file worker failed: {e}"))?
+    .map_err(|e| format!("save_sr_file worker failed: {e}"))
+    .and_then(|r| r);
+    log_err("backend:save_sr_file", res)
 }
 
 #[tauri::command]
@@ -473,8 +570,8 @@ async fn export_capture_file(
     format: String,
     path: String,
 ) -> Result<(), String> {
-    let session = state.get_session(&session_id)?;
-    tokio::task::spawn_blocking(move || {
+    let session = log_err("backend:export_capture_file", state.get_session(&session_id))?;
+    let res = tokio::task::spawn_blocking(move || {
         let store = session
             .read()
             .map_err(|_| "session lock poisoned".to_string())?;
@@ -485,7 +582,9 @@ async fn export_capture_file(
         }
     })
     .await
-    .map_err(|e| format!("export_capture_file worker failed: {e}"))?
+    .map_err(|e| format!("export_capture_file worker failed: {e}"))
+    .and_then(|r| r);
+    log_err("backend:export_capture_file", res)
 }
 
 #[tauri::command]
@@ -663,9 +762,9 @@ async fn run_native_decoder(
     channels: BTreeMap<String, usize>,
     options: BTreeMap<String, Value>,
 ) -> Result<NativeDecodeResponse, String> {
-    let session = state.get_session(&session_id)?;
+    let session = log_err("backend:run_native_decoder", state.get_session(&session_id))?;
     let decoders = Arc::clone(&state.decoders);
-    tokio::task::spawn_blocking(move || {
+    let res = tokio::task::spawn_blocking(move || {
         let store = session
             .read()
             .map_err(|_| "session lock poisoned".to_string())?;
@@ -686,7 +785,9 @@ async fn run_native_decoder(
         })
     })
     .await
-    .map_err(|e| format!("run_native_decoder worker failed: {e}"))?
+    .map_err(|e| format!("run_native_decoder worker failed: {e}"))
+    .and_then(|r| r);
+    log_err("backend:run_native_decoder", res)
 }
 
 #[tauri::command]
@@ -908,6 +1009,7 @@ async fn run_mcp_activity_tailer<F>(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    append_desktop_log("INFO", "backend:startup", "Bus Badger Desktop started");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(DesktopState::new())
@@ -950,6 +1052,8 @@ pub fn run() {
             watch_js_file,
             unwatch_js_file,
             get_recent_mcp_activity,
+            log_frontend_event,
+            get_desktop_log_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Bus Badger desktop application");

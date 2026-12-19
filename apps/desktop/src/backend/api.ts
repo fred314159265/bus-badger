@@ -958,4 +958,23 @@ export async function onCaptureProgress(
   return unlisten;
 }
 
+export function logFrontendEvent(
+  source: string,
+  message: string,
+  level: "ERROR" | "WARN" | "INFO" = "ERROR"
+): void {
+  if (level === "ERROR") {
+    console.error(`[${source}] ${message}`);
+  } else if (level === "WARN") {
+    console.warn(`[${source}] ${message}`);
+  }
+  if (!isTauriRuntime()) return;
+  void invoke("log_frontend_event", { level, source, message }).catch(() => {});
+}
+
+export async function getDesktopLogPath(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("get_desktop_log_path");
+}
+
 

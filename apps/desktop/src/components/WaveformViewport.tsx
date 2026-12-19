@@ -4,6 +4,7 @@ import {
   inspectPulseAt,
   inspectPulseAtSync,
   isTauriRuntime,
+  logFrontendEvent,
   queryBinsBatch,
   queryBinsSync,
   queryChannelActivity,
@@ -202,6 +203,7 @@ export function WaveformViewport({
     endSample: number;
   } | null>(null);
   const hoverReqSeqRef = useRef(0);
+  const lastIpcErrorRef = useRef<string | null>(null);
   const panRafRef = useRef<number | null>(null);
   const pendingPanRef = useRef<{ start: number; end: number } | null>(null);
   const dragModeRef = useRef<null | { kind: "pan"; startX: number; startSa: number; endSa: number } | { kind: "cursor"; which: "A" | "B" }>(null);
@@ -430,7 +432,13 @@ export function WaveformViewport({
             setBinsCache(nextCache);
           }
         })
-        .catch(() => {})
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (lastIpcErrorRef.current !== `bins:${msg}`) {
+            lastIpcErrorRef.current = `bins:${msg}`;
+            logFrontendEvent("viewport.queryBinsBatch", msg);
+          }
+        })
         .finally(() => {
           const queued = binsPendingRef.current;
           binsPendingRef.current = null;
@@ -502,7 +510,12 @@ export function WaveformViewport({
             setActivityBounds(next);
           }
         })
-        .catch(() => {
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (lastIpcErrorRef.current !== `activity:${msg}`) {
+            lastIpcErrorRef.current = `activity:${msg}`;
+            logFrontendEvent("viewport.queryChannelActivity", msg);
+          }
           if (activeSessionRef.current === nextReq.sessionId) setActivityBounds({});
         })
         .finally(() => {

@@ -7,6 +7,7 @@ import {
   listDevices,
   loadSrBytes,
   loadSrFile,
+  logFrontendEvent,
   onCaptureProgress,
   onJsFileChanged,
   onMcpActivity,
@@ -798,6 +799,9 @@ export function App() {
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
+    if (/failed|error|timed out|overflow|invalid|unknown/i.test(msg)) {
+      logFrontendEvent("ui.toast", msg, "ERROR");
+    }
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
