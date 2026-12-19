@@ -1328,13 +1328,14 @@ export function WaveformViewport({
     // Trigger vertical dashed line
     const tx = sampleToX(tab.triggerSample);
     if (tx >= 0 && tx <= canvasWidth) {
+      const txAligned = Math.round(tx) + 0.5;
       ctx.save();
       ctx.strokeStyle = trigCol;
       ctx.lineWidth = 1.25;
       ctx.setLineDash([5, 4]);
       ctx.beginPath();
-      ctx.moveTo(tx + 0.5, 0);
-      ctx.lineTo(tx + 0.5, totalHeight);
+      ctx.moveTo(txAligned, 0);
+      ctx.lineTo(txAligned, totalHeight);
       ctx.stroke();
       ctx.restore();
     }
@@ -1343,13 +1344,14 @@ export function WaveformViewport({
     for (const m of tab.markers) {
       const mx = sampleToX(m.sample);
       if (mx < 0 || mx > canvasWidth) continue;
+      const mxAligned = Math.round(mx) + 0.5;
       ctx.save();
       ctx.strokeStyle = m.color;
       ctx.lineWidth = 1.2;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
-      ctx.moveTo(mx + 0.5, 0);
-      ctx.lineTo(mx + 0.5, totalHeight);
+      ctx.moveTo(mxAligned, 0);
+      ctx.lineTo(mxAligned, totalHeight);
       ctx.stroke();
       ctx.restore();
     }
@@ -1780,78 +1782,83 @@ export function WaveformViewport({
           </span>
         </div>
         <div ref={rulerWrapRef} className="ruler-canvas-wrap">
-          <canvas ref={rulerCanvasRef} style={{ width: "100%", height: "100%", display: "block" }} />
+          <div style={{ position: "relative", width: canvasWidth, height: "100%" }}>
+            <canvas
+              ref={rulerCanvasRef}
+              style={{ width: canvasWidth, height: "100%", display: "block" }}
+            />
 
-          {/* Floating Cursor A–B Measurement Span Pill */}
-          {tab.cursorsEnabled && deltaSamples > 0 && !(aOffLeft && bOffLeft) && !(aOffRight && bOffRight) && (
-            <div className="cursor-span-pill" style={{ left: spanMidX }}>
-              <span style={{ color: "var(--cursor-a)", fontWeight: 700 }}>A↔B</span>
-              <span>Δt: {formatDuration(deltaSamples, tab.recordedSampleRate)}</span>
-              {deltaSec > 0 && (
-                <span style={{ color: "var(--text-secondary)" }}>
-                  ({formatFrequency(1 / deltaSec)})
-                </span>
-              )}
+            {/* Floating Cursor A–B Measurement Span Pill */}
+            {tab.cursorsEnabled && deltaSamples > 0 && !(aOffLeft && bOffLeft) && !(aOffRight && bOffRight) && (
+              <div className="cursor-span-pill" style={{ left: spanMidX }}>
+                <span style={{ color: "var(--cursor-a)", fontWeight: 700 }}>A↔B</span>
+                <span>Δt: {formatDuration(deltaSamples, tab.recordedSampleRate)}</span>
+                {deltaSec > 0 && (
+                  <span style={{ color: "var(--text-secondary)" }}>
+                    ({formatFrequency(1 / deltaSec)})
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="span-mini-action"
+                  onClick={onZoomToCursors}
+                  title="Zoom viewport to Cursor A–B range"
+                >
+                  Zoom
+                </button>
+                <button
+                  type="button"
+                  className="span-mini-action"
+                  onClick={onAddMarkerAtCursorA}
+                  title="Drop persistent marker at Cursor A"
+                >
+                  +M
+                </button>
+              </div>
+            )}
+
+            {/* Off-screen cursor directional chips */}
+            {aOffLeft && (
               <button
                 type="button"
-                className="span-mini-action"
-                onClick={onZoomToCursors}
-                title="Zoom viewport to Cursor A–B range"
+                className="offscreen-chip"
+                style={{ left: 6, borderColor: "var(--cursor-a)", color: "var(--cursor-a)" }}
+                onClick={() => onJumpToSample(tab.cursorA.sample)}
               >
-                Zoom
+                ◀ A
               </button>
+            )}
+            {bOffLeft && (
               <button
                 type="button"
-                className="span-mini-action"
-                onClick={onAddMarkerAtCursorA}
-                title="Drop persistent marker at Cursor A"
+                className="offscreen-chip"
+                style={{ left: aOffLeft ? 48 : 6, borderColor: "var(--cursor-b)", color: "var(--cursor-b)" }}
+                onClick={() => onJumpToSample(tab.cursorB.sample)}
               >
-                +M
+                ◀ B
               </button>
-            </div>
-          )}
-
-          {/* Off-screen cursor directional chips */}
-          {aOffLeft && (
-            <button
-              type="button"
-              className="offscreen-chip"
-              style={{ left: 6, borderColor: "var(--cursor-a)", color: "var(--cursor-a)" }}
-              onClick={() => onJumpToSample(tab.cursorA.sample)}
-            >
-              ◀ A
-            </button>
-          )}
-          {bOffLeft && (
-            <button
-              type="button"
-              className="offscreen-chip"
-              style={{ left: aOffLeft ? 48 : 6, borderColor: "var(--cursor-b)", color: "var(--cursor-b)" }}
-              onClick={() => onJumpToSample(tab.cursorB.sample)}
-            >
-              ◀ B
-            </button>
-          )}
-          {aOffRight && (
-            <button
-              type="button"
-              className="offscreen-chip"
-              style={{ right: bOffRight ? 48 : 6, borderColor: "var(--cursor-a)", color: "var(--cursor-a)" }}
-              onClick={() => onJumpToSample(tab.cursorA.sample)}
-            >
-              A ▶
-            </button>
-          )}
-          {bOffRight && (
-            <button
-              type="button"
-              className="offscreen-chip"
-              style={{ right: 6, borderColor: "var(--cursor-b)", color: "var(--cursor-b)" }}
-              onClick={() => onJumpToSample(tab.cursorB.sample)}
-            >
-              B ▶
-            </button>
-          )}
+            )}
+            {aOffRight && (
+              <button
+                type="button"
+                className="offscreen-chip"
+                style={{ right: bOffRight ? 48 : 6, borderColor: "var(--cursor-a)", color: "var(--cursor-a)" }}
+                onClick={() => onJumpToSample(tab.cursorA.sample)}
+              >
+                A ▶
+              </button>
+            )}
+            {bOffRight && (
+              <button
+                type="button"
+                className="offscreen-chip"
+                style={{ right: 6, borderColor: "var(--cursor-b)", color: "var(--cursor-b)" }}
+                onClick={() => onJumpToSample(tab.cursorB.sample)}
+              >
+                B ▶
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
