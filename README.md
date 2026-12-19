@@ -2,9 +2,25 @@
 
 # Bus Badger
 
+[![CI](https://github.com/fred314159265/bus-badger/actions/workflows/ci.yml/badge.svg)](https://github.com/fred314159265/bus-badger/actions/workflows/ci.yml)
+[![Release](https://github.com/fred314159265/bus-badger/actions/workflows/release.yml/badge.svg)](https://github.com/fred314159265/bus-badger/releases)
+
 A modern, cross-platform open-source logic analyzer suite built in **Rust**, **Tauri v2**, and **React 19**, engineered for high-speed native protocol decoding, instant LLM-writable JavaScript decoders & High-Level Analyzers (HLAs), pure-Rust USB hardware drivers, and first-class CLI & MCP automation.
 
 Licensed under **MIT OR Apache-2.0**.
+
+## Download Pre-Built Binaries
+
+Download ready-to-run installers and standalone CLI binaries from [**GitHub Releases**](https://github.com/fred314159265/bus-badger/releases/latest):
+
+| Platform | Desktop App | Standalone CLI + MCP |
+|---|---|---|
+| **Windows (x64)** | `.exe` (NSIS installer) / `.msi` | `bus-badger-cli-windows-x64.zip` |
+| **macOS (Apple Silicon)** | `.dmg` (`aarch64`) | `bus-badger-cli-macos-arm64.tar.gz` |
+| **macOS (Intel)** | `.dmg` (`x64`) | `bus-badger-cli-macos-x64.tar.gz` |
+| **Linux (x64)** | `.AppImage` / `.deb` | `bus-badger-cli-linux-x64.tar.gz` |
+
+> To cut a new release automatically, push a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or run the **Release Binaries** workflow manually from the GitHub Actions tab.
 
 ## Highlights
 
