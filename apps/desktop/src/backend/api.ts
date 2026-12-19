@@ -143,20 +143,29 @@ export async function listDevices(): Promise<BackendDeviceInfo[]> {
   ];
 }
 
+export interface BackendTriggerStage {
+  conditions: Record<number, "low" | "high" | "rising" | "falling" | "either_edge">;
+  repeat_count: number;
+}
+
+export interface BackendTriggerSpec {
+  stages: BackendTriggerStage[];
+  pre_trigger_ratio: number;
+}
+
 export async function runBackendCapture(params: {
   sessionId: string;
   device: string;
-  channelCount: 8 | 16;
+  channelCount: 4 | 8 | 16;
   sampleRate: number;
   sampleCount: number;
   mode?: "stream" | "buffer";
   rleEnabled?: boolean;
   voltageThresholdV?: number;
   enabledChannels?: number[];
+  trigger?: BackendTriggerSpec | null;
 }): Promise<CaptureSummaryResult> {
   if (isTauriRuntime()) {
-    const resolvedDevice =
-      params.device === "dslogic-plus" ? "demo:default" : params.device;
     const info = await invoke<{
       session_id: string;
       sample_rate: number;
@@ -174,13 +183,14 @@ export async function runBackendCapture(params: {
     }>("run_capture", {
       request: {
         session_id: params.sessionId,
-        device: resolvedDevice,
+        device: params.device,
         sample_rate: params.sampleRate,
         sample_count: params.sampleCount,
         mode: params.mode ?? "stream",
         rle_enabled: params.rleEnabled ?? false,
         voltage_threshold_v: params.voltageThresholdV ?? null,
         enabled_channels: params.enabledChannels ?? [],
+        trigger: params.trigger ?? null,
       },
     });
     return {
@@ -202,7 +212,7 @@ export async function runBackendCapture(params: {
 
   const cap = createDemoCapture(
     params.sessionId,
-    params.channelCount,
+    params.channelCount === 16 ? 16 : 8,
     params.sampleRate,
     params.sampleCount
   );

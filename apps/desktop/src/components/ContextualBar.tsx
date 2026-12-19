@@ -1,16 +1,18 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   Cpu,
   FileCheck2,
   FolderOpen,
   Play,
+  RefreshCw,
   RotateCcw,
   Save,
   SlidersHorizontal,
   Square,
   Zap,
 } from "lucide-react";
+import type { BackendDeviceInfo } from "../backend/api";
 import {
   formatDuration,
   formatSampleCount,
@@ -23,9 +25,12 @@ import {
 
 interface ContextualBarProps {
   tab: CaptureTab;
+  availableDevices: BackendDeviceInfo[];
   isCapturing: boolean;
   triggerDrawerOpen: boolean;
   onToggleTriggerDrawer: () => void;
+  onSelectDevice: (device: BackendDeviceInfo) => void;
+  onRescanDevices: () => void;
   onUpdateHardware: (patch: Partial<HardwareAcquisitionSettings>) => void;
   onToggleTriggerEnabled: () => void;
   onClearTrigger: () => void;
@@ -37,17 +42,20 @@ interface ContextualBarProps {
   onReCaptureLive: () => void;
 }
 
-const SAMPLE_RATES = [
+const DEFAULT_SAMPLE_RATES = [
+  100_000,
+  500_000,
   1_000_000,
+  2_000_000,
+  5_000_000,
   10_000_000,
+  20_000_000,
   25_000_000,
   50_000_000,
   100_000_000,
-  200_000_000,
-  400_000_000,
 ];
 
-const SAMPLE_COUNTS = [100_000, 1_000_000, 10_000_000, 25_000_000, 50_000_000];
+const SAMPLE_COUNTS = [16_384, 65_536, 100_000, 200_000, 500_000, 1_000_000, 2_000_000, 4_000_000, 10_000_000];
 
 const VTH_PRESETS = [
   { label: "1.2V CMOS", volts: 0.6 },
@@ -58,9 +66,9 @@ const VTH_PRESETS = [
 ];
 
 const ACQ_MODES: { id: AcquisitionMode; label: string; desc: string }[] = [
-  { id: "buffer_rle", label: "Buffer+RLE", desc: "256 Mbit hardware RAM + RLE compression" },
-  { id: "buffer", label: "Buffer Raw", desc: "256 Mbit hardware RAM, uncompressed" },
-  { id: "stream", label: "USB Stream", desc: "Continuous host streaming (up to 50 MHz)" },
+  { id: "buffer_rle", label: "Buffer+RLE", desc: "On-board hardware SDRAM + RLE compression" },
+  { id: "buffer", label: "Buffer Raw", desc: "On-board hardware SDRAM, uncompressed" },
+  { id: "stream", label: "USB Stream", desc: "Continuous host USB streaming" },
 ];
 
 function summarizeTrigger(tab: CaptureTab): string {
@@ -84,9 +92,12 @@ function summarizeTrigger(tab: CaptureTab): string {
 
 export function ContextualBar({
   tab,
+  availableDevices,
   isCapturing,
   triggerDrawerOpen,
   onToggleTriggerDrawer,
+  onSelectDevice,
+  onRescanDevices,
   onUpdateHardware,
   onToggleTriggerEnabled,
   onClearTrigger,
@@ -99,6 +110,65 @@ export function ContextualBar({
 }: ContextualBarProps) {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const barRef = useRef<HTMLDivElement>(null);
+
+  const activeDevice = useMemo(
+    () =>
+      availableDevices.find((d) => d.id === tab.hardware.deviceId) ??
+      availableDevices.find((d) => d.driver_id === "demo") ??
+      null,
+    [availableDevices, tab.hardware.deviceId]
+  );
+
+  // Derive valid sample rates for the selected device & mode (buffer vs stream)
+  const supportedSampleRates = useMemo(() => {
+    if (!activeDevice || activeDevice.capabilities.presets.length === 0) {
+      return DEFAULT_SAMPLE_RATES;
+    }
+    const wantMode = tab.hardware.acqMode === "stream" ? "stream" : "buffer";
+    const matchingPresets = activeDevice.capabilities.presets.filter(
+      (p) => p.mode === wantMode && p.max_channels >= tab.hardware.channelTier
+    );
+    const pool = matchingPresets.length > 0 ? matchingPresets : activeDevice.capabilities.presets;
+    const rateSet = new Set<number>();
+    for (const p of pool) {
+      for (const r of p.supported_rates) {
+        if (r >= 50_000 && r <= p.max_sample_rate) rateSet.add(r);
+      }
+    }
+    const sorted = Array.from(rateSet).sort((a, b) => a - b);
+    return sorted.length > 0 ? sorted : DEFAULT_SAMPLE_RATES;
+  }, [activeDevice, tab.hardware.acqMode, tab.hardware.channelTier]);
+
+  const supportedAcqModes = useMemo(() => {
+    if (!activeDevice) return ACQ_MODES;
+    const hasBuffer = activeDevice.capabilities.presets.some((p) => p.mode === "buffer");
+    const hasStream = activeDevice.capabilities.presets.some((p) => p.mode === "stream");
+    const memMbit = activeDevice.capabilities.presets.find((p) => p.hardware_memory_bits)?.hardware_memory_bits;
+    const memLabel = memMbit ? `${Math.round(memMbit / (1024 * 1024))} Mbit` : "Hardware";
+    return ACQ_MODES.filter((m) => {
+      if (m.id === "buffer_rle") return hasBuffer && activeDevice.capabilities.supports_rle;
+      if (m.id === "buffer") return hasBuffer;
+      return hasStream;
+    }).map((m) => {
+      if (m.id === "buffer_rle") return { ...m, desc: `${memLabel} hardware RAM + RLE compression` };
+      if (m.id === "buffer") return { ...m, desc: `${memLabel} hardware RAM, uncompressed` };
+      return m;
+    });
+  }, [activeDevice]);
+
+  const supportedVthPresets = useMemo(() => {
+    const maxV = activeDevice?.capabilities.voltage_threshold?.max_volts ?? 5.0;
+    return VTH_PRESETS.filter((p) => p.volts <= maxV + 1e-6);
+  }, [activeDevice]);
+
+  const supportedTiers = useMemo(() => {
+    const maxCh = activeDevice?.capabilities.max_channels ?? 16;
+    const tiers: (4 | 8 | 16)[] = [];
+    if (maxCh >= 16) tiers.push(16);
+    if (maxCh >= 8) tiers.push(8);
+    if (maxCh >= 4) tiers.push(4);
+    return tiers;
+  }, [activeDevice]);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -200,7 +270,7 @@ export function ContextualBar({
                     onChange={(e) => onUpdateHardware({ sampleRateHz: Number(e.target.value) })}
                     className="config-inline-chip"
                   >
-                    {SAMPLE_RATES.map((r) => (
+                    {supportedSampleRates.map((r) => (
                       <option key={r} value={r}>
                         {formatSampleRate(r)}
                       </option>
@@ -234,7 +304,7 @@ export function ContextualBar({
                     }}
                     className="config-inline-chip"
                   >
-                    {VTH_PRESETS.map((p) => (
+                    {supportedVthPresets.map((p) => (
                       <option key={p.label} value={p.volts}>
                         {p.volts}V ({p.label})
                       </option>
@@ -264,52 +334,69 @@ export function ContextualBar({
               <ChevronDown size={11} style={{ color: "var(--text-muted)" }} />
             </button>
             {openMenu === "device" && (
-              <div className="popover-menu">
-                <div className="popover-section-label">Device</div>
+              <div className="popover-menu" style={{ minWidth: 256 }}>
+                <div className="popover-section-label">Detected devices</div>
+                {availableDevices.map((dev) => {
+                  const selected = hw.deviceId === dev.id;
+                  const isReal = dev.driver_id !== "demo";
+                  return (
+                    <button
+                      key={dev.id}
+                      type="button"
+                      className={`popover-item${selected ? " selected" : ""}`}
+                      onClick={() => {
+                        onSelectDevice(dev);
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <span style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+                        <span style={{ fontWeight: isReal ? 600 : 500, overflow: "hidden", textOverflow: "ellipsis" }}>
+                          {dev.model}
+                        </span>
+                        <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                          {isReal ? `${dev.vendor} · USB ${dev.usb_vid_pid ?? dev.driver_id}` : "Built-in simulator"}
+                        </span>
+                      </span>
+                      <span className="kbd-hint">{dev.capabilities.max_channels}ch</span>
+                    </button>
+                  );
+                })}
                 <button
                   type="button"
-                  className={`popover-item${hw.deviceId === "dslogic-plus" ? " selected" : ""}`}
+                  className="popover-item"
                   onClick={() => {
-                    onUpdateHardware({ deviceId: "dslogic-plus", deviceName: "DSLogic Plus" });
-                    setOpenMenu(null);
+                    onRescanDevices();
                   }}
                 >
-                  <span>DSLogic Plus (USB 2.0)</span>
-                  <span className="kbd-hint">256Mb</span>
-                </button>
-                <button
-                  type="button"
-                  className={`popover-item${hw.deviceId === "demo" ? " selected" : ""}`}
-                  onClick={() => {
-                    onUpdateHardware({ deviceId: "demo", deviceName: "Demo Simulator" });
-                    setOpenMenu(null);
-                  }}
-                >
-                  <span>Demo Mixed-Bus Generator</span>
-                  <span className="kbd-hint">Built-in</span>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--text-secondary)" }}>
+                    <RefreshCw size={11} /> Rescan USB devices
+                  </span>
                 </button>
                 <div className="popover-divider" />
-                <div className="popover-section-label">Channel tier (max rate)</div>
-                {([16, 8, 4] as const).map((tier) => (
-                  <button
-                    key={tier}
-                    type="button"
-                    className={`popover-item${hw.channelTier === tier ? " selected" : ""}`}
-                    onClick={() => {
-                      const maxRate = tier === 16 ? 100_000_000 : tier === 8 ? 200_000_000 : 400_000_000;
-                      onUpdateHardware({
-                        channelTier: tier,
-                        sampleRateHz: Math.min(hw.sampleRateHz, maxRate),
-                      });
-                      setOpenMenu(null);
-                    }}
-                  >
-                    <span>{tier} Channels</span>
-                    <span className="kbd-hint">
-                      ≤ {tier === 16 ? "100" : tier === 8 ? "200" : "400"} MHz
-                    </span>
-                  </button>
-                ))}
+                <div className="popover-section-label">Channel tier</div>
+                {supportedTiers.map((tier) => {
+                  const matchingRate = activeDevice?.capabilities.presets
+                    .filter((p) => p.max_channels >= tier)
+                    .reduce((acc, p) => Math.max(acc, p.max_sample_rate), 0);
+                  const maxRate = matchingRate || (tier === 16 ? 100_000_000 : tier === 8 ? 200_000_000 : 400_000_000);
+                  return (
+                    <button
+                      key={tier}
+                      type="button"
+                      className={`popover-item${hw.channelTier === tier ? " selected" : ""}`}
+                      onClick={() => {
+                        onUpdateHardware({
+                          channelTier: tier,
+                          sampleRateHz: Math.min(hw.sampleRateHz, maxRate),
+                        });
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <span>{tier} Channels</span>
+                      <span className="kbd-hint">≤ {formatSampleRate(maxRate)}</span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -333,9 +420,9 @@ export function ContextualBar({
               <ChevronDown size={11} style={{ color: "var(--text-muted)" }} />
             </button>
             {openMenu === "rate" && (
-              <div className="popover-menu" style={{ minWidth: 160 }}>
+              <div className="popover-menu" style={{ minWidth: 160, maxHeight: 280, overflowY: "auto" }}>
                 <div className="popover-section-label">Sample rate</div>
-                {SAMPLE_RATES.map((r) => (
+                {supportedSampleRates.map((r) => (
                   <button
                     key={r}
                     type="button"
@@ -412,7 +499,7 @@ export function ContextualBar({
             {openMenu === "vth" && (
               <div className="popover-menu" style={{ minWidth: 200 }}>
                 <div className="popover-section-label">Logic family VTH</div>
-                {VTH_PRESETS.map((p) => (
+                {supportedVthPresets.map((p) => (
                   <button
                     key={p.label}
                     type="button"
@@ -444,13 +531,22 @@ export function ContextualBar({
             {openMenu === "acq" && (
               <div className="popover-menu" style={{ minWidth: 250 }}>
                 <div className="popover-section-label">Memory mode</div>
-                {ACQ_MODES.map((m) => (
+                {supportedAcqModes.map((m) => (
                   <button
                     key={m.id}
                     type="button"
                     className={`popover-item${hw.acqMode === m.id ? " selected" : ""}`}
                     onClick={() => {
-                      onUpdateHardware({ acqMode: m.id });
+                      // Clamp sample rate to max supported by chosen mode so hardware arm never fails unexpectedly
+                      const wantMode = m.id === "stream" ? "stream" : "buffer";
+                      const maxForMode = activeDevice?.capabilities.presets
+                        .filter((p) => p.mode === wantMode && p.max_channels >= hw.channelTier)
+                        .reduce((acc, p) => Math.max(acc, p.max_sample_rate), 0);
+                      onUpdateHardware({
+                        acqMode: m.id,
+                        sampleRateHz:
+                          maxForMode && hw.sampleRateHz > maxForMode ? maxForMode : hw.sampleRateHz,
+                      });
                       setOpenMenu(null);
                     }}
                     style={{ flexDirection: "column", alignItems: "flex-start", gap: 2 }}
