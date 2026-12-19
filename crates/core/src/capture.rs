@@ -169,6 +169,17 @@ impl CaptureStore {
         Ok(())
     }
 
+    /// Pre-allocate planar bitplane storage for at least `additional_samples` more samples.
+    pub fn reserve_samples(&mut self, additional_samples: u64) {
+        let target_samples = self.sample_count.saturating_add(additional_samples);
+        let needed_words = (target_samples as usize).div_ceil(64);
+        for w in &mut self.words {
+            if w.capacity() < needed_words {
+                w.reserve(needed_words - w.len());
+            }
+        }
+    }
+
     /// Append interleaved samples where each sample is a bitmask in `u64` (bit `i` = channel `i`).
     pub fn push_interleaved_samples(&mut self, samples: &[u64]) {
         if samples.is_empty() {
@@ -200,6 +211,190 @@ impl CaptureStore {
         for p in &mut self.pyramids {
             *p = None;
         }
+    }
+
+    /// Fast block-transposed append of raw interleaved sigrok sample bytes (`unit_bytes` in `1..=8`).
+    ///
+    /// Uses a constant-64-sample fast path (matching >99% of blocks in compressed `.sr` captures)
+    /// and a 12-op SWAR 8x8 bit-matrix transpose for active blocks on 1-byte (<=8ch) and
+    /// 2-byte (<=16ch) captures.
+    pub fn push_interleaved_bytes(&mut self, data: &[u8], unit_bytes: usize) {
+        if data.is_empty() || unit_bytes == 0 || unit_bytes > 8 {
+            return;
+        }
+        let total_samples = data.len() / unit_bytes;
+        if total_samples == 0 {
+            return;
+        }
+
+        let n_ch = self.channels.len();
+        let mut consumed = 0usize;
+
+        // Align head up to a 64-sample boundary if needed.
+        let head_rem = (self.sample_count % 64) as usize;
+        if head_rem != 0 {
+            let take = (64 - head_rem).min(total_samples);
+            self.push_interleaved_bytes_scalar(&data[..take * unit_bytes], unit_bytes);
+            consumed += take;
+        }
+
+        let aligned_samples = total_samples - consumed;
+        let full_blocks = aligned_samples / 64;
+        if full_blocks > 0 && (unit_bytes == 1 || unit_bytes == 2) {
+            let target_words = (self.sample_count as usize / 64) + full_blocks;
+            for w in &mut self.words {
+                if w.capacity() < target_words {
+                    w.reserve(target_words - w.len());
+                }
+            }
+
+            if unit_bytes == 1 {
+                let ch_limit = n_ch.min(8);
+                let base_slice = &data[consumed..consumed + full_blocks * 64];
+                for block in base_slice.chunks_exact(64) {
+                    let b0 = block[0];
+                    let splat = u64::from_ne_bytes([b0; 8]);
+                    let mut all_same = true;
+                    for c in block.chunks_exact(8) {
+                        if u64::from_ne_bytes(c.try_into().unwrap()) != splat {
+                            all_same = false;
+                            break;
+                        }
+                    }
+
+                    if all_same {
+                        for ch in 0..ch_limit {
+                            let word = if ((b0 >> ch) & 1) != 0 { u64::MAX } else { 0 };
+                            self.words[ch].push(word);
+                        }
+                        for ch in ch_limit..n_ch {
+                            self.words[ch].push(0);
+                        }
+                    } else {
+                        let mut planar = [0u64; 8];
+                        for (g, chunk) in block.chunks_exact(8).enumerate() {
+                            let x = u64::from_le_bytes(chunk.try_into().unwrap());
+                            let t = transpose_8x8(x).to_le_bytes();
+                            let shift = (g * 8) as u32;
+                            for ch in 0..ch_limit {
+                                planar[ch] |= (t[ch] as u64) << shift;
+                            }
+                        }
+                        for (ch, &word) in planar.iter().enumerate().take(ch_limit) {
+                            self.words[ch].push(word);
+                        }
+                        for ch in ch_limit..n_ch {
+                            self.words[ch].push(0);
+                        }
+                    }
+                }
+                self.sample_count += (full_blocks * 64) as u64;
+                consumed += full_blocks * 64;
+            } else {
+                // unit_bytes == 2 (up to 16 channels)
+                let ch_lo = n_ch.min(8);
+                let ch_hi = n_ch.min(16);
+                let base_slice = &data[consumed * 2..(consumed + full_blocks * 64) * 2];
+                for block in base_slice.chunks_exact(128) {
+                    let b0 = block[0];
+                    let b1 = block[1];
+                    let splat = u64::from_ne_bytes([b0, b1, b0, b1, b0, b1, b0, b1]);
+                    let mut all_same = true;
+                    for c in block.chunks_exact(8) {
+                        if u64::from_ne_bytes(c.try_into().unwrap()) != splat {
+                            all_same = false;
+                            break;
+                        }
+                    }
+
+                    if all_same {
+                        let mask = u16::from_le_bytes([b0, b1]);
+                        for ch in 0..ch_hi {
+                            let word = if ((mask >> ch) & 1) != 0 { u64::MAX } else { 0 };
+                            self.words[ch].push(word);
+                        }
+                        for ch in ch_hi..n_ch {
+                            self.words[ch].push(0);
+                        }
+                    } else {
+                        let mut planar = [0u64; 16];
+                        for (g, chunk) in block.chunks_exact(16).enumerate() {
+                            let lo = u64::from_le_bytes([
+                                chunk[0], chunk[2], chunk[4], chunk[6],
+                                chunk[8], chunk[10], chunk[12], chunk[14],
+                            ]);
+                            let hi = u64::from_le_bytes([
+                                chunk[1], chunk[3], chunk[5], chunk[7],
+                                chunk[9], chunk[11], chunk[13], chunk[15],
+                            ]);
+                            let t_lo = transpose_8x8(lo).to_le_bytes();
+                            let t_hi = transpose_8x8(hi).to_le_bytes();
+                            let shift = (g * 8) as u32;
+                            for ch in 0..ch_lo {
+                                planar[ch] |= (t_lo[ch] as u64) << shift;
+                            }
+                            for ch in 8..ch_hi {
+                                planar[ch] |= (t_hi[ch - 8] as u64) << shift;
+                            }
+                        }
+                        for (ch, &word) in planar.iter().enumerate().take(ch_hi) {
+                            self.words[ch].push(word);
+                        }
+                        for ch in ch_hi..n_ch {
+                            self.words[ch].push(0);
+                        }
+                    }
+                }
+                self.sample_count += (full_blocks * 64) as u64;
+                consumed += full_blocks * 64;
+            }
+        }
+
+        if consumed < total_samples {
+            self.push_interleaved_bytes_scalar(
+                &data[consumed * unit_bytes..total_samples * unit_bytes],
+                unit_bytes,
+            );
+        }
+
+        for p in &mut self.pyramids {
+            *p = None;
+        }
+    }
+
+    fn push_interleaved_bytes_scalar(&mut self, data: &[u8], unit_bytes: usize) {
+        let count = data.len() / unit_bytes;
+        if count == 0 {
+            return;
+        }
+        let start = self.sample_count;
+        let new_count = start + count as u64;
+        let needed_words = (new_count as usize).div_ceil(64);
+        for w in &mut self.words {
+            if w.len() < needed_words {
+                w.resize(needed_words, 0);
+            }
+        }
+        let n_ch = self.channels.len();
+        for (offset, chunk) in data.chunks_exact(unit_bytes).enumerate() {
+            let mut bytes = [0u8; 8];
+            bytes[..unit_bytes].copy_from_slice(chunk);
+            let mut m = u64::from_le_bytes(bytes);
+            if m == 0 {
+                continue;
+            }
+            let idx = start + offset as u64;
+            let word_idx = (idx / 64) as usize;
+            let bit = 1u64 << ((idx % 64) as u32);
+            while m != 0 {
+                let ch = m.trailing_zeros() as usize;
+                if ch < n_ch {
+                    self.words[ch][word_idx] |= bit;
+                }
+                m &= m - 1;
+            }
+        }
+        self.sample_count = new_count;
     }
 
     /// Append a planar 64-sample block across all channels (zero-transpose DSLogic ingest path).
@@ -277,13 +472,71 @@ impl CaptureStore {
             .ok_or(CoreError::ChannelOutOfRange(channel, self.channels.len()))
     }
 
-    /// Build or refresh all summary pyramids upfront.
+    /// Build or refresh all summary pyramids upfront (parallel across channels for large captures).
     pub fn build_pyramids(&mut self) {
-        for ch in 0..self.channels.len() {
-            if self.pyramids[ch].is_none() {
-                self.pyramids[ch] = Some(ChannelPyramid::build(&self.words[ch], self.sample_count));
+        let missing: Vec<usize> = (0..self.channels.len())
+            .filter(|&ch| self.pyramids[ch].is_none())
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let sample_count = self.sample_count;
+        if sample_count >= 500_000 && missing.len() > 1 {
+            let built: Vec<(usize, ChannelPyramid)> = std::thread::scope(|s| {
+                let handles: Vec<_> = missing
+                    .iter()
+                    .map(|&ch| {
+                        let words = self.words[ch].as_slice();
+                        s.spawn(move || (ch, ChannelPyramid::build(words, sample_count)))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("pyramid worker thread panicked"))
+                    .collect()
+            });
+            for (ch, pyr) in built {
+                self.pyramids[ch] = Some(pyr);
+            }
+        } else {
+            for ch in missing {
+                self.pyramids[ch] = Some(ChannelPyramid::build(&self.words[ch], sample_count));
             }
         }
+    }
+
+    /// O(1) channel summary `(initial_level, final_level, exact_edge_count)` when pyramids are built,
+    /// or a zero-allocation bit-parallel pass otherwise.
+    pub fn quick_channel_summary(&self, channel: usize) -> Result<(u8, u8, u64)> {
+        if channel >= self.channels.len() {
+            return Err(CoreError::ChannelOutOfRange(channel, self.channels.len()));
+        }
+        if self.sample_count == 0 {
+            return Ok((0, 0, 0));
+        }
+        let words = &self.words[channel];
+        let initial = bit_at(words, 0);
+        let final_lvl = bit_at(words, self.sample_count - 1);
+        if let Some(pyr) = &self.pyramids[channel] {
+            return Ok((initial, final_lvl, pyr.total_edges()));
+        }
+        // Zero-allocation fallback if pyramid hasn't been built yet.
+        let full_words = (self.sample_count / 64) as usize;
+        let rem_bits = (self.sample_count % 64) as u32;
+        let mut prev_bit = initial as u64;
+        let mut edges = 0u64;
+        for &w in &words[..full_words] {
+            let shifted = (w << 1) | prev_bit;
+            edges += (w ^ shifted).count_ones() as u64;
+            prev_bit = (w >> 63) & 1;
+        }
+        if rem_bits > 0 {
+            let w = words[full_words];
+            let mask = (1u64 << rem_bits) - 1;
+            let shifted = (w << 1) | prev_bit;
+            edges += ((w ^ shifted) & mask).count_ones() as u64;
+        }
+        Ok((initial, final_lvl, edges))
     }
 
     /// Query `num_bins` peak/glitch-preserving summary bins for `[start_sample, end_sample)`.
@@ -303,6 +556,37 @@ impl CaptureStore {
         }
         let pyramid = self.pyramids[channel].as_ref().expect("pyramid built");
         Ok(pyramid.query(
+            &self.words[channel],
+            self.sample_count,
+            start_sample,
+            end_sample,
+            num_bins,
+        ))
+    }
+
+    /// Read-only `query_bins` usable under a shared `&CaptureStore` lock once `build_pyramids()`
+    /// has run (falls back to direct raw-window reduction if a channel pyramid is missing).
+    pub fn query_bins_readonly(
+        &self,
+        channel: usize,
+        start_sample: u64,
+        end_sample: u64,
+        num_bins: usize,
+    ) -> Result<Vec<SummaryBin>> {
+        if channel >= self.channels.len() {
+            return Err(CoreError::ChannelOutOfRange(channel, self.channels.len()));
+        }
+        if let Some(pyramid) = &self.pyramids[channel] {
+            return Ok(pyramid.query(
+                &self.words[channel],
+                self.sample_count,
+                start_sample,
+                end_sample,
+                num_bins,
+            ));
+        }
+        let empty = ChannelPyramid::default();
+        Ok(empty.query(
             &self.words[channel],
             self.sample_count,
             start_sample,
@@ -378,6 +662,7 @@ impl CaptureStore {
     }
 
     /// Bit-parallel backward scan returning the latest edge on `channel` with `sample <= max_sample_inclusive`.
+    /// Uses the channel's summary pyramid for `O(log N)` flat-region skipping when available.
     pub fn find_prev_edge(
         &self,
         channel: usize,
@@ -391,6 +676,12 @@ impl CaptureStore {
         }
 
         let words = &self.words[channel];
+        if let Some(pyr) = &self.pyramids[channel] {
+            return Ok(pyr
+                .find_prev_edge(words, self.sample_count, max_sample_inclusive)
+                .map(|(sample, level)| Edge { sample, level }));
+        }
+
         let limit = max_sample_inclusive.min(self.sample_count - 1);
         let last_word = (limit / 64) as usize;
 
@@ -423,6 +714,7 @@ impl CaptureStore {
     }
 
     /// Bit-parallel forward scan returning the earliest edge on `channel` with `sample >= min_sample_inclusive`.
+    /// Uses the channel's summary pyramid for `O(log N)` flat-region skipping when available.
     pub fn find_next_edge(
         &self,
         channel: usize,
@@ -436,6 +728,12 @@ impl CaptureStore {
         }
 
         let words = &self.words[channel];
+        if let Some(pyr) = &self.pyramids[channel] {
+            return Ok(pyr
+                .find_next_edge(words, self.sample_count, min_sample_inclusive)
+                .map(|(sample, level)| Edge { sample, level }));
+        }
+
         let s_start = min_sample_inclusive.max(1);
         let first_word = (s_start / 64) as usize;
         let last_word = ((self.sample_count - 1) / 64) as usize;
@@ -682,6 +980,8 @@ impl CaptureStore {
     ///
     /// Using [`crate::GlitchMode::RuntRatio`] compares each pulse width against the channel's
     /// own median pulse width so high-frequency clocks (e.g. 25 MHz SPI_CLK) are not false-flagged.
+    /// Streams edges via `find_next_edge` (pyramid-accelerated) so billion-sample captures
+    /// never allocate unbounded edge buffers.
     pub fn find_glitches(
         &self,
         channels: &[usize],
@@ -689,6 +989,8 @@ impl CaptureStore {
         max_results: usize,
     ) -> Result<Vec<crate::types::GlitchPulse>> {
         use crate::types::{GlitchMode, GlitchPulse};
+
+        const MEDIAN_SAMPLE_LIMIT: usize = 32_768;
 
         let sample_us = 1_000_000.0 / self.sample_rate as f64;
         let mut results = Vec::new();
@@ -703,19 +1005,34 @@ impl CaptureStore {
                 .channels
                 .get(ch)
                 .ok_or(CoreError::ChannelOutOfRange(ch, self.channels.len()))?;
-            let edges = self.edges_in_range(ch, 0, self.sample_count, None)?;
-            if edges.len() < 2 {
-                continue;
+
+            // O(1) skip for stuck / single-edge channels when pyramid is available.
+            if let Some(pyr) = &self.pyramids[ch] {
+                if pyr.total_edges() < 2 {
+                    continue;
+                }
             }
+
+            let Some(first_edge) = self.find_next_edge(ch, 1)? else {
+                continue;
+            };
 
             let threshold_samples: f64 = match mode {
                 GlitchMode::SingleSample => 1.0,
                 GlitchMode::MaxWidthSamples { max_samples } => max_samples.max(1) as f64,
                 GlitchMode::RuntRatio { ratio } => {
-                    let mut widths: Vec<u64> = edges
-                        .windows(2)
-                        .map(|w| w[1].sample.saturating_sub(w[0].sample))
-                        .collect();
+                    let mut widths: Vec<u64> = Vec::with_capacity(256);
+                    let mut prev = first_edge;
+                    while widths.len() < MEDIAN_SAMPLE_LIMIT {
+                        let Some(next) = self.find_next_edge(ch, prev.sample + 1)? else {
+                            break;
+                        };
+                        widths.push(next.sample.saturating_sub(prev.sample));
+                        prev = next;
+                    }
+                    if widths.is_empty() {
+                        continue;
+                    }
                     if widths.len() < 3 {
                         // Too few pulses to compute a meaningful median; fall back to 1-sample spike.
                         1.0
@@ -732,27 +1049,30 @@ impl CaptureStore {
                 continue;
             }
 
-            for w in edges.windows(2) {
-                let width = w[1].sample.saturating_sub(w[0].sample);
+            let mut prev = first_edge;
+            while let Some(next) = self.find_next_edge(ch, prev.sample + 1)? {
+                let width = next.sample.saturating_sub(prev.sample);
                 if width > 0 && (width as f64) <= threshold_samples {
                     // For RuntRatio, require the pulse to be strictly narrower than the median
                     // (avoid flagging uniform 1-sample square waves as glitches).
-                    if matches!(mode, GlitchMode::RuntRatio { .. }) && (width as f64) >= threshold_samples + 0.5 {
-                        continue;
-                    }
-                    results.push(GlitchPulse {
-                        channel: ch,
-                        channel_name: info.name.clone(),
-                        start_sample: w[0].sample,
-                        end_sample: w[1].sample,
-                        width_samples: width,
-                        width_us: width as f64 * sample_us,
-                        level: w[0].level,
-                    });
-                    if max_results > 0 && results.len() >= max_results {
-                        break;
+                    if !(matches!(mode, GlitchMode::RuntRatio { .. })
+                        && (width as f64) >= threshold_samples + 0.5)
+                    {
+                        results.push(GlitchPulse {
+                            channel: ch,
+                            channel_name: info.name.clone(),
+                            start_sample: prev.sample,
+                            end_sample: next.sample,
+                            width_samples: width,
+                            width_us: width as f64 * sample_us,
+                            level: prev.level,
+                        });
+                        if max_results > 0 && results.len() >= max_results {
+                            break;
+                        }
                     }
                 }
+                prev = next;
             }
             if max_results > 0 && results.len() >= max_results {
                 break;
@@ -766,4 +1086,18 @@ impl CaptureStore {
         Ok(results)
     }
 }
+
+/// Hacker's Delight 7-3 SWAR 8x8 bit-matrix transpose.
+/// Converts 8 consecutive 8-channel sample bytes packed in LE `u64` into 8 per-channel bytes.
+#[inline]
+fn transpose_8x8(mut x: u64) -> u64 {
+    let t = (x ^ (x >> 7)) & 0x00AA_00AA_00AA_00AA;
+    x ^= t ^ (t << 7);
+    let t = (x ^ (x >> 14)) & 0x0000_CCCC_0000_CCCC;
+    x ^= t ^ (t << 14);
+    let t = (x ^ (x >> 28)) & 0x0000_0000_F0F0_F0F0;
+    x ^= t ^ (t << 28);
+    x
+}
+
 

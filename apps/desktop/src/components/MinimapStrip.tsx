@@ -138,18 +138,39 @@ export function MinimapStrip({
         }
       }
 
-      // Glitch diamond markers along top
+      // Glitch diamond markers along top (pixel-deduplicated for dense glitch lists)
+      let lastGlitchPx = -Infinity;
+      let activeGlitchGx: number | null = null;
+      ctx.fillStyle = errColor;
+      ctx.strokeStyle = errColor;
+      ctx.lineWidth = 1.2;
       for (let i = 0; i < tab.glitches.length; i++) {
         const g = tab.glitches[i];
         const gx = (g.startSample / total) * w;
-        ctx.fillStyle = i === activeGlitchIndex ? "#ffffff" : errColor;
-        ctx.strokeStyle = errColor;
-        ctx.lineWidth = 1.2;
+        if (i === activeGlitchIndex) {
+          activeGlitchGx = gx;
+          continue;
+        }
+        if (gx - lastGlitchPx < 3) continue;
+        lastGlitchPx = gx;
         ctx.beginPath();
         ctx.moveTo(gx, 2);
         ctx.lineTo(gx + 3.5, 5.5);
         ctx.lineTo(gx, 9);
         ctx.lineTo(gx - 3.5, 5.5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+      if (activeGlitchGx !== null) {
+        ctx.fillStyle = "#ffffff";
+        ctx.strokeStyle = errColor;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(activeGlitchGx, 2);
+        ctx.lineTo(activeGlitchGx + 3.5, 5.5);
+        ctx.lineTo(activeGlitchGx, 9);
+        ctx.lineTo(activeGlitchGx - 3.5, 5.5);
         ctx.closePath();
         ctx.fill();
         ctx.stroke();

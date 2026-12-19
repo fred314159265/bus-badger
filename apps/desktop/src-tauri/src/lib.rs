@@ -12,16 +12,16 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, State};
 use tokio::task::JoinHandle;
 
 pub struct DesktopState {
     drivers: DriverRegistry,
-    decoders: DecoderRegistry,
-    sessions: Mutex<HashMap<String, CaptureStore>>,
-    scripts: Mutex<HashMap<String, ScriptDecoder>>,
+    decoders: Arc<DecoderRegistry>,
+    sessions: RwLock<HashMap<String, Arc<RwLock<CaptureStore>>>>,
+    scripts: Arc<Mutex<HashMap<String, ScriptDecoder>>>,
     watchers: Mutex<HashMap<String, JoinHandle<()>>>,
 }
 
@@ -35,11 +35,31 @@ impl DesktopState {
     pub fn new() -> Self {
         Self {
             drivers: bus_badger_drivers::default_registry(),
-            decoders: bus_badger_decoders::default_registry(),
-            sessions: Mutex::new(HashMap::new()),
-            scripts: Mutex::new(HashMap::new()),
+            decoders: Arc::new(bus_badger_decoders::default_registry()),
+            sessions: RwLock::new(HashMap::new()),
+            scripts: Arc::new(Mutex::new(HashMap::new())),
             watchers: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn get_session(&self, session_id: &str) -> Result<Arc<RwLock<CaptureStore>>, String> {
+        let sessions = self
+            .sessions
+            .read()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        sessions
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown session '{session_id}'"))
+    }
+
+    fn insert_session(&self, session_id: String, store: CaptureStore) -> Result<(), String> {
+        let mut sessions = self
+            .sessions
+            .write()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        sessions.insert(session_id, Arc::new(RwLock::new(store)));
+        Ok(())
     }
 }
 
@@ -120,9 +140,8 @@ fn summarize_capture(
 ) -> CaptureSessionInfo {
     let mut channels = Vec::with_capacity(store.num_channels());
     for ch in store.channels() {
-        let stats = store.channel_stats(ch.index).ok();
-        let (initial_level, final_level, edge_count) = stats
-            .map(|s| (s.initial_level, s.final_level, s.edge_count))
+        let (initial_level, final_level, edge_count) = store
+            .quick_channel_summary(ch.index)
             .unwrap_or((0, 0, 0));
         let stuck_level = if store.sample_count() > 0 && edge_count == 0 {
             Some(initial_level)
@@ -189,49 +208,57 @@ async fn run_capture(
     if cfg.sample_rate == 0 {
         cfg.sample_rate = 1_000_000;
     }
-    let mut store = dev.capture(&cfg).await.map_err(|e| e.to_string())?;
-    store.build_pyramids();
-    let info = summarize_capture(request.session_id.clone(), &store, None);
-    state
-        .sessions
-        .lock()
-        .map_err(|_| "session lock poisoned".to_string())?
-        .insert(request.session_id, store);
+    let store = dev.capture(&cfg).await.map_err(|e| e.to_string())?;
+    let session_id = request.session_id.clone();
+    let (store, info) = tokio::task::spawn_blocking(move || {
+        let mut store = store;
+        store.build_pyramids();
+        let info = summarize_capture(session_id, &store, None);
+        (store, info)
+    })
+    .await
+    .map_err(|e| format!("capture worker failed: {e}"))?;
+    state.insert_session(request.session_id, store)?;
     Ok(info)
 }
 
 #[tauri::command]
-fn load_sr_file(
+async fn load_sr_file(
     state: State<'_, DesktopState>,
     session_id: String,
     path: String,
 ) -> Result<CaptureSessionInfo, String> {
-    let (mut store, session_json) = load_sr_with_session(&path).map_err(|e| e.to_string())?;
-    store.build_pyramids();
-    let info = summarize_capture(session_id.clone(), &store, session_json);
-    state
-        .sessions
-        .lock()
-        .map_err(|_| "session lock poisoned".to_string())?
-        .insert(session_id, store);
+    let sid_clone = session_id.clone();
+    let (store, info) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (mut store, session_json) =
+            load_sr_with_session(&path).map_err(|e| e.to_string())?;
+        store.build_pyramids();
+        let info = summarize_capture(sid_clone, &store, session_json);
+        Ok((store, info))
+    })
+    .await
+    .map_err(|e| format!("load_sr_file worker failed: {e}"))??;
+    state.insert_session(session_id, store)?;
     Ok(info)
 }
 
 #[tauri::command]
-fn load_sr_bytes(
+async fn load_sr_bytes(
     state: State<'_, DesktopState>,
     session_id: String,
     bytes: Vec<u8>,
 ) -> Result<CaptureSessionInfo, String> {
-    let (mut store, session_json) =
-        load_sr_bytes_with_session(&bytes).map_err(|e| e.to_string())?;
-    store.build_pyramids();
-    let info = summarize_capture(session_id.clone(), &store, session_json);
-    state
-        .sessions
-        .lock()
-        .map_err(|_| "session lock poisoned".to_string())?
-        .insert(session_id, store);
+    let sid_clone = session_id.clone();
+    let (store, info) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (mut store, session_json) =
+            load_sr_bytes_with_session(&bytes).map_err(|e| e.to_string())?;
+        store.build_pyramids();
+        let info = summarize_capture(sid_clone, &store, session_json);
+        Ok((store, info))
+    })
+    .await
+    .map_err(|e| format!("load_sr_bytes worker failed: {e}"))??;
+    state.insert_session(session_id, store)?;
     Ok(info)
 }
 
@@ -242,11 +269,10 @@ fn rename_channel(
     channel: usize,
     name: String,
 ) -> Result<(), String> {
-    let mut sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| "session lock poisoned".to_string())?;
-    if let Some(store) = sessions.get_mut(&session_id) {
+    if let Ok(session) = state.get_session(&session_id) {
+        let mut store = session
+            .write()
+            .map_err(|_| "session lock poisoned".to_string())?;
         store
             .set_channel_name(channel, name)
             .map_err(|e| e.to_string())?;
@@ -255,45 +281,47 @@ fn rename_channel(
 }
 
 #[tauri::command]
-fn save_sr_file(
+async fn save_sr_file(
     state: State<'_, DesktopState>,
     session_id: String,
     path: String,
     session_json: Option<String>,
 ) -> Result<(), String> {
-    let sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| "session lock poisoned".to_string())?;
-    let store = sessions
-        .get(&session_id)
-        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
-    save_sr_with_session(store, &path, session_json.as_deref()).map_err(|e| e.to_string())
+    let session = state.get_session(&session_id)?;
+    tokio::task::spawn_blocking(move || {
+        let store = session
+            .read()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        save_sr_with_session(&store, &path, session_json.as_deref()).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("save_sr_file worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn export_capture_file(
+async fn export_capture_file(
     state: State<'_, DesktopState>,
     session_id: String,
     format: String,
     path: String,
 ) -> Result<(), String> {
-    let sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| "session lock poisoned".to_string())?;
-    let store = sessions
-        .get(&session_id)
-        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
-    match format.as_str() {
-        "vcd" => export_vcd(store, &path).map_err(|e| e.to_string()),
-        "csv" => export_csv(store, &path).map_err(|e| e.to_string()),
-        other => Err(format!("unsupported export format '{other}'")),
-    }
+    let session = state.get_session(&session_id)?;
+    tokio::task::spawn_blocking(move || {
+        let store = session
+            .read()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        match format.as_str() {
+            "vcd" => export_vcd(&store, &path).map_err(|e| e.to_string()),
+            "csv" => export_csv(&store, &path).map_err(|e| e.to_string()),
+            other => Err(format!("unsupported export format '{other}'")),
+        }
+    })
+    .await
+    .map_err(|e| format!("export_capture_file worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn query_waveform_bins(
+async fn query_waveform_bins(
     state: State<'_, DesktopState>,
     session_id: String,
     channel: usize,
@@ -301,21 +329,22 @@ fn query_waveform_bins(
     end_sample: u64,
     num_bins: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| "session lock poisoned".to_string())?;
-    let store = sessions
-        .get_mut(&session_id)
-        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
-    let bins = store
-        .query_bins(channel, start_sample, end_sample, num_bins.max(1))
-        .map_err(|e| e.to_string())?;
-    Ok(pack_bins(&bins))
+    let session = state.get_session(&session_id)?;
+    tokio::task::spawn_blocking(move || {
+        let store = session
+            .read()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        let bins = store
+            .query_bins_readonly(channel, start_sample, end_sample, num_bins.max(1))
+            .map_err(|e| e.to_string())?;
+        Ok(pack_bins(&bins))
+    })
+    .await
+    .map_err(|e| format!("query_waveform_bins worker failed: {e}"))?
 }
 
 fn pack_bins_batch(
-    store: &mut CaptureStore,
+    store: &CaptureStore,
     channels: &[usize],
     start_sample: u64,
     end_sample: u64,
@@ -326,7 +355,7 @@ fn pack_bins_batch(
     out.extend_from_slice(&(channels.len() as u32).to_le_bytes());
     for &ch in channels {
         let bins = store
-            .query_bins(ch, start_sample, end_sample, target_bins)
+            .query_bins_readonly(ch, start_sample, end_sample, target_bins)
             .map_err(|e| e.to_string())?;
         let packed = pack_bins(&bins);
         out.extend_from_slice(&(ch as u32).to_le_bytes());
@@ -337,7 +366,7 @@ fn pack_bins_batch(
 }
 
 #[tauri::command]
-fn query_waveform_bins_batch(
+async fn query_waveform_bins_batch(
     state: State<'_, DesktopState>,
     session_id: String,
     channels: Vec<usize>,
@@ -345,19 +374,20 @@ fn query_waveform_bins_batch(
     end_sample: u64,
     num_bins: usize,
 ) -> Result<tauri::ipc::Response, String> {
-    let mut sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| "session lock poisoned".to_string())?;
-    let store = sessions
-        .get_mut(&session_id)
-        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
-    let payload = pack_bins_batch(store, &channels, start_sample, end_sample, num_bins)?;
+    let session = state.get_session(&session_id)?;
+    let payload = tokio::task::spawn_blocking(move || {
+        let store = session
+            .read()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        pack_bins_batch(&store, &channels, start_sample, end_sample, num_bins)
+    })
+    .await
+    .map_err(|e| format!("query_waveform_bins_batch worker failed: {e}"))??;
     Ok(tauri::ipc::Response::new(payload))
 }
 
 #[tauri::command]
-fn query_edges(
+async fn query_edges(
     state: State<'_, DesktopState>,
     session_id: String,
     channel: usize,
@@ -365,192 +395,201 @@ fn query_edges(
     end_sample: u64,
     max_edges: Option<usize>,
 ) -> Result<Vec<Edge>, String> {
-    let sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| "session lock poisoned".to_string())?;
-    let store = sessions
-        .get(&session_id)
-        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
-    store
-        .edges_in_range(channel, start_sample, end_sample, max_edges)
-        .map_err(|e| e.to_string())
+    let session = state.get_session(&session_id)?;
+    tokio::task::spawn_blocking(move || {
+        let store = session
+            .read()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        store
+            .edges_in_range(channel, start_sample, end_sample, max_edges)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("query_edges worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn inspect_pulse_at(
+async fn inspect_pulse_at(
     state: State<'_, DesktopState>,
     session_id: String,
     channel: usize,
     sample: u64,
 ) -> Result<Option<PulseMeasurement>, String> {
-    let sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| "session lock poisoned".to_string())?;
-    let store = sessions
-        .get(&session_id)
-        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
-    store
-        .inspect_pulse_at(channel, sample)
-        .map_err(|e| e.to_string())
+    let session = state.get_session(&session_id)?;
+    tokio::task::spawn_blocking(move || {
+        let store = session
+            .read()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        store
+            .inspect_pulse_at(channel, sample)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("inspect_pulse_at worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn query_channel_activity(
+async fn query_channel_activity(
     state: State<'_, DesktopState>,
     session_id: String,
     channels: Vec<usize>,
     start_sample: u64,
     end_sample: u64,
 ) -> Result<Vec<ChannelActivityBounds>, String> {
-    let sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| "session lock poisoned".to_string())?;
-    let store = sessions
-        .get(&session_id)
-        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
-    store
-        .channel_viewport_activity(&channels, start_sample, end_sample)
-        .map_err(|e| e.to_string())
+    let session = state.get_session(&session_id)?;
+    tokio::task::spawn_blocking(move || {
+        let store = session
+            .read()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        store
+            .channel_viewport_activity(&channels, start_sample, end_sample)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("query_channel_activity worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn find_glitches(
+async fn find_glitches(
     state: State<'_, DesktopState>,
     session_id: String,
     channels: Vec<usize>,
     mode: GlitchMode,
     max_results: usize,
 ) -> Result<Vec<GlitchPulse>, String> {
-    let sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| "session lock poisoned".to_string())?;
-    let store = sessions
-        .get(&session_id)
-        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
-    store
-        .find_glitches(&channels, mode, max_results)
-        .map_err(|e| e.to_string())
+    let session = state.get_session(&session_id)?;
+    tokio::task::spawn_blocking(move || {
+        let store = session
+            .read()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        store
+            .find_glitches(&channels, mode, max_results)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("find_glitches worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn channel_stats(
+async fn channel_stats(
     state: State<'_, DesktopState>,
     session_id: String,
     channel: usize,
 ) -> Result<ChannelStats, String> {
-    let sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| "session lock poisoned".to_string())?;
-    let store = sessions
-        .get(&session_id)
-        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
-    store.channel_stats(channel).map_err(|e| e.to_string())
+    let session = state.get_session(&session_id)?;
+    tokio::task::spawn_blocking(move || {
+        let store = session
+            .read()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        store.channel_stats(channel).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("channel_stats worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn run_native_decoder(
+async fn run_native_decoder(
     state: State<'_, DesktopState>,
     session_id: String,
     decoder_id: String,
     channels: BTreeMap<String, usize>,
     options: BTreeMap<String, Value>,
 ) -> Result<NativeDecodeResponse, String> {
-    let sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| "session lock poisoned".to_string())?;
-    let store = sessions
-        .get(&session_id)
-        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
-    let dec = state
-        .decoders
-        .get(&decoder_id)
-        .ok_or_else(|| format!("unknown decoder '{decoder_id}'"))?;
-    let t0 = Instant::now();
-    let req = DecodeRequest {
-        channels,
-        options,
-        start_sample: None,
-        end_sample: None,
-    };
-    let frames = dec.decode(store, &req).map_err(|e| e.to_string())?;
-    Ok(NativeDecodeResponse {
-        frames,
-        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    let session = state.get_session(&session_id)?;
+    let decoders = Arc::clone(&state.decoders);
+    tokio::task::spawn_blocking(move || {
+        let store = session
+            .read()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        let dec = decoders
+            .get(&decoder_id)
+            .ok_or_else(|| format!("unknown decoder '{decoder_id}'"))?;
+        let t0 = Instant::now();
+        let req = DecodeRequest {
+            channels,
+            options,
+            start_sample: None,
+            end_sample: None,
+        };
+        let frames = dec.decode(&store, &req).map_err(|e| e.to_string())?;
+        Ok(NativeDecodeResponse {
+            frames,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
     })
+    .await
+    .map_err(|e| format!("run_native_decoder worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn run_script_decoder(
+async fn run_script_decoder(
     state: State<'_, DesktopState>,
     request: ScriptDecodeRequest,
 ) -> Result<ScriptDecodeResponse, String> {
-    let sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| "session lock poisoned".to_string())?;
-    let store = sessions
-        .get(&request.session_id)
-        .ok_or_else(|| format!("unknown session '{}'", request.session_id))?;
+    let session = state.get_session(&request.session_id)?;
+    let decoders = Arc::clone(&state.decoders);
+    let scripts = Arc::clone(&state.scripts);
+    tokio::task::spawn_blocking(move || {
+        let store = session
+            .read()
+            .map_err(|_| "session lock poisoned".to_string())?;
 
-    let t0 = Instant::now();
-    let script = match ScriptDecoder::compile(&request.source) {
-        Ok(s) => s,
-        Err(err) => {
-            return Ok(ScriptDecodeResponse {
+        let t0 = Instant::now();
+        let script = match ScriptDecoder::compile(&request.source) {
+            Ok(s) => s,
+            Err(err) => {
+                return Ok(ScriptDecodeResponse {
+                    ok: false,
+                    frames: Vec::new(),
+                    logs: Vec::new(),
+                    upstream_frames: Vec::new(),
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    diagnostic: Some(err.diagnostic()),
+                });
+            }
+        };
+
+        let mut upstream_frames = Vec::new();
+        if script.meta.kind == ScriptDecoderKind::Hla {
+            if let Some(ref input_id) = script.meta.input_decoder {
+                if let Some(native) = decoders.get(input_id) {
+                    let req = DecodeRequest {
+                        channels: request.input_channels.clone(),
+                        options: request.input_options.clone(),
+                        start_sample: None,
+                        end_sample: None,
+                    };
+                    upstream_frames = native.decode(&store, &req).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        match script.run(&store, &request.channels, &request.options, &upstream_frames) {
+            Ok(out) => {
+                if let Ok(mut guard) = scripts.lock() {
+                    guard.insert(script.meta.id.clone(), script);
+                }
+                Ok(ScriptDecodeResponse {
+                    ok: true,
+                    frames: out.frames,
+                    logs: out.logs,
+                    upstream_frames,
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    diagnostic: None,
+                })
+            }
+            Err(err) => Ok(ScriptDecodeResponse {
                 ok: false,
                 frames: Vec::new(),
                 logs: Vec::new(),
-                upstream_frames: Vec::new(),
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                diagnostic: Some(err.diagnostic()),
-            });
-        }
-    };
-
-    let mut upstream_frames = Vec::new();
-    if script.meta.kind == ScriptDecoderKind::Hla {
-        if let Some(ref input_id) = script.meta.input_decoder {
-            if let Some(native) = state.decoders.get(input_id) {
-                let req = DecodeRequest {
-                    channels: request.input_channels.clone(),
-                    options: request.input_options.clone(),
-                    start_sample: None,
-                    end_sample: None,
-                };
-                upstream_frames = native.decode(store, &req).map_err(|e| e.to_string())?;
-            }
-        }
-    }
-
-    match script.run(store, &request.channels, &request.options, &upstream_frames) {
-        Ok(out) => {
-            if let Ok(mut guard) = state.scripts.lock() {
-                guard.insert(script.meta.id.clone(), script);
-            }
-            Ok(ScriptDecodeResponse {
-                ok: true,
-                frames: out.frames,
-                logs: out.logs,
                 upstream_frames,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                diagnostic: None,
-            })
+                diagnostic: Some(err.diagnostic()),
+            }),
         }
-        Err(err) => Ok(ScriptDecodeResponse {
-            ok: false,
-            frames: Vec::new(),
-            logs: Vec::new(),
-            upstream_frames,
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            diagnostic: Some(err.diagnostic()),
-        }),
-    }
+    })
+    .await
+    .map_err(|e| format!("run_script_decoder worker failed: {e}"))?
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -917,7 +956,7 @@ mod tests {
         }
         store.build_pyramids();
 
-        let bytes = pack_bins_batch(&mut store, &[0, 1], 0, 4, 64).unwrap();
+        let bytes = pack_bins_batch(&store, &[0, 1], 0, 4, 64).unwrap();
         // Header: 4 bytes channel count + 2 * (8 bytes ch/len + 4 * 4 bytes bins) = 52 bytes
         assert_eq!(bytes.len(), 4 + 2 * (8 + 4 * 4));
         assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 2);

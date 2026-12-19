@@ -238,7 +238,10 @@ export function getSyntheticCapture(sessionId: string): SyntheticCapture | undef
   return sessionStore.get(sessionId);
 }
 
-/** Fast O(bins) glitch-preserving bin query matching bus-badger-core's SummaryBin semantics. */
+/**
+ * Fast O(numBins * log(edges)) glitch-preserving bin query matching bus-badger-core's
+ * SummaryBin semantics without scanning raw bitplanes on billion-sample captures.
+ */
 export function querySyntheticBins(
   sessionId: string,
   channel: number,
@@ -249,62 +252,62 @@ export function querySyntheticBins(
   const cap = sessionStore.get(sessionId);
   if (!cap || channel < 0 || channel >= cap.planes.length || numBins <= 0) return [];
   const plane = cap.planes[channel];
+  const edges = cap.edges[channel] ?? [];
+  const initLevel = getBit(plane, 0);
   const s0 = Math.max(0, Math.min(cap.sampleCount - 1, Math.floor(startSample)));
   const s1 = Math.max(s0 + 1, Math.min(cap.sampleCount, Math.ceil(endSample)));
   const span = Math.max(1, s1 - s0);
   const actualBins = Math.min(numBins, span);
   const out: PackedBin[] = new Array(actualBins);
 
+  // Fast path: flat channel with zero edges
+  if (edges.length === 0) {
+    for (let b = 0; b < actualBins; b++) {
+      out[b] = {
+        min: initLevel,
+        max: initLevel,
+        first: initLevel,
+        last: initLevel,
+        hasTransition: false,
+        edgeCount: 0,
+      };
+    }
+    return out;
+  }
+
   for (let b = 0; b < actualBins; b++) {
     const a = s0 + Math.floor((b * span) / actualBins);
-    const z = Math.max(a + 1, s0 + Math.floor(((b + 1) * span) / actualBins));
-    const clampedZ = Math.min(cap.sampleCount, z);
-    const first = getBit(plane, a);
-    let last = first;
-    let min: 0 | 1 = first;
-    let max: 0 | 1 = first;
-    let edgeCount = 0;
-    let prev = first;
+    const z = Math.min(
+      cap.sampleCount,
+      Math.max(a + 1, s0 + Math.floor(((b + 1) * span) / actualBins))
+    );
 
-    // Fast word-wise scan when spanning many samples so 1-sample glitches are ALWAYS preserved
-    let i = a + 1;
-    while (i < clampedZ) {
-      if ((i & 31) === 0 && i + 32 <= clampedZ) {
-        const w = plane[i >>> 5];
-        if (w === 0) {
-          min = 0;
-          if (prev === 1) edgeCount++;
-          prev = 0;
-          last = 0;
-          i += 32;
-          continue;
-        }
-        if (w === 0xffffffff) {
-          max = 1;
-          if (prev === 0) edgeCount++;
-          prev = 1;
-          last = 1;
-          i += 32;
-          continue;
-        }
-      }
-      const cur = getBit(plane, i);
-      if (cur < min) min = cur;
-      if (cur > max) max = cur;
-      if (cur !== prev) {
-        edgeCount++;
-        prev = cur;
-      }
-      last = cur;
-      i++;
+    // First edge strictly after `a` (internal to (a, z))
+    const startEdgeIdx = lowerBoundEdge(edges, a + 1);
+    const first: 0 | 1 = startEdgeIdx > 0 ? edges[startEdgeIdx - 1].level : initLevel;
+
+    // Fast path: next edge is outside this bin -> completely flat bin
+    if (startEdgeIdx >= edges.length || edges[startEdgeIdx].sample >= z) {
+      out[b] = {
+        min: first,
+        max: first,
+        first,
+        last: first,
+        hasTransition: false,
+        edgeCount: 0,
+      };
+      continue;
     }
 
+    const endEdgeIdx = lowerBoundEdge(edges, z);
+    const edgeCount = endEdgeIdx - startEdgeIdx;
+    const last: 0 | 1 = edges[endEdgeIdx - 1].level;
     out[b] = {
-      min,
-      max,
+      min: 0,
+      max: 1,
       first,
       last,
-      hasTransition: edgeCount > 0 || min !== max,
+      hasTransition: true,
       edgeCount,
     };
   }
@@ -504,13 +507,15 @@ export function computeSyntheticStats(sessionId: string, channel: number): Chann
 export function findSyntheticGlitches(
   sessionId: string,
   channels: number[],
-  rule: GlitchRule
+  rule: GlitchRule,
+  maxResults = 200
 ): GlitchPulse[] {
   const cap = sessionStore.get(sessionId);
   if (!cap) return [];
   const targets = channels.length > 0 ? channels : cap.planes.map((_, idx) => idx);
   const usPerSa = 1e6 / cap.sampleRate;
   const out: GlitchPulse[] = [];
+  const MEDIAN_LIMIT = 32_768;
 
   for (const ch of targets) {
     const edges = cap.edges[ch] ?? [];
@@ -522,8 +527,9 @@ export function findSyntheticGlitches(
     } else if (rule.mode === "max_width_ns") {
       threshold = Math.max(1, Math.floor((rule.maxNs / 1e9) * cap.sampleRate));
     } else {
+      const sampleEnd = Math.min(edges.length, MEDIAN_LIMIT + 1);
       const widths: number[] = [];
-      for (let i = 1; i < edges.length; i++) {
+      for (let i = 1; i < sampleEnd; i++) {
         widths.push(edges[i].sample - edges[i - 1].sample);
       }
       if (widths.length < 3) {
@@ -549,10 +555,19 @@ export function findSyntheticGlitches(
           widthUs: width * usPerSa,
           level: edges[i].level,
         });
+        if (maxResults > 0 && out.length >= maxResults) {
+          break;
+        }
       }
+    }
+    if (maxResults > 0 && out.length >= maxResults) {
+      break;
     }
   }
   out.sort((a, b) => a.startSample - b.startSample);
+  if (maxResults > 0 && out.length > maxResults) {
+    out.length = maxResults;
+  }
   return out;
 }
 

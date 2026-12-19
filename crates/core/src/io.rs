@@ -190,42 +190,49 @@ fn load_sr_with_session_from_reader<R: Read + std::io::Seek>(
 
     // Gather logic chunks: either `logic-1-1`, `logic-1-2`, ... or single `logic-1`.
     let prefix = format!("{capturefile}-");
-    let mut chunk_entries: Vec<(usize, String)> = Vec::new();
-    let mut single_entry: Option<String> = None;
+    let mut chunk_entries: Vec<(usize, usize, u64)> = Vec::new();
+    let mut single_entry: Option<(usize, u64)> = None;
 
     for i in 0..archive.len() {
-        let name = archive.by_index(i)?.name().to_string();
+        let entry = archive.by_index_raw(i)?;
+        let name = entry.name().to_string();
+        let uncompressed_size = entry.size();
         if name == capturefile {
-            single_entry = Some(name);
+            single_entry = Some((i, uncompressed_size));
         } else if let Some(rest) = name.strip_prefix(&prefix) {
             if let Ok(num) = rest.parse::<usize>() {
-                chunk_entries.push((num, name));
+                chunk_entries.push((num, i, uncompressed_size));
             }
         }
     }
-    chunk_entries.sort_by_key(|(num, _)| *num);
+    chunk_entries.sort_by_key(|(num, _, _)| *num);
 
-    let ordered_files: Vec<String> = if !chunk_entries.is_empty() {
-        chunk_entries.into_iter().map(|(_, n)| n).collect()
+    let ordered_indices: Vec<(usize, u64)> = if !chunk_entries.is_empty() {
+        chunk_entries
+            .into_iter()
+            .map(|(_, idx, sz)| (idx, sz))
+            .collect()
     } else if let Some(single) = single_entry {
         vec![single]
     } else {
         Vec::new()
     };
 
-    let mut raw = Vec::new();
-    let mut sample_buf = Vec::new();
+    let total_uncompressed_bytes: u64 = ordered_indices.iter().map(|(_, sz)| *sz).sum();
+    store.reserve_samples(total_uncompressed_bytes / unit_bytes as u64);
 
-    for entry_name in ordered_files {
+    let max_chunk_bytes = ordered_indices
+        .iter()
+        .map(|(_, sz)| *sz as usize)
+        .max()
+        .unwrap_or(0)
+        .min(16 * 1024 * 1024);
+    let mut raw = Vec::with_capacity(max_chunk_bytes);
+
+    for (entry_idx, _) in ordered_indices {
         raw.clear();
-        archive.by_name(&entry_name)?.read_to_end(&mut raw)?;
-        sample_buf.clear();
-        for chunk in raw.chunks_exact(unit_bytes) {
-            let mut bytes = [0u8; 8];
-            bytes[..unit_bytes].copy_from_slice(chunk);
-            sample_buf.push(u64::from_le_bytes(bytes));
-        }
-        store.push_interleaved_samples(&sample_buf);
+        archive.by_index(entry_idx)?.read_to_end(&mut raw)?;
+        store.push_interleaved_bytes(&raw, unit_bytes);
     }
 
     let session_json = match archive.by_name(BUS_BADGER_SESSION_MEMBER) {

@@ -38,3 +38,17 @@ bus-badger-drivers = { path = "crates/drivers" }
 bus-badger-decoders = { path = "crates/decoders" }
 bus-badger-script-runtime = { path = "crates/script-runtime" }
 bus-badger-mcp = { path = "crates/mcp" }
+
+# Keep billion-sample .sr decompression, planar transposition, and pyramid builds fast even in `tauri dev`.
+[profile.dev.package.bus-badger-core]
+opt-level = 3
+
+[profile.dev.package.zip]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+

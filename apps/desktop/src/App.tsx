@@ -50,6 +50,7 @@ import type {
   CaptureTab,
   ChannelConfig,
   DecodedFrame,
+  GlitchPulse,
   GlitchRule,
   HardwareAcquisitionSettings,
   InspectorTab,
@@ -488,12 +489,8 @@ async function hydrateLoadedSrFromSummary(
 
   const glitchRule: GlitchRule = { mode: "runt_ratio", ratio: 0.2 };
   const glitchScope = "non_clock" as const;
-  const glitches = await findGlitches(
-    id,
-    selectGlitchChannels(channels, glitchScope),
-    glitchRule,
-    cap.sampleRate
-  );
+  // Populated asynchronously after the tab opens so huge captures render immediately
+  const glitches: GlitchPulse[] = [];
 
   const span = Math.max(1, cap.sampleCount);
   const curA = Math.min(span, Math.max(0, saved?.cursors?.a ?? Math.floor(span * 0.15)));
@@ -880,9 +877,24 @@ export function App() {
     [activeTab, activeJsAnalyzerId, executeJsAnalyzer, notify]
   );
 
+  const scheduleBackgroundGlitchScan = useCallback((tab: CaptureTab) => {
+    const chs = selectGlitchChannels(tab.channels, tab.glitchScope);
+    if (chs.length === 0) return;
+    void findGlitches(tab.id, chs, tab.glitchRule, tab.recordedSampleRate)
+      .then((glitches) => {
+        setTabs((prev) =>
+          prev.map((t) => (t.id === tab.id ? { ...t, glitches } : t))
+        );
+      })
+      .catch(() => {
+        // Non-fatal: tab remains usable even if background glitch scan fails.
+      });
+  }, []);
+
   const openSrFromPath = useCallback(
     async (path: string) => {
       try {
+        notify(`Loading ${pathBasename(path)}…`);
         const id = `tab-file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const { tab, restoredSession } = await hydrateLoadedSrTab(id, path);
         setTabs((prev) => [...prev, tab]);
@@ -892,16 +904,18 @@ export function App() {
             ? `Opened ${tab.title} (restored bus-badger-session.json)`
             : `Opened ${tab.title} (${tab.recordedSampleCount.toLocaleString()} samples, ${tab.channels.length} ch)`
         );
+        scheduleBackgroundGlitchScan(tab);
       } catch (err) {
         notify(`Open .sr failed: ${String(err)}`);
       }
     },
-    [notify]
+    [notify, scheduleBackgroundGlitchScan]
   );
 
   const handleOpenSrFileObject = useCallback(
     async (file: File) => {
       try {
+        notify(`Loading ${file.name}…`);
         const bytes = new Uint8Array(await file.arrayBuffer());
         const id = `tab-file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const { tab, restoredSession } = await hydrateLoadedSrBytes(id, file.name, bytes);
@@ -912,11 +926,12 @@ export function App() {
             ? `Opened ${tab.title} (restored bus-badger-session.json)`
             : `Opened ${tab.title} (${tab.recordedSampleCount.toLocaleString()} samples, ${tab.channels.length} ch)`
         );
+        scheduleBackgroundGlitchScan(tab);
       } catch (err) {
         notify(`Open ${file.name} failed: ${String(err)}`);
       }
     },
-    [notify]
+    [notify, scheduleBackgroundGlitchScan]
   );
 
   const handleOpenSrFile = useCallback(async () => {

@@ -451,6 +451,100 @@ mod tests {
         let names: Vec<&str> = store.channels().iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["CLK", "MOSI", "CS_N", "D3", "D4"]);
     }
+
+    #[test]
+    fn push_interleaved_bytes_matches_scalar_across_unit_sizes_and_alignment() {
+        for (unit_bytes, n_ch) in [(1usize, 8usize), (2, 16), (3, 20)] {
+            // Mix constant 64-sample runs, pseudo-random active blocks, and odd tail lengths.
+            let total_samples = 277usize;
+            let mut raw = Vec::with_capacity(total_samples * unit_bytes);
+            let mut masks = Vec::with_capacity(total_samples);
+            for i in 0..total_samples {
+                let val: u64 = if (64..128).contains(&i) {
+                    0x00A5_5A5A
+                } else if (128..192).contains(&i) {
+                    0
+                } else {
+                    ((i as u64).wrapping_mul(2654435761) >> 13) & ((1u64 << (unit_bytes * 8)) - 1)
+                };
+                let le = val.to_le_bytes();
+                raw.extend_from_slice(&le[..unit_bytes]);
+                masks.push(val);
+            }
+
+            let mut fast = CaptureStore::with_default_channels(1_000_000, n_ch).unwrap();
+            let split = 19 * unit_bytes;
+            fast.push_interleaved_bytes(&raw[..split], unit_bytes);
+            fast.push_interleaved_bytes(&raw[split..], unit_bytes);
+
+            let mut ref_store = CaptureStore::with_default_channels(1_000_000, n_ch).unwrap();
+            ref_store.push_interleaved_samples(&masks);
+
+            assert_eq!(fast.sample_count(), ref_store.sample_count());
+            for ch in 0..n_ch {
+                assert_eq!(
+                    fast.channel_words(ch).unwrap(),
+                    ref_store.channel_words(ch).unwrap(),
+                    "mismatch on unit_bytes={unit_bytes}, ch={ch}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pyramid_accelerated_edge_search_and_quick_summary_match_linear_scan() {
+        let mut store = CaptureStore::with_default_channels(1_000_000, 3).unwrap();
+        let total = 100_000u64;
+        for ch in 0..3 {
+            store.fill_range(ch, 0, total, false).unwrap();
+        }
+        // Ch 0: edges right on L0 (1024) and L1 (32768) boundaries + sparse islands
+        store.fill_range(0, 1024, 2048, true).unwrap();
+        store.fill_range(0, 32_768, 32_769, true).unwrap();
+        store.fill_range(0, 80_000, 99_999, true).unwrap();
+        // Ch 1: stuck HIGH (0 edges)
+        store.fill_range(1, 0, total, true).unwrap();
+        // Ch 2: stuck LOW (0 edges)
+
+        let probes = [
+            0, 1, 500, 1023, 1024, 1025, 2047, 2048, 2049, 32_767, 32_768, 32_769, 50_000, 79_999,
+            80_000, 99_998, 99_999,
+        ];
+        let mut expected_next = Vec::new();
+        let mut expected_prev = Vec::new();
+        for ch in 0..3 {
+            for &p in &probes {
+                expected_next.push((ch, p, store.find_next_edge(ch, p).unwrap()));
+                expected_prev.push((ch, p, store.find_prev_edge(ch, p).unwrap()));
+            }
+        }
+
+        store.build_pyramids();
+
+        for (ch, p, exp) in expected_next {
+            assert_eq!(
+                store.find_next_edge(ch, p).unwrap(),
+                exp,
+                "find_next_edge mismatch on ch={ch} at probe={p}"
+            );
+        }
+        for (ch, p, exp) in expected_prev {
+            assert_eq!(
+                store.find_prev_edge(ch, p).unwrap(),
+                exp,
+                "find_prev_edge mismatch on ch={ch} at probe={p}"
+            );
+        }
+
+        for ch in 0..3 {
+            let stats = store.channel_stats(ch).unwrap();
+            let (init, fin, edges) = store.quick_channel_summary(ch).unwrap();
+            assert_eq!(
+                (init, fin, edges),
+                (stats.initial_level, stats.final_level, stats.edge_count)
+            );
+        }
+    }
 }
 
 

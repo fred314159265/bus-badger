@@ -874,23 +874,63 @@ export function WaveformViewport({
           }
         }
 
-        // Draw anchored glitch highlights & callout badge on this channel
-        const chGlitches = tab.glitches.filter((g) => g.channel === ch.index);
-        for (const g of chGlitches) {
+        // Draw anchored glitch highlights & non-overlapping callout badges on this channel
+        // (pixel-culled so dense captures with hundreds/thousands of glitches stay at 60fps)
+        let focusedGlitch: (typeof tab.glitches)[number] | null = null;
+        let lastHighlightX = -Infinity;
+        let lastBadgeRightX = -Infinity;
+        ctx.font = "600 9.5px 'JetBrains Mono', monospace";
+
+        for (let gi = 0; gi < tab.glitches.length; gi++) {
+          const g = tab.glitches[gi];
+          if (g.channel !== ch.index) continue;
           const gx1 = sampleToX(g.startSample);
           const gx2 = Math.max(gx1 + 3, sampleToX(g.endSample));
           if (gx2 < -20 || gx1 > canvasWidth + 20) continue;
-          const isFocus = g.id === activeGlitchId;
+          if (g.id === activeGlitchId) {
+            focusedGlitch = g;
+            continue;
+          }
 
-          ctx.fillStyle = isFocus ? "rgba(239, 68, 68, 0.36)" : "rgba(239, 68, 68, 0.22)";
+          if (gx1 - lastHighlightX >= 3) {
+            ctx.fillStyle = "rgba(239, 68, 68, 0.22)";
+            ctx.fillRect(gx1 - 2, row.y + 1, gx2 - gx1 + 4, row.height - 2);
+            ctx.strokeStyle = errCol;
+            ctx.lineWidth = 1.2;
+            ctx.strokeRect(gx1 - 2, row.y + 1.5, gx2 - gx1 + 4, row.height - 3);
+            lastHighlightX = gx1;
+          }
+
+          // Only draw callout badge when it won't pile on top of the previous badge
+          const approxBx = Math.max(4, gx2 + 5);
+          if (approxBx > lastBadgeRightX + 8) {
+            const badgeText = `GLITCH ${g.widthUs.toFixed(1)} µs`;
+            const tw = ctx.measureText(badgeText).width + 10;
+            const bx = Math.min(canvasWidth - tw - 4, approxBx);
+            if (bx > lastBadgeRightX + 6) {
+              const by = row.y + 3;
+              ctx.fillStyle = errCol;
+              ctx.beginPath();
+              ctx.roundRect(bx, by, tw, 15, 3);
+              ctx.fill();
+              ctx.fillStyle = "#ffffff";
+              ctx.fillText(badgeText, bx + 5, by + 10.5);
+              lastBadgeRightX = bx + tw;
+            }
+          }
+        }
+
+        // Always render the focused glitch on top so stepping through glitches stays prominent
+        if (focusedGlitch) {
+          const gx1 = sampleToX(focusedGlitch.startSample);
+          const gx2 = Math.max(gx1 + 3, sampleToX(focusedGlitch.endSample));
+          ctx.fillStyle = "rgba(239, 68, 68, 0.36)";
           ctx.fillRect(gx1 - 2, row.y + 1, gx2 - gx1 + 4, row.height - 2);
           ctx.strokeStyle = errCol;
-          ctx.lineWidth = isFocus ? 1.8 : 1.2;
+          ctx.lineWidth = 1.8;
           ctx.strokeRect(gx1 - 2, row.y + 1.5, gx2 - gx1 + 4, row.height - 3);
 
-          // Callout badge
-          const badgeText = `GLITCH ${g.widthUs.toFixed(1)} µs`;
-          ctx.font = "600 9.5px 'JetBrains Mono', monospace";
+          const badgeText = `GLITCH ${focusedGlitch.widthUs.toFixed(1)} µs`;
           const tw = ctx.measureText(badgeText).width + 10;
           const bx = Math.min(canvasWidth - tw - 4, Math.max(4, gx2 + 5));
           const by = row.y + 3;
