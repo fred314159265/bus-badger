@@ -1,0 +1,769 @@
+use crate::error::{CoreError, Result};
+use crate::pyramid::{bit_at, ChannelPyramid, SummaryBin};
+use crate::types::{ChannelActivityBounds, ChannelInfo, ChannelStats, Edge, PulseMeasurement};
+
+/// Planar bit-packed logic capture store with per-channel multi-resolution summary pyramids.
+///
+/// Each channel is stored as `Vec<u64>` (64 samples per word, LSB = earliest sample).
+/// This layout directly matches DSLogic's `LA_CROSS_DATA` hardware format, consumes only
+/// 1 bit per sample per channel, and enables bit-parallel edge scanning & pyramid queries.
+#[derive(Debug, Clone)]
+pub struct CaptureStore {
+    sample_rate: u64,
+    sample_count: u64,
+    trigger_sample: Option<u64>,
+    channels: Vec<ChannelInfo>,
+    words: Vec<Vec<u64>>,
+    pyramids: Vec<Option<ChannelPyramid>>,
+}
+
+impl CaptureStore {
+    /// Create an empty capture with the given sample rate (Hz) and channel definitions.
+    pub fn new(sample_rate: u64, channels: Vec<ChannelInfo>) -> Result<Self> {
+        if sample_rate == 0 {
+            return Err(CoreError::InvalidConfig(
+                "sample_rate must be greater than 0".into(),
+            ));
+        }
+        if channels.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "capture must have at least one channel".into(),
+            ));
+        }
+        let n = channels.len();
+        Ok(Self {
+            sample_rate,
+            sample_count: 0,
+            trigger_sample: None,
+            channels,
+            words: vec![Vec::new(); n],
+            pyramids: vec![None; n],
+        })
+    }
+
+    /// Create an empty capture with `num_channels` default-named channels (`D0`, `D1`, ...).
+    pub fn with_default_channels(sample_rate: u64, num_channels: usize) -> Result<Self> {
+        let channels = (0..num_channels)
+            .map(|i| ChannelInfo::new(i, format!("D{i}")))
+            .collect();
+        Self::new(sample_rate, channels)
+    }
+
+    /// Pre-allocate planar bit storage for `sample_count` zero-initialized samples.
+    pub fn allocate(sample_rate: u64, channels: Vec<ChannelInfo>, sample_count: u64) -> Result<Self> {
+        let mut store = Self::new(sample_rate, channels)?;
+        let word_count = (sample_count as usize).div_ceil(64);
+        for ch_words in &mut store.words {
+            ch_words.resize(word_count, 0);
+        }
+        store.sample_count = sample_count;
+        Ok(store)
+    }
+
+    pub fn sample_rate(&self) -> u64 {
+        self.sample_rate
+    }
+
+    pub fn sample_count(&self) -> u64 {
+        self.sample_count
+    }
+
+    pub fn trigger_sample(&self) -> Option<u64> {
+        self.trigger_sample
+    }
+
+    pub fn set_trigger_sample(&mut self, sample: Option<u64>) {
+        self.trigger_sample = sample;
+    }
+
+    pub fn duration_seconds(&self) -> f64 {
+        self.sample_count as f64 / self.sample_rate as f64
+    }
+
+    pub fn num_channels(&self) -> usize {
+        self.channels.len()
+    }
+
+    pub fn channels(&self) -> &[ChannelInfo] {
+        &self.channels
+    }
+
+    pub fn channel_info(&self, channel: usize) -> Result<&ChannelInfo> {
+        self.channels
+            .get(channel)
+            .ok_or(CoreError::ChannelOutOfRange(channel, self.channels.len()))
+    }
+
+    pub fn set_channel_name(&mut self, channel: usize, name: impl Into<String>) -> Result<()> {
+        let len = self.channels.len();
+        let ch = self
+            .channels
+            .get_mut(channel)
+            .ok_or(CoreError::ChannelOutOfRange(channel, len))?;
+        ch.name = name.into();
+        Ok(())
+    }
+
+    /// Set a single sample bit on a channel (grows `sample_count` if `sample >= sample_count`).
+    #[inline]
+    pub fn set_sample(&mut self, channel: usize, sample: u64, high: bool) -> Result<()> {
+        if channel >= self.channels.len() {
+            return Err(CoreError::ChannelOutOfRange(channel, self.channels.len()));
+        }
+        let word_idx = (sample / 64) as usize;
+        let bit_off = (sample % 64) as u32;
+        if sample >= self.sample_count {
+            self.sample_count = sample + 1;
+            let needed = (self.sample_count as usize).div_ceil(64);
+            for w in &mut self.words {
+                if w.len() < needed {
+                    w.resize(needed, 0);
+                }
+            }
+        }
+        if high {
+            self.words[channel][word_idx] |= 1u64 << bit_off;
+        } else {
+            self.words[channel][word_idx] &= !(1u64 << bit_off);
+        }
+        self.pyramids[channel] = None;
+        Ok(())
+    }
+
+    /// Fill a contiguous range `[start, end)` on `channel` with `high`.
+    pub fn fill_range(&mut self, channel: usize, start: u64, end: u64, high: bool) -> Result<()> {
+        if channel >= self.channels.len() {
+            return Err(CoreError::ChannelOutOfRange(channel, self.channels.len()));
+        }
+        if start >= end {
+            return Ok(());
+        }
+        if end > self.sample_count {
+            self.sample_count = end;
+            let needed = (self.sample_count as usize).div_ceil(64);
+            for w in &mut self.words {
+                if w.len() < needed {
+                    w.resize(needed, 0);
+                }
+            }
+        }
+        let ch_words = &mut self.words[channel];
+        let mut pos = start;
+        while pos < end {
+            let word_idx = (pos / 64) as usize;
+            let bit_off = (pos % 64) as u32;
+            let take = ((64 - bit_off) as u64).min(end - pos) as u32;
+            let mask = if take == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << take) - 1) << bit_off
+            };
+            if high {
+                ch_words[word_idx] |= mask;
+            } else {
+                ch_words[word_idx] &= !mask;
+            }
+            pos += take as u64;
+        }
+        self.pyramids[channel] = None;
+        Ok(())
+    }
+
+    /// Append interleaved samples where each sample is a bitmask in `u64` (bit `i` = channel `i`).
+    pub fn push_interleaved_samples(&mut self, samples: &[u64]) {
+        if samples.is_empty() {
+            return;
+        }
+        let start = self.sample_count;
+        let new_count = start + samples.len() as u64;
+        let needed_words = (new_count as usize).div_ceil(64);
+        for w in &mut self.words {
+            if w.len() < needed_words {
+                w.resize(needed_words, 0);
+            }
+        }
+        let n_ch = self.channels.len();
+        for (offset, &mask) in samples.iter().enumerate() {
+            let idx = start + offset as u64;
+            let word_idx = (idx / 64) as usize;
+            let bit = 1u64 << ((idx % 64) as u32);
+            let mut m = mask;
+            while m != 0 {
+                let ch = m.trailing_zeros() as usize;
+                if ch < n_ch {
+                    self.words[ch][word_idx] |= bit;
+                }
+                m &= m - 1;
+            }
+        }
+        self.sample_count = new_count;
+        for p in &mut self.pyramids {
+            *p = None;
+        }
+    }
+
+    /// Append a planar 64-sample block across all channels (zero-transpose DSLogic ingest path).
+    pub fn push_planar_block(&mut self, channel_words: &[u64], valid_samples: u64) -> Result<()> {
+        if channel_words.len() != self.channels.len() {
+            return Err(CoreError::InvalidConfig(format!(
+                "expected {} channel words, got {}",
+                self.channels.len(),
+                channel_words.len()
+            )));
+        }
+        if valid_samples == 0 || valid_samples > 64 {
+            return Err(CoreError::InvalidConfig(
+                "valid_samples must be in 1..=64".into(),
+            ));
+        }
+        if self.sample_count % 64 == 0 {
+            let mask = if valid_samples == 64 {
+                u64::MAX
+            } else {
+                (1u64 << valid_samples) - 1
+            };
+            for (ch, &w) in channel_words.iter().enumerate() {
+                self.words[ch].push(w & mask);
+                self.pyramids[ch] = None;
+            }
+            self.sample_count += valid_samples;
+            Ok(())
+        } else {
+            // Fallback for unaligned tail appends.
+            for s in 0..valid_samples {
+                let target = self.sample_count;
+                for (ch, &w) in channel_words.iter().enumerate() {
+                    self.set_sample(ch, target, ((w >> s) & 1) != 0)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Read logic level (`0` or `1`) at `sample` on `channel`.
+    #[inline]
+    pub fn sample_at(&self, channel: usize, sample: u64) -> Result<u8> {
+        if channel >= self.channels.len() {
+            return Err(CoreError::ChannelOutOfRange(channel, self.channels.len()));
+        }
+        if sample >= self.sample_count {
+            return Ok(0);
+        }
+        Ok(bit_at(&self.words[channel], sample))
+    }
+
+    /// Read all channels at `sample` packed into a `u64` bitmask (bit `i` = channel `i`).
+    #[inline]
+    pub fn sample_mask_at(&self, sample: u64) -> u64 {
+        if sample >= self.sample_count {
+            return 0;
+        }
+        let word_idx = (sample / 64) as usize;
+        let bit_off = (sample % 64) as u32;
+        let mut mask = 0u64;
+        for (ch, ch_words) in self.words.iter().enumerate().take(64) {
+            if let Some(&w) = ch_words.get(word_idx) {
+                mask |= ((w >> bit_off) & 1) << ch;
+            }
+        }
+        mask
+    }
+
+    /// Access raw planar 64-sample words for a channel.
+    pub fn channel_words(&self, channel: usize) -> Result<&[u64]> {
+        self.words
+            .get(channel)
+            .map(Vec::as_slice)
+            .ok_or(CoreError::ChannelOutOfRange(channel, self.channels.len()))
+    }
+
+    /// Build or refresh all summary pyramids upfront.
+    pub fn build_pyramids(&mut self) {
+        for ch in 0..self.channels.len() {
+            if self.pyramids[ch].is_none() {
+                self.pyramids[ch] = Some(ChannelPyramid::build(&self.words[ch], self.sample_count));
+            }
+        }
+    }
+
+    /// Query `num_bins` peak/glitch-preserving summary bins for `[start_sample, end_sample)`.
+    pub fn query_bins(
+        &mut self,
+        channel: usize,
+        start_sample: u64,
+        end_sample: u64,
+        num_bins: usize,
+    ) -> Result<Vec<SummaryBin>> {
+        if channel >= self.channels.len() {
+            return Err(CoreError::ChannelOutOfRange(channel, self.channels.len()));
+        }
+        if self.pyramids[channel].is_none() {
+            self.pyramids[channel] =
+                Some(ChannelPyramid::build(&self.words[channel], self.sample_count));
+        }
+        let pyramid = self.pyramids[channel].as_ref().expect("pyramid built");
+        Ok(pyramid.query(
+            &self.words[channel],
+            self.sample_count,
+            start_sample,
+            end_sample,
+            num_bins,
+        ))
+    }
+
+    /// Fast bit-parallel scan returning all edges on `channel` within `[start, end)`.
+    /// An edge at sample `s > 0` exists iff `sample_at(ch, s) != sample_at(ch, s - 1)`.
+    pub fn edges_in_range(
+        &self,
+        channel: usize,
+        start: u64,
+        end: u64,
+        max_edges: Option<usize>,
+    ) -> Result<Vec<Edge>> {
+        if channel >= self.channels.len() {
+            return Err(CoreError::ChannelOutOfRange(channel, self.channels.len()));
+        }
+        if self.sample_count < 2 || start >= end {
+            return Ok(Vec::new());
+        }
+
+        let words = &self.words[channel];
+        let s_start = start.max(1).min(self.sample_count);
+        let s_end = end.min(self.sample_count);
+        if s_start >= s_end {
+            return Ok(Vec::new());
+        }
+
+        let limit = max_edges.unwrap_or(usize::MAX);
+        let mut edges = Vec::new();
+
+        let first_word = (s_start / 64) as usize;
+        let last_word = ((s_end - 1) / 64) as usize;
+
+        for w_idx in first_word..=last_word {
+            let word = words[w_idx];
+            let prev_bit = if w_idx == 0 {
+                word & 1
+            } else {
+                (words[w_idx - 1] >> 63) & 1
+            };
+            let shifted = (word << 1) | prev_bit;
+            let mut diff = word ^ shifted;
+
+            let word_base = (w_idx as u64) * 64;
+            if w_idx == first_word {
+                let low_bit = (s_start - word_base) as u32;
+                diff &= !((1u64 << low_bit) - 1);
+            }
+            if w_idx == last_word {
+                let valid_bits = (s_end - word_base) as u32;
+                if valid_bits < 64 {
+                    diff &= (1u64 << valid_bits) - 1;
+                }
+            }
+
+            while diff != 0 {
+                let tz = diff.trailing_zeros() as u64;
+                let sample = word_base + tz;
+                let level = ((word >> tz) & 1) as u8;
+                edges.push(Edge { sample, level });
+                if edges.len() >= limit {
+                    return Ok(edges);
+                }
+                diff &= diff - 1;
+            }
+        }
+
+        Ok(edges)
+    }
+
+    /// Bit-parallel backward scan returning the latest edge on `channel` with `sample <= max_sample_inclusive`.
+    pub fn find_prev_edge(
+        &self,
+        channel: usize,
+        max_sample_inclusive: u64,
+    ) -> Result<Option<Edge>> {
+        if channel >= self.channels.len() {
+            return Err(CoreError::ChannelOutOfRange(channel, self.channels.len()));
+        }
+        if self.sample_count < 2 || max_sample_inclusive == 0 {
+            return Ok(None);
+        }
+
+        let words = &self.words[channel];
+        let limit = max_sample_inclusive.min(self.sample_count - 1);
+        let last_word = (limit / 64) as usize;
+
+        for w_idx in (0..=last_word).rev() {
+            let word = words[w_idx];
+            let prev_bit = if w_idx == 0 {
+                word & 1
+            } else {
+                (words[w_idx - 1] >> 63) & 1
+            };
+            let shifted = (word << 1) | prev_bit;
+            let mut diff = word ^ shifted;
+
+            if w_idx == last_word {
+                let max_bit = (limit % 64) as u32;
+                if max_bit < 63 {
+                    diff &= (1u64 << (max_bit + 1)) - 1;
+                }
+            }
+
+            if diff != 0 {
+                let bit = 63 - diff.leading_zeros() as u64;
+                let sample = (w_idx as u64) * 64 + bit;
+                let level = ((word >> bit) & 1) as u8;
+                return Ok(Some(Edge { sample, level }));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Bit-parallel forward scan returning the earliest edge on `channel` with `sample >= min_sample_inclusive`.
+    pub fn find_next_edge(
+        &self,
+        channel: usize,
+        min_sample_inclusive: u64,
+    ) -> Result<Option<Edge>> {
+        if channel >= self.channels.len() {
+            return Err(CoreError::ChannelOutOfRange(channel, self.channels.len()));
+        }
+        if self.sample_count < 2 || min_sample_inclusive >= self.sample_count {
+            return Ok(None);
+        }
+
+        let words = &self.words[channel];
+        let s_start = min_sample_inclusive.max(1);
+        let first_word = (s_start / 64) as usize;
+        let last_word = ((self.sample_count - 1) / 64) as usize;
+
+        for w_idx in first_word..=last_word {
+            let word = words[w_idx];
+            let prev_bit = if w_idx == 0 {
+                word & 1
+            } else {
+                (words[w_idx - 1] >> 63) & 1
+            };
+            let shifted = (word << 1) | prev_bit;
+            let mut diff = word ^ shifted;
+
+            let word_base = (w_idx as u64) * 64;
+            if w_idx == first_word {
+                let low_bit = (s_start - word_base) as u32;
+                diff &= !((1u64 << low_bit) - 1);
+            }
+            if w_idx == last_word {
+                let valid_bits = (self.sample_count - word_base) as u32;
+                if valid_bits < 64 {
+                    diff &= (1u64 << valid_bits) - 1;
+                }
+            }
+
+            if diff != 0 {
+                let tz = diff.trailing_zeros() as u64;
+                let sample = word_base + tz;
+                let level = ((word >> tz) & 1) as u8;
+                return Ok(Some(Edge { sample, level }));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Inspect the contiguous HIGH or LOW pulse containing `sample` on `channel`.
+    ///
+    /// Returns `Ok(None)` when the capture is empty or the channel has no transitions at all.
+    pub fn inspect_pulse_at(
+        &self,
+        channel: usize,
+        sample: u64,
+    ) -> Result<Option<PulseMeasurement>> {
+        let info = self.channel_info(channel)?;
+        if self.sample_count == 0 {
+            return Ok(None);
+        }
+        let clamped = sample.min(self.sample_count - 1);
+        let level = self.sample_at(channel, clamped)?;
+        let prev = self.find_prev_edge(channel, clamped)?;
+        let next = self.find_next_edge(channel, clamped.saturating_add(1))?;
+
+        if prev.is_none() && next.is_none() {
+            return Ok(None);
+        }
+
+        let start_sample = prev.map_or(0, |e| e.sample);
+        let end_sample = next.map_or(self.sample_count, |e| e.sample);
+        let bounded = prev.is_some() && next.is_some();
+        let width_samples = end_sample.saturating_sub(start_sample);
+        let us_per_sample = 1_000_000.0 / self.sample_rate as f64;
+        let width_us = width_samples as f64 * us_per_sample;
+
+        let mut period_us = None;
+        let mut freq_hz = None;
+        let mut duty_percent = None;
+
+        if let (Some(e0), Some(e1)) = (prev, next) {
+            let period_samples = match self.find_next_edge(channel, e1.sample.saturating_add(1))? {
+                Some(e2) if e2.sample > e0.sample => Some(e2.sample - e0.sample),
+                _ if e0.sample > 0 => self
+                    .find_prev_edge(channel, e0.sample - 1)?
+                    .and_then(|ep| e1.sample.checked_sub(ep.sample))
+                    .filter(|&p| p > 0),
+                _ => None,
+            };
+
+            if let Some(p) = period_samples {
+                period_us = Some(p as f64 * us_per_sample);
+                freq_hz = Some(self.sample_rate as f64 / p as f64);
+                duty_percent = Some((width_samples as f64 / p as f64) * 100.0);
+            }
+        }
+
+        Ok(Some(PulseMeasurement {
+            channel,
+            channel_name: info.name.clone(),
+            level,
+            start_sample,
+            end_sample,
+            bounded,
+            width_samples,
+            width_us,
+            period_us,
+            freq_hz,
+            duty_percent,
+        }))
+    }
+
+    /// Compute visible edge endpoints and nearest off-screen edges for each requested channel
+    /// relative to viewport `[start_sample, end_sample)`.
+    pub fn channel_viewport_activity(
+        &self,
+        channels: &[usize],
+        start_sample: u64,
+        end_sample: u64,
+    ) -> Result<Vec<ChannelActivityBounds>> {
+        let targets: Vec<usize> = if channels.is_empty() {
+            (0..self.channels.len()).collect()
+        } else {
+            channels.to_vec()
+        };
+
+        let s0 = start_sample.min(self.sample_count);
+        let s1 = end_sample.min(self.sample_count).max(s0);
+        let mut out = Vec::with_capacity(targets.len());
+
+        for ch in targets {
+            let _ = self.channel_info(ch)?;
+            let first_visible_edge = if s0 < s1 {
+                self.find_next_edge(ch, s0)?
+                    .filter(|e| e.sample < s1)
+                    .map(|e| e.sample)
+            } else {
+                None
+            };
+            let last_visible_edge = if s0 < s1 {
+                self.find_prev_edge(ch, s1 - 1)?
+                    .filter(|e| e.sample >= s0)
+                    .map(|e| e.sample)
+            } else {
+                None
+            };
+            let prev_offscreen_edge = if s0 > 0 {
+                self.find_prev_edge(ch, s0 - 1)?.map(|e| e.sample)
+            } else {
+                None
+            };
+            let next_offscreen_edge = self.find_next_edge(ch, s1)?.map(|e| e.sample);
+
+            out.push(ChannelActivityBounds {
+                channel: ch,
+                first_visible_edge,
+                last_visible_edge,
+                prev_offscreen_edge,
+                next_offscreen_edge,
+            });
+        }
+
+        Ok(out)
+    }
+
+    /// Compute full statistics for `channel` (edge counts, duty cycle, pulse widths, estimated frequency).
+    pub fn channel_stats(&self, channel: usize) -> Result<ChannelStats> {
+        let info = self.channel_info(channel)?;
+        if self.sample_count == 0 {
+            return Ok(ChannelStats {
+                channel,
+                name: info.name.clone(),
+                sample_count: 0,
+                initial_level: 0,
+                final_level: 0,
+                edge_count: 0,
+                rising_edges: 0,
+                falling_edges: 0,
+                high_samples: 0,
+                duty_cycle: 0.0,
+                min_pulse_samples: None,
+                max_pulse_samples: None,
+                min_pulse_us: None,
+                max_pulse_us: None,
+                estimated_freq_hz: None,
+            });
+        }
+
+        let words = &self.words[channel];
+        let full_words = (self.sample_count / 64) as usize;
+        let rem_bits = (self.sample_count % 64) as u32;
+        let mut high_samples: u64 = 0;
+        for &w in &words[..full_words] {
+            high_samples += w.count_ones() as u64;
+        }
+        if rem_bits > 0 {
+            let mask = (1u64 << rem_bits) - 1;
+            high_samples += (words[full_words] & mask).count_ones() as u64;
+        }
+
+        let edges = self.edges_in_range(channel, 0, self.sample_count, None)?;
+        let mut rising = 0u64;
+        let mut falling = 0u64;
+        let mut min_pulse: Option<u64> = None;
+        let mut max_pulse: Option<u64> = None;
+        let mut first_rising: Option<u64> = None;
+        let mut last_rising: Option<u64> = None;
+
+        for (i, e) in edges.iter().enumerate() {
+            if e.level == 1 {
+                rising += 1;
+                if first_rising.is_none() {
+                    first_rising = Some(e.sample);
+                }
+                last_rising = Some(e.sample);
+            } else {
+                falling += 1;
+            }
+            if i > 0 {
+                let width = e.sample - edges[i - 1].sample;
+                min_pulse = Some(min_pulse.map_or(width, |m| m.min(width)));
+                max_pulse = Some(max_pulse.map_or(width, |m| m.max(width)));
+            }
+        }
+
+        let estimated_freq_hz = match (first_rising, last_rising) {
+            (Some(a), Some(b)) if rising >= 2 && b > a => {
+                let avg_period_samples = (b - a) as f64 / (rising - 1) as f64;
+                Some(self.sample_rate as f64 / avg_period_samples)
+            }
+            _ => None,
+        };
+
+        let sample_us = 1_000_000.0 / self.sample_rate as f64;
+        Ok(ChannelStats {
+            channel,
+            name: info.name.clone(),
+            sample_count: self.sample_count,
+            initial_level: bit_at(words, 0),
+            final_level: bit_at(words, self.sample_count - 1),
+            edge_count: edges.len() as u64,
+            rising_edges: rising,
+            falling_edges: falling,
+            high_samples,
+            duty_cycle: high_samples as f64 / self.sample_count as f64,
+            min_pulse_samples: min_pulse,
+            max_pulse_samples: max_pulse,
+            min_pulse_us: min_pulse.map(|p| p as f64 * sample_us),
+            max_pulse_us: max_pulse.map(|p| p as f64 * sample_us),
+            estimated_freq_hz,
+        })
+    }
+
+    /// Detect narrow or anomalous runt pulses across the specified channels.
+    ///
+    /// Using [`crate::GlitchMode::RuntRatio`] compares each pulse width against the channel's
+    /// own median pulse width so high-frequency clocks (e.g. 25 MHz SPI_CLK) are not false-flagged.
+    pub fn find_glitches(
+        &self,
+        channels: &[usize],
+        mode: crate::types::GlitchMode,
+        max_results: usize,
+    ) -> Result<Vec<crate::types::GlitchPulse>> {
+        use crate::types::{GlitchMode, GlitchPulse};
+
+        let sample_us = 1_000_000.0 / self.sample_rate as f64;
+        let mut results = Vec::new();
+        let target_channels: Vec<usize> = if channels.is_empty() {
+            (0..self.channels.len()).collect()
+        } else {
+            channels.to_vec()
+        };
+
+        for ch in target_channels {
+            let info = self
+                .channels
+                .get(ch)
+                .ok_or(CoreError::ChannelOutOfRange(ch, self.channels.len()))?;
+            let edges = self.edges_in_range(ch, 0, self.sample_count, None)?;
+            if edges.len() < 2 {
+                continue;
+            }
+
+            let threshold_samples: f64 = match mode {
+                GlitchMode::SingleSample => 1.0,
+                GlitchMode::MaxWidthSamples { max_samples } => max_samples.max(1) as f64,
+                GlitchMode::RuntRatio { ratio } => {
+                    let mut widths: Vec<u64> = edges
+                        .windows(2)
+                        .map(|w| w[1].sample.saturating_sub(w[0].sample))
+                        .collect();
+                    if widths.len() < 3 {
+                        // Too few pulses to compute a meaningful median; fall back to 1-sample spike.
+                        1.0
+                    } else {
+                        widths.sort_unstable();
+                        let median = widths[widths.len() / 2] as f64;
+                        let r = ratio.clamp(0.01, 0.95);
+                        (median * r).floor().max(0.0)
+                    }
+                }
+            };
+
+            if threshold_samples < 1.0 {
+                continue;
+            }
+
+            for w in edges.windows(2) {
+                let width = w[1].sample.saturating_sub(w[0].sample);
+                if width > 0 && (width as f64) <= threshold_samples {
+                    // For RuntRatio, require the pulse to be strictly narrower than the median
+                    // (avoid flagging uniform 1-sample square waves as glitches).
+                    if matches!(mode, GlitchMode::RuntRatio { .. }) && (width as f64) >= threshold_samples + 0.5 {
+                        continue;
+                    }
+                    results.push(GlitchPulse {
+                        channel: ch,
+                        channel_name: info.name.clone(),
+                        start_sample: w[0].sample,
+                        end_sample: w[1].sample,
+                        width_samples: width,
+                        width_us: width as f64 * sample_us,
+                        level: w[0].level,
+                    });
+                    if max_results > 0 && results.len() >= max_results {
+                        break;
+                    }
+                }
+            }
+            if max_results > 0 && results.len() >= max_results {
+                break;
+            }
+        }
+
+        results.sort_by_key(|g| (g.start_sample, g.channel));
+        if max_results > 0 && results.len() > max_results {
+            results.truncate(max_results);
+        }
+        Ok(results)
+    }
+}
+

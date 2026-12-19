@@ -1,0 +1,12 @@
+[package]
+name = "bus-badger-decoders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tier-1 compiled native Rust protocol decoders (UART, SPI, I2C) and signal analysis tools for Bus Badger"
+
+[dependencies]
+bus-badger-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

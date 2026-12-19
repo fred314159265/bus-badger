@@ -1,0 +1,17 @@
+[package]
+name = "bus-badger-driver-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pluggable hardware driver traits, capability descriptors, and DriverRegistry for Bus Badger"
+
+[dependencies]
+async-trait.workspace = true
+bus-badger-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+

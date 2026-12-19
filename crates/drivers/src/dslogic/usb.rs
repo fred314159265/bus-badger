@@ -1,0 +1,781 @@
+//! Pure-Rust cross-platform USB transport & FPGA state machine for DSLogic devices.
+//!
+//! Uses `nusb 0.2` (native WinUSB on Windows, IOKit on macOS, usbfs on Linux) with zero
+//! `libusb` C library or DLL dependencies. The protocol state machine is generic over
+//! [`DslTransport`] so the entire initialization, FPGA configuration, PGL12 security
+//! handshake, arming, streaming, overflow, and abort logic is unit-testable against a
+//! behavioral hardware simulator without physical hardware attached.
+
+use crate::dslogic::profiles::{load_bitstream, lookup_profile, DsLogicProfile, DS_VENDOR_ID};
+use crate::dslogic::protocol::{
+    encode_ctl_rd_pre, encode_ctl_wr, CrossDataUnpacker, DsLogicCapturePlan, DslSetting,
+    TriggerPosHeader, BM_FORCE_RDY, BM_FPGA_DONE, BM_FPGA_INIT_B, BM_GPIF_DONE, BM_LED_GREEN,
+    BM_LED_RED, BM_NONE, BM_SECU_PASS, BM_SECU_READY, BM_SYS_CLR, BM_SYS_OVERFLOW, BM_WR_INTRDY,
+    BM_WR_PROG_B, BM_WR_WORDWIDE, CMD_CTL_RD, CMD_CTL_RD_PRE, CMD_CTL_WR, CTR0_ADDR,
+    DSL_CTL_BULK_WR, DSL_CTL_HW_STATUS, DSL_CTL_I2C_REG, DSL_CTL_I2C_STATUS, DSL_CTL_INTRDY,
+    DSL_CTL_LED, DSL_CTL_NVM, DSL_CTL_PROG_B, DSL_CTL_START, DSL_CTL_STOP, DSL_CTL_WORDWIDE,
+    DSL_HDL_VERSION, DSL_SETTING_WORD_LEN, EP_BULK_IN, EP_BULK_OUT, HDL_VERSION_ADDR,
+    HEADER_SIZE_USB2, HW_STATUS_ADDR, SECU_CHECK, SECU_EEP_ADDR, SECU_START, SECU_STEPS,
+    SECU_TRY_CNT, SEC_CTRL_ADDR, SEC_DATA_ADDR, USB_INTERFACE, VTH_ADDR,
+};
+use async_trait::async_trait;
+use bus_badger_core::CaptureStore;
+use bus_badger_driver_api::{DeviceInfo, DriverError, Result};
+use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient};
+use nusb::{Endpoint, Interface, Speed};
+use std::time::{Duration, Instant};
+use tracing::{debug, info, warn};
+
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+const BULK_OUT_TIMEOUT: Duration = Duration::from_secs(5);
+const FPGA_POLL_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_FPGA_POLLS: usize = 1500;
+const BITSTREAM_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Format a stable `DeviceInfo::id` string for a discovered DSLogic USB device.
+pub fn format_device_id(vid: u16, pid: u16, bus_id: &str, address: u8) -> String {
+    format!("dslogic:{vid:04x}:{pid:04x}:{bus_id}-addr{address}")
+}
+
+/// Provide a clear, actionable platform-specific hint if USB open/claim fails.
+pub fn format_usb_open_hint(pid: u16, err: &dyn std::fmt::Display) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        format!(
+            "failed to open DSLogic (VID:PID 2A0E:{pid:04X}): {err}. \
+             On Windows, `nusb` requires the WinUSB driver bound to this USB device. \
+             If DSView's legacy libusbK/libusb-win32 driver is installed or no driver is bound, \
+             use Zadig (https://zadig.akeo.ie) to bind WinUSB to VID 2A0E / PID {pid:04X}."
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        format!(
+            "failed to open DSLogic (VID:PID 2A0E:{pid:04X}): {err}. \
+             On Linux, ensure a udev rule grants user access, e.g.: \
+             SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"2a0e\", MODE=\"0666\"."
+        )
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        format!("failed to open DSLogic (VID:PID 2A0E:{pid:04X}): {err}")
+    }
+}
+
+/// Enumerate all connected DSLogic U2Basic / Plus devices via `nusb`.
+pub async fn scan_dslogic_devices() -> Result<Vec<DeviceInfo>> {
+    let iter = nusb::list_devices()
+        .await
+        .map_err(|e| DriverError::Hardware(format!("USB device enumeration failed: {e}")))?;
+
+    let mut found = Vec::new();
+    for dev in iter {
+        if dev.vendor_id() != DS_VENDOR_ID {
+            continue;
+        }
+        let Some(profile) = lookup_profile(dev.vendor_id(), dev.product_id()) else {
+            debug!(
+                vid = format_args!("{:04X}", dev.vendor_id()),
+                pid = format_args!("{:04X}", dev.product_id()),
+                "Skipping unsupported DreamSourceLab USB PID"
+            );
+            continue;
+        };
+
+        if let Some(speed) = dev.speed() {
+            if !matches!(speed, Speed::High | Speed::Super | Speed::SuperPlus) {
+                warn!(
+                    model = profile.model,
+                    ?speed,
+                    "DSLogic device connected at sub-High-Speed USB; connect directly to a USB 2.0/3.0 port"
+                );
+            }
+        }
+
+        let bus_id = dev.bus_id().to_string();
+        let addr = dev.device_address();
+        let id = format_device_id(dev.vendor_id(), dev.product_id(), &bus_id, addr);
+        let serial = dev.serial_number().map(ToOwned::to_owned);
+
+        found.push(DeviceInfo {
+            id,
+            driver_id: "dslogic".into(),
+            vendor: profile.vendor.into(),
+            model: format!("{} ({})", profile.model, profile.revision),
+            serial,
+            usb_vid_pid: Some(format!("{:04x}:{:04x}", profile.vid, profile.pid)),
+            capabilities: profile.capabilities(),
+        });
+    }
+
+    Ok(found)
+}
+
+/// Outcome of awaiting the next Bulk IN completion on EP `0x86`.
+#[derive(Debug, Clone)]
+pub enum BulkInEvent {
+    Data(Vec<u8>),
+    Timeout,
+    Error(String),
+}
+
+/// Low-level USB transport abstraction implemented by [`NusbTransport`] (production)
+/// and behavioral hardware simulators (unit tests).
+#[async_trait]
+pub trait DslTransport: Send {
+    async fn control_out(&self, request: u8, data: &[u8]) -> Result<()>;
+    async fn control_in(&self, request: u8, length: u16) -> Result<Vec<u8>>;
+    async fn bulk_out(&mut self, data: &[u8]) -> Result<()>;
+    fn submit_bulk_in(&mut self, len: usize);
+    fn pending_bulk_in(&self) -> usize;
+    async fn next_bulk_in(&mut self, timeout: Duration) -> BulkInEvent;
+    fn cancel_all_bulk_in(&mut self);
+    async fn sleep(&self, dur: Duration);
+}
+
+/// Production `nusb 0.2` USB transport bound to a claimed DSLogic interface.
+pub struct NusbTransport {
+    interface: Interface,
+    ep_out: Endpoint<Bulk, Out>,
+    ep_in: Endpoint<Bulk, In>,
+}
+
+#[async_trait]
+impl DslTransport for NusbTransport {
+    async fn control_out(&self, request: u8, data: &[u8]) -> Result<()> {
+        self.interface
+            .control_out(
+                ControlOut {
+                    control_type: ControlType::Vendor,
+                    recipient: Recipient::Device,
+                    request,
+                    value: 0,
+                    index: 0,
+                    data,
+                },
+                CONTROL_TIMEOUT,
+            )
+            .await
+            .map_err(|e| DriverError::Hardware(format!("USB control OUT 0x{request:02X} failed: {e}")))
+    }
+
+    async fn control_in(&self, request: u8, length: u16) -> Result<Vec<u8>> {
+        self.interface
+            .control_in(
+                ControlIn {
+                    control_type: ControlType::Vendor,
+                    recipient: Recipient::Device,
+                    request,
+                    value: 0,
+                    index: 0,
+                    length,
+                },
+                CONTROL_TIMEOUT,
+            )
+            .await
+            .map_err(|e| DriverError::Hardware(format!("USB control IN 0x{request:02X} failed: {e}")))
+    }
+
+    async fn bulk_out(&mut self, data: &[u8]) -> Result<()> {
+        for chunk in data.chunks(BITSTREAM_CHUNK_SIZE) {
+            let mut buf = self.ep_out.allocate(chunk.len());
+            buf.extend_from_slice(chunk);
+            self.ep_out.submit(buf);
+            let completion = tokio::time::timeout(BULK_OUT_TIMEOUT, self.ep_out.next_complete())
+                .await
+                .map_err(|_| {
+                    self.ep_out.cancel_all();
+                    DriverError::Hardware("DSLogic Bulk OUT transfer timed out".into())
+                })?;
+            completion.into_result().map_err(|e| {
+                DriverError::Hardware(format!("DSLogic Bulk OUT transfer failed: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn submit_bulk_in(&mut self, len: usize) {
+        let mut buf = self.ep_in.allocate(len);
+        buf.set_requested_len(len);
+        self.ep_in.submit(buf);
+    }
+
+    fn pending_bulk_in(&self) -> usize {
+        self.ep_in.pending()
+    }
+
+    async fn next_bulk_in(&mut self, timeout: Duration) -> BulkInEvent {
+        match tokio::time::timeout(timeout, self.ep_in.next_complete()).await {
+            Ok(completion) => match completion.into_result() {
+                Ok(buf) => BulkInEvent::Data(buf.into_vec()),
+                Err(e) => BulkInEvent::Error(e.to_string()),
+            },
+            Err(_) => BulkInEvent::Timeout,
+        }
+    }
+
+    fn cancel_all_bulk_in(&mut self) {
+        self.ep_in.cancel_all();
+    }
+
+    async fn sleep(&self, dur: Duration) {
+        tokio::time::sleep(dur).await;
+    }
+}
+
+/// Active DSLogic controller generic over [`DslTransport`].
+pub struct DsLogicController<T: DslTransport> {
+    profile: &'static DsLogicProfile,
+    transport: T,
+}
+
+/// Concrete production USB handle backed by `nusb`.
+pub type DsLogicUsbHandle = DsLogicController<NusbTransport>;
+
+impl DsLogicUsbHandle {
+    /// Locate, open, initialize FPGA bitstream + security handshake + default VTH for `device_id`.
+    pub async fn open(device_id: &str) -> Result<(Self, DeviceInfo)> {
+        let iter = nusb::list_devices()
+            .await
+            .map_err(|e| DriverError::Hardware(format!("USB device enumeration failed: {e}")))?;
+
+        let mut matched: Option<(nusb::DeviceInfo, &'static DsLogicProfile, String)> = None;
+        for dev in iter {
+            if dev.vendor_id() != DS_VENDOR_ID {
+                continue;
+            }
+            let Some(profile) = lookup_profile(dev.vendor_id(), dev.product_id()) else {
+                continue;
+            };
+            let id = format_device_id(
+                dev.vendor_id(),
+                dev.product_id(),
+                dev.bus_id(),
+                dev.device_address(),
+            );
+            if id == device_id || device_id == "dslogic" {
+                matched = Some((dev, profile, id));
+                break;
+            }
+        }
+
+        let Some((usb_info, profile, resolved_id)) = matched else {
+            return Err(DriverError::DeviceNotFound(device_id.to_string()));
+        };
+
+        if let Some(speed) = usb_info.speed() {
+            if !matches!(speed, Speed::High | Speed::Super | Speed::SuperPlus) {
+                return Err(DriverError::Hardware(format!(
+                    "{} is connected at {speed:?}, which is too slow; High-Speed USB 2.0 (480 Mbps) or faster is required",
+                    profile.model
+                )));
+            }
+        }
+
+        let serial = usb_info.serial_number().map(ToOwned::to_owned);
+        let device = usb_info
+            .open()
+            .await
+            .map_err(|e| DriverError::Hardware(format_usb_open_hint(profile.pid, &e)))?;
+
+        let interface = device
+            .claim_interface(USB_INTERFACE)
+            .await
+            .map_err(|e| DriverError::Hardware(format_usb_open_hint(profile.pid, &e)))?;
+
+        let ep_out = interface.endpoint::<Bulk, Out>(EP_BULK_OUT).map_err(|e| {
+            DriverError::Hardware(format!(
+                "failed to open DSLogic Bulk OUT endpoint 0x{EP_BULK_OUT:02X}: {e}"
+            ))
+        })?;
+        let ep_in = interface.endpoint::<Bulk, In>(EP_BULK_IN).map_err(|e| {
+            DriverError::Hardware(format!(
+                "failed to open DSLogic Bulk IN endpoint 0x{EP_BULK_IN:02X}: {e}"
+            ))
+        })?;
+
+        let mut handle = Self::new(
+            profile,
+            NusbTransport {
+                interface,
+                ep_out,
+                ep_in,
+            },
+        );
+        handle.initialize_hardware().await?;
+
+        let info = DeviceInfo {
+            id: resolved_id,
+            driver_id: "dslogic".into(),
+            vendor: profile.vendor.into(),
+            model: format!("{} ({})", profile.model, profile.revision),
+            serial,
+            usb_vid_pid: Some(format!("{:04x}:{:04x}", profile.vid, profile.pid)),
+            capabilities: profile.capabilities(),
+        };
+
+        Ok((handle, info))
+    }
+}
+
+impl<T: DslTransport> DsLogicController<T> {
+    pub fn new(profile: &'static DsLogicProfile, transport: T) -> Self {
+        Self { profile, transport }
+    }
+
+    pub fn profile(&self) -> &'static DsLogicProfile {
+        self.profile
+    }
+
+    #[cfg(test)]
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    #[cfg(test)]
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
+    /// Ensure the FPGA bitstream is loaded, verify `HDL_VERSION == 0x0E`, run PGL12 security
+    /// handshake if required by the profile, and set initial default VTH (1.0 V).
+    pub async fn initialize_hardware(&mut self) -> Result<()> {
+        let hw_status = self.read_hw_status().await?;
+        let fpga_done = (hw_status & BM_FPGA_DONE) != 0;
+        info!(
+            model = self.profile.model,
+            hw_status = format_args!("0x{hw_status:02X}"),
+            fpga_done,
+            "Opened DSLogic USB interface"
+        );
+
+        if !fpga_done {
+            let bitstream = load_bitstream(self.profile.fpga_bitstream)?;
+            self.upload_fpga_bitstream(&bitstream).await?;
+        } else {
+            self.wr_reg(CTR0_ADDR, BM_NONE).await?;
+            let hdl_ver = self.read_hdl_version().await?;
+            if hdl_ver != DSL_HDL_VERSION {
+                warn!(
+                    found = format_args!("0x{hdl_ver:02X}"),
+                    expected = format_args!("0x{DSL_HDL_VERSION:02X}"),
+                    "Existing FPGA HDL version mismatch; reloading bitstream"
+                );
+                let bitstream = load_bitstream(self.profile.fpga_bitstream)?;
+                self.upload_fpga_bitstream(&bitstream).await?;
+            }
+        }
+
+        // Deassert CTR0 clear and verify HDL version.
+        self.wr_reg(CTR0_ADDR, BM_NONE).await?;
+        let hdl_ver = self.read_hdl_version().await?;
+        if hdl_ver != DSL_HDL_VERSION {
+            return Err(DriverError::Hardware(format!(
+                "incompatible DSLogic FPGA HDL version: got 0x{hdl_ver:02X}, expected 0x{DSL_HDL_VERSION:02X}"
+            )));
+        }
+
+        // Read security EEPROM keys & execute handshake on Pango PGL12 revisions.
+        let nvm_bytes = self
+            .rd_nvm(SECU_EEP_ADDR, (SECU_STEPS * 2) as u8)
+            .await?;
+        if self.profile.security_check {
+            let mut keys = [0u16; SECU_STEPS];
+            for i in 0..SECU_STEPS {
+                keys[i] = u16::from_le_bytes([nvm_bytes[i * 2], nvm_bytes[i * 2 + 1]]);
+            }
+            self.run_secu_check(&keys).await?;
+        }
+
+        // Set default 1.0 V threshold.
+        let (_, default_dac) = self.profile.vth_to_dac(1.0);
+        self.wr_reg(VTH_ADDR, default_dac).await?;
+
+        Ok(())
+    }
+
+    // ── Low-Level DSL Control & Register Helpers ──────────────────────────────
+
+    async fn ctl_wr(&self, dest: u8, offset: u16, data: &[u8]) -> Result<()> {
+        let payload = encode_ctl_wr(dest, offset, data)?;
+        self.transport
+            .control_out(CMD_CTL_WR, &payload)
+            .await
+            .map_err(|e| {
+                DriverError::Hardware(format!(
+                    "CMD_CTL_WR failed (dest={dest}, offset=0x{offset:04X}, len={}): {e}",
+                    data.len()
+                ))
+            })
+    }
+
+    async fn ctl_rd(&self, dest: u8, offset: u16, size: u8) -> Result<Vec<u8>> {
+        let pre = encode_ctl_rd_pre(dest, offset, size);
+        self.transport
+            .control_out(CMD_CTL_RD_PRE, &pre)
+            .await
+            .map_err(|e| {
+                DriverError::Hardware(format!(
+                    "CMD_CTL_RD_PRE failed (dest={dest}, offset=0x{offset:04X}, size={size}): {e}"
+                ))
+            })?;
+
+        // FX2 firmware requires a brief settle delay between RD_PRE and RD (`command.c:68`).
+        self.transport.sleep(Duration::from_millis(10)).await;
+
+        let data = self
+            .transport
+            .control_in(CMD_CTL_RD, size as u16)
+            .await
+            .map_err(|e| {
+                DriverError::Hardware(format!(
+                    "CMD_CTL_RD failed (dest={dest}, offset=0x{offset:04X}, size={size}): {e}"
+                ))
+            })?;
+
+        if data.len() < size as usize {
+            return Err(DriverError::Hardware(format!(
+                "CMD_CTL_RD short read (dest={dest}): got {} bytes, expected {size}",
+                data.len()
+            )));
+        }
+        Ok(data)
+    }
+
+    async fn read_hw_status(&self) -> Result<u8> {
+        let buf = self.ctl_rd(DSL_CTL_HW_STATUS, 0, 1).await?;
+        Ok(buf[0])
+    }
+
+    async fn poll_hw_status_bit(&self, bit: u8, label: &str) -> Result<u8> {
+        let start = Instant::now();
+        let mut polls = 0usize;
+        loop {
+            let status = self.read_hw_status().await?;
+            if (status & bit) != 0 {
+                return Ok(status);
+            }
+            polls += 1;
+            if start.elapsed() > FPGA_POLL_TIMEOUT || polls >= MAX_FPGA_POLLS {
+                return Err(DriverError::Hardware(format!(
+                    "timed out waiting for DSLogic HW_STATUS bit '{label}' (last status=0x{status:02X})"
+                )));
+            }
+            self.transport.sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    async fn wr_reg(&self, addr: u8, value: u8) -> Result<()> {
+        self.ctl_wr(DSL_CTL_I2C_REG, addr as u16, &[value]).await
+    }
+
+    async fn rd_reg(&self, addr: u8) -> Result<u8> {
+        let buf = self.ctl_rd(DSL_CTL_I2C_STATUS, addr as u16, 1).await?;
+        Ok(buf[0])
+    }
+
+    async fn read_hdl_version(&self) -> Result<u8> {
+        let buf = self
+            .ctl_rd(DSL_CTL_I2C_STATUS, 0, HDL_VERSION_ADDR + 1)
+            .await?;
+        Ok(buf[HDL_VERSION_ADDR as usize])
+    }
+
+    async fn rd_nvm(&self, addr: u16, len: u8) -> Result<Vec<u8>> {
+        self.ctl_rd(DSL_CTL_NVM, addr, len).await
+    }
+
+    // ── FPGA Configuration Sequence (`dsl.c:1300-1492`) ───────────────────────
+
+    async fn upload_fpga_bitstream(&mut self, bitstream: &[u8]) -> Result<()> {
+        info!(
+            file = self.profile.fpga_bitstream,
+            bytes = bitstream.len(),
+            "Uploading DSLogic FPGA bitstream"
+        );
+
+        // 1. Deassert PROG_B & turn off LEDs, then reassert PROG_B.
+        self.ctl_wr(DSL_CTL_PROG_B, 0, &[!BM_WR_PROG_B]).await?;
+        self.ctl_wr(DSL_CTL_LED, 0, &[!(BM_LED_GREEN | BM_LED_RED)])
+            .await?;
+        self.ctl_wr(DSL_CTL_PROG_B, 0, &[BM_WR_PROG_B]).await?;
+
+        // 2. Wait for FPGA INIT_B ready.
+        self.poll_hw_status_bit(BM_FPGA_INIT_B, "bmFPGA_INIT_B")
+            .await?;
+
+        // 3. Prepare GPIF for bulk bitstream upload.
+        self.ctl_wr(DSL_CTL_INTRDY, 0, &[!BM_WR_INTRDY]).await?;
+        let len = bitstream.len() as u32;
+        self.ctl_wr(
+            DSL_CTL_BULK_WR,
+            0,
+            &[
+                (len & 0xFF) as u8,
+                ((len >> 8) & 0xFF) as u8,
+                ((len >> 16) & 0xFF) as u8,
+            ],
+        )
+        .await?;
+
+        // 4. Stream `.bin` payload over Bulk OUT EP 0x02.
+        self.transport.bulk_out(bitstream).await?;
+
+        // 5. Signal end-of-data via INTRDY and wait for GPIF_DONE.
+        self.ctl_wr(DSL_CTL_INTRDY, 0, &[BM_WR_INTRDY]).await?;
+        self.poll_hw_status_bit(BM_GPIF_DONE, "bmGPIF_DONE").await?;
+
+        // 6. Deassert INTRDY and wait for FPGA_DONE.
+        self.ctl_wr(DSL_CTL_INTRDY, 0, &[!BM_WR_INTRDY]).await?;
+        self.poll_hw_status_bit(BM_FPGA_DONE, "bmFPGA_DONE").await?;
+
+        // 7. Turn on green status LED and enable 16-bit wordwide GPIF mode.
+        self.ctl_wr(DSL_CTL_LED, 0, &[BM_LED_GREEN]).await?;
+        self.ctl_wr(DSL_CTL_WORDWIDE, 0, &[BM_WR_WORDWIDE]).await?;
+
+        info!(
+            model = self.profile.model,
+            "DSLogic FPGA configuration complete"
+        );
+        Ok(())
+    }
+
+    // ── Pango PGL12 Security Handshake (`dsl.c:2623-2718`) ────────────────────
+
+    async fn run_secu_check(&self, encryption: &[u16; SECU_STEPS]) -> Result<()> {
+        // Reset security engine
+        self.wr_reg(SEC_CTRL_ADDR, 0).await?;
+        self.wr_reg(SEC_CTRL_ADDR + 1, 0).await?;
+        self.transport.sleep(Duration::from_millis(10)).await;
+        self.wr_reg(SEC_CTRL_ADDR, 1).await?;
+        self.wr_reg(SEC_CTRL_ADDR + 1, 0).await?;
+
+        if (self.rd_reg(SEC_CTRL_ADDR).await? & BM_SECU_PASS) != 0 {
+            return Err(DriverError::Hardware(
+                "DSLogic PGL12 security engine unexpectedly reported PASS before handshake".into(),
+            ));
+        }
+
+        self.secu_write(SECU_START, 0).await?;
+
+        let mut try_cnt = SECU_TRY_CNT;
+        for step in (0..SECU_STEPS).rev() {
+            if (self.rd_reg(SEC_CTRL_ADDR).await? & BM_SECU_PASS) != 0 {
+                return Err(DriverError::Hardware(
+                    "DSLogic PGL12 security check aborted early".into(),
+                ));
+            }
+            while (self.rd_reg(SEC_CTRL_ADDR).await? & BM_SECU_READY) == 0 {
+                if try_cnt == 0 {
+                    return Err(DriverError::Hardware(
+                        "DSLogic PGL12 security engine timed out waiting for READY".into(),
+                    ));
+                }
+                try_cnt -= 1;
+            }
+            let hi = self.rd_reg(SEC_DATA_ADDR + 1).await? as u16;
+            let lo = self.rd_reg(SEC_DATA_ADDR).await? as u16;
+            if ((hi << 8) | lo) != 0 {
+                return Err(DriverError::Hardware(
+                    "DSLogic PGL12 security check readback was non-zero".into(),
+                ));
+            }
+            self.secu_write(SECU_CHECK, encryption[step]).await?;
+        }
+
+        debug!("DSLogic PGL12 security handshake succeeded");
+        Ok(())
+    }
+
+    async fn secu_write(&self, cmd: u16, din: u16) -> Result<()> {
+        self.wr_reg(SEC_DATA_ADDR, (din & 0xFF) as u8).await?;
+        self.wr_reg(SEC_DATA_ADDR + 1, (din >> 8) as u8).await?;
+        self.wr_reg(SEC_CTRL_ADDR, (cmd & 0xFF) as u8).await?;
+        self.wr_reg(SEC_CTRL_ADDR + 1, (cmd >> 8) as u8).await?;
+        Ok(())
+    }
+
+    // ── FPGA Arm & Acquisition Execution ──────────────────────────────────────
+
+    async fn arm_fpga(&mut self, setting: &DslSetting) -> Result<()> {
+        // Set GPIF wordwide (16-bit).
+        self.ctl_wr(DSL_CTL_WORDWIDE, 0, &[BM_WR_WORDWIDE]).await?;
+
+        // Announce arm packet length in 16-bit words (186 words = 372 bytes).
+        let words = DSL_SETTING_WORD_LEN;
+        self.ctl_wr(
+            DSL_CTL_BULK_WR,
+            0,
+            &[
+                (words & 0xFF) as u8,
+                ((words >> 8) & 0xFF) as u8,
+                ((words >> 16) & 0xFF) as u8,
+            ],
+        )
+        .await?;
+
+        // Wait for FPGA `bmSYS_CLR`.
+        self.poll_hw_status_bit(BM_SYS_CLR, "bmSYS_CLR").await?;
+
+        // Send 372-byte `DSL_setting` over Bulk OUT EP 0x02.
+        let bytes = setting.to_bytes();
+        self.transport.bulk_out(&bytes).await?;
+
+        // Assert INTRDY high and confirm GPIF_DONE.
+        self.ctl_wr(DSL_CTL_INTRDY, 0, &[BM_WR_INTRDY]).await?;
+        let status = self.read_hw_status().await?;
+        if (status & BM_GPIF_DONE) == 0 {
+            return Err(DriverError::Hardware(format!(
+                "DSLogic arm FPGA failed: bmGPIF_DONE not set (status=0x{status:02X})"
+            )));
+        }
+
+        debug!("DSLogic FPGA armed successfully");
+        Ok(())
+    }
+
+    /// Execute a complete capture according to `plan`, returning a finalized `CaptureStore`.
+    pub async fn run_capture(&mut self, plan: &DsLogicCapturePlan) -> Result<CaptureStore> {
+        // 1. Apply logic threshold voltage DAC code.
+        self.wr_reg(VTH_ADDR, plan.vth_dac).await?;
+
+        // 2. Stop any prior GPIF acquisition cleanly.
+        self.ctl_wr(DSL_CTL_STOP, 0, &[]).await?;
+
+        // 3. Arm FPGA with capture settings and triggers.
+        self.arm_fpga(&plan.setting).await?;
+
+        // 4. Pre-submit Bulk IN transfer ring on EP 0x86 BEFORE `DSL_CTL_START`:
+        //    Transfer #0 is the 512-byte `ds_trigger_pos` header;
+        //    Transfers #1..=N are `LA_CROSS_DATA` sample buffers.
+        self.transport.submit_bulk_in(HEADER_SIZE_USB2);
+        for _ in 0..plan.num_transfers {
+            self.transport.submit_bulk_in(plan.transfer_size);
+        }
+
+        // 5. Start hardware acquisition!
+        if let Err(e) = self.ctl_wr(DSL_CTL_START, 0, &[]).await {
+            self.abort_and_drain().await;
+            return Err(e);
+        }
+
+        // 6. Wait for the 512-byte `ds_trigger_pos` header.
+        let header_timeout = Duration::from_millis(plan.trigger_timeout_ms.max(1_000));
+        let hdr_bytes = match self.transport.next_bulk_in(header_timeout).await {
+            BulkInEvent::Data(buf) => buf,
+            BulkInEvent::Timeout => {
+                self.abort_and_drain().await;
+                return Err(DriverError::Hardware(format!(
+                    "DSLogic timed out after {} ms waiting for trigger/capture header",
+                    plan.trigger_timeout_ms
+                )));
+            }
+            BulkInEvent::Error(e) => {
+                self.abort_and_drain().await;
+                return Err(DriverError::Hardware(format!(
+                    "DSLogic Bulk IN header transfer failed: {e}"
+                )));
+            }
+        };
+
+        let header = match TriggerPosHeader::parse(&hdr_bytes) {
+            Ok(h) => h,
+            Err(e) => {
+                self.abort_and_drain().await;
+                return Err(e);
+            }
+        };
+
+        let target_bytes = if plan.stream {
+            plan.actual_bytes
+        } else {
+            match header.adjusted_buffer_counts(plan.limit_samples, plan.enabled_channels.len()) {
+                Ok((_, bytes)) => bytes,
+                Err(e) => {
+                    self.abort_and_drain().await;
+                    return Err(e);
+                }
+            }
+        };
+
+        let mut unpacker =
+            CrossDataUnpacker::new(plan.sample_rate, &plan.enabled_channels, target_bytes)?;
+        if header.trigger_hit() {
+            unpacker.set_trigger_sample(Some(header.real_pos as u64));
+        }
+
+        // 7. Stream `LA_CROSS_DATA` bulk IN payloads directly into planar `CaptureStore`.
+        let data_timeout = Duration::from_secs(5);
+        while !unpacker.is_complete() {
+            if self.transport.pending_bulk_in() == 0 {
+                self.transport.submit_bulk_in(plan.transfer_size);
+            }
+
+            let buf = match self.transport.next_bulk_in(data_timeout).await {
+                BulkInEvent::Data(b) => b,
+                BulkInEvent::Timeout => {
+                    let overflow = if plan.stream {
+                        self.read_hw_status()
+                            .await
+                            .map(|s| (s & BM_SYS_OVERFLOW) != 0)
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    self.abort_and_drain().await;
+                    if overflow {
+                        return Err(DriverError::Hardware(
+                            "DSLogic USB stream overflow (host could not keep up; lower sample rate, reduce enabled channels, or use --mode buffer)".into(),
+                        ));
+                    }
+                    return Err(DriverError::Hardware(format!(
+                        "DSLogic data transfer timed out after receiving {}/{} bytes",
+                        unpacker.received_bytes(),
+                        target_bytes
+                    )));
+                }
+                BulkInEvent::Error(e) => {
+                    self.abort_and_drain().await;
+                    return Err(DriverError::Hardware(format!(
+                        "DSLogic Bulk IN data transfer failed: {e}"
+                    )));
+                }
+            };
+
+            if let Err(e) = unpacker.push_bytes(&buf) {
+                self.abort_and_drain().await;
+                return Err(e);
+            }
+
+            // Re-queue buffer if we still need more bytes beyond currently in-flight transfers.
+            let in_flight_capacity =
+                (self.transport.pending_bulk_in() as u64) * (plan.transfer_size as u64);
+            let remaining = target_bytes.saturating_sub(unpacker.received_bytes());
+            if remaining > in_flight_capacity {
+                self.transport.submit_bulk_in(plan.transfer_size);
+            }
+        }
+
+        // 8. Clean shutdown: cancel leftover transfers, stop GPIF, read FPGA HW status.
+        self.finish_and_drain().await;
+
+        Ok(unpacker.finish())
+    }
+
+    async fn finish_and_drain(&mut self) {
+        self.transport.cancel_all_bulk_in();
+        while self.transport.pending_bulk_in() > 0 {
+            match self.transport.next_bulk_in(Duration::from_millis(500)).await {
+                BulkInEvent::Timeout => break,
+                BulkInEvent::Data(_) | BulkInEvent::Error(_) => {}
+            }
+        }
+        let _ = self.ctl_wr(DSL_CTL_STOP, 0, &[]).await;
+        let _ = self.rd_reg(HW_STATUS_ADDR).await;
+    }
+
+    async fn abort_and_drain(&mut self) {
+        let _ = self.wr_reg(CTR0_ADDR, BM_FORCE_RDY).await;
+        self.finish_and_drain().await;
+    }
+}

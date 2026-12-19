@@ -1,0 +1,274 @@
+export type ThemeMode = "dark" | "light";
+
+export type TriggerCondition = "X" | "0" | "1" | "R" | "F" | "E";
+
+export interface TriggerStageConfig {
+  id: string;
+  logic: "AND" | "OR";
+  repeatCount: number;
+  conditions: Record<number, TriggerCondition>;
+}
+
+export interface TriggerPipelineConfig {
+  enabled: boolean;
+  preTriggerPercent: number;
+  stages: TriggerStageConfig[];
+}
+
+export type CaptureRunMode = "single" | "repeat" | "immediate";
+export type AcquisitionMode = "buffer_rle" | "buffer" | "stream";
+
+export interface HardwareAcquisitionSettings {
+  deviceId: string;
+  deviceName: string;
+  channelTier: 4 | 8 | 16;
+  sampleRateHz: number;
+  sampleCount: number;
+  vthVolts: number;
+  vthLabel: string;
+  acqMode: AcquisitionMode;
+  runMode: CaptureRunMode;
+  trigger: TriggerPipelineConfig;
+}
+
+export interface ChannelConfig {
+  index: number;
+  name: string;
+  color: string;
+  visible: boolean;
+  groupId: string | null;
+  initialLevel: 0 | 1;
+  finalLevel: 0 | 1;
+  edgeCount: number;
+  stuckLevel: 0 | 1 | null;
+}
+
+export interface BusGroup {
+  id: string;
+  name: string;
+  color: string;
+  collapsed: boolean;
+}
+
+export type RadixFormat = "hex" | "ascii" | "dec" | "bin";
+
+export interface DecodedFrame {
+  id: string;
+  analyzerId: string;
+  protocol: string;
+  layer: "ll" | "hla";
+  startSample: number;
+  endSample: number;
+  frameType: string;
+  label: string;
+  row: number;
+  severity: "normal" | "info" | "warning" | "error";
+  fields: Record<string, unknown>;
+}
+
+export interface ScriptDiagnostic {
+  kind: string;
+  message: string;
+  line: number | null;
+  column: number | null;
+}
+
+export interface AnalyzerInstance {
+  id: string;
+  decoderId: string;
+  name: string;
+  kind: "native" | "js_protocol" | "js_hla";
+  parentId?: string;
+  enabled: boolean;
+  expanded: boolean;
+  radix: RadixFormat;
+  channels: Record<string, number>;
+  options: Record<string, unknown>;
+  source?: string;
+  fileName?: string;
+  filePath?: string;
+  watching?: boolean;
+  elapsedMs?: number;
+  logs?: string[];
+  diagnostic?: ScriptDiagnostic | null;
+  lastGoodFrames?: DecodedFrame[];
+  frames: DecodedFrame[];
+  rowLabels: string[];
+}
+
+export type GlitchRule =
+  | { mode: "runt_ratio"; ratio: number }
+  | { mode: "single_sample" }
+  | { mode: "max_width_ns"; maxNs: number };
+
+export interface GlitchPulse {
+  id: string;
+  channel: number;
+  channelName: string;
+  startSample: number;
+  endSample: number;
+  widthSamples: number;
+  widthUs: number;
+  level: 0 | 1;
+}
+
+export interface TimingMarker {
+  id: string;
+  label: string;
+  sample: number;
+  channel?: number;
+  color: string;
+}
+
+export interface CursorBinding {
+  sample: number;
+  snappedChannel?: number;
+  snappedEdge?: "R" | "F";
+}
+
+export interface ViewportState {
+  startSample: number;
+  endSample: number;
+}
+
+export interface CaptureTab {
+  id: string;
+  title: string;
+  kind: "live" | "file" | "demo";
+  filePath?: string;
+  dirty: boolean;
+  recordedSampleRate: number;
+  recordedSampleCount: number;
+  triggerSample: number;
+  memoryBytes: number;
+  rleRatio?: number;
+  hardware: HardwareAcquisitionSettings;
+  channels: ChannelConfig[];
+  groups: BusGroup[];
+  analyzers: AnalyzerInstance[];
+  glitches: GlitchPulse[];
+  glitchRule: GlitchRule;
+  glitchScope: "all" | "non_clock" | "selected";
+  cursorsEnabled: boolean;
+  snapEnabled: boolean;
+  cursorA: CursorBinding;
+  cursorB: CursorBinding;
+  markers: TimingMarker[];
+  viewport: ViewportState;
+  zoomHistory: ViewportState[];
+  zoomFuture: ViewportState[];
+}
+
+export interface McpActivityEntry {
+  id: string;
+  timestamp: string;
+  tool: string;
+  summary: string;
+  elapsedMs: number;
+  status: "ok" | "error";
+  scriptId?: string;
+  jumpSample?: number;
+}
+
+export type InspectorTab = "analyzers" | "device" | "timing" | "mcp" | "settings" | null;
+export type WorkbenchTab = "frames" | "terminal" | "js_studio";
+export type WorkbenchDock = "bottom" | "right";
+
+export interface PulseInspection {
+  channel: number;
+  channelName: string;
+  level: 0 | 1;
+  startSample: number;
+  endSample: number;
+  bounded: boolean;
+  widthSamples: number;
+  widthUs: number;
+  periodUs: number | null;
+  freqHz: number | null;
+  dutyPercent: number | null;
+}
+
+export interface ChannelActivityBounds {
+  channel: number;
+  firstVisibleEdge: number | null;
+  lastVisibleEdge: number | null;
+  prevOffscreenEdge: number | null;
+  nextOffscreenEdge: number | null;
+}
+
+export interface HoverMeasurement {
+  channel: number;
+  channelName: string;
+  level: 0 | 1;
+  bounded: boolean;
+  sample: number;
+  pulseStart: number;
+  pulseEnd: number;
+  widthSamples: number;
+  widthUs: number;
+  periodUs: number | null;
+  freqHz: number | null;
+  dutyPercent: number | null;
+  clientX: number;
+  clientY: number;
+}
+
+export interface ChannelStatsSummary {
+  channel: number;
+  name: string;
+  edgeCount: number;
+  dutyCycle: number;
+  minPulseUs: number | null;
+  maxPulseUs: number | null;
+  estimatedFreqHz: number | null;
+}
+
+export function formatTimeUs(samples: number, sampleRate: number, triggerSample = 0): string {
+  const sec = (samples - triggerSample) / sampleRate;
+  const abs = Math.abs(sec);
+  const sign = sec < 0 ? "-" : sec > 0 ? "+" : "";
+  if (abs === 0) return "0 µs";
+  if (abs < 1e-6) return `${sign}${(abs * 1e9).toFixed(1)} ns`;
+  if (abs < 1e-3) return `${sign}${(abs * 1e6).toFixed(abs < 1e-5 ? 2 : 1)} µs`;
+  if (abs < 1) return `${sign}${(abs * 1e3).toFixed(2)} ms`;
+  return `${sign}${abs.toFixed(3)} s`;
+}
+
+export function formatDuration(deltaSamples: number, sampleRate: number): string {
+  const sec = Math.abs(deltaSamples) / sampleRate;
+  if (sec < 1e-6) return `${(sec * 1e9).toFixed(1)} ns`;
+  if (sec < 1e-3) return `${(sec * 1e6).toFixed(sec < 1e-5 ? 2 : 1)} µs`;
+  if (sec < 1) return `${(sec * 1e3).toFixed(2)} ms`;
+  return `${sec.toFixed(3)} s`;
+}
+
+export function formatFrequency(hz: number): string {
+  if (!Number.isFinite(hz) || hz <= 0) return "—";
+  if (hz >= 1e6) return `${(hz / 1e6).toFixed(2)} MHz`;
+  if (hz >= 1e3) return `${(hz / 1e3).toFixed(2)} kHz`;
+  return `${hz.toFixed(1)} Hz`;
+}
+
+export function formatSampleRate(hz: number): string {
+  if (hz >= 1e6) {
+    const m = hz / 1e6;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)} MHz`;
+  }
+  if (hz >= 1e3) {
+    const k = hz / 1e3;
+    return `${Number.isInteger(k) ? k : k.toFixed(1)} kHz`;
+  }
+  return `${hz} Hz`;
+}
+
+export function formatSampleCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(n % 1_000 === 0 ? 0 : 1)}k`;
+  return `${n}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${bytes} B`;
+}

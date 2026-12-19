@@ -1,0 +1,862 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import type {
+  ChannelActivityBounds,
+  ChannelStatsSummary,
+  DecodedFrame,
+  GlitchPulse,
+  GlitchRule,
+  McpActivityEntry,
+  PulseInspection,
+  ScriptDiagnostic,
+} from "../types/studio";
+import {
+  computeSyntheticStats,
+  createDemoCapture,
+  findSyntheticGlitches,
+  inspectSyntheticPulseAt,
+  loadSyntheticSrBytes,
+  querySyntheticBins,
+  querySyntheticChannelActivity,
+  querySyntheticEdges,
+  renameSyntheticChannel,
+  runSyntheticNativeDecoder,
+  runSyntheticScriptDecoder,
+  type PackedBin,
+  type RawEdge,
+} from "./browserFallback";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export interface CaptureSummaryResult {
+  sessionId: string;
+  sampleRate: number;
+  sampleCount: number;
+  triggerSample: number;
+  memoryBytes: number;
+  channels: {
+    index: number;
+    name: string;
+    initialLevel: 0 | 1;
+    finalLevel: 0 | 1;
+    edgeCount: number;
+    stuckLevel: 0 | 1 | null;
+  }[];
+}
+
+function unpackBins(bytes: Uint8Array): PackedBin[] {
+  const count = Math.floor(bytes.length / 4);
+  const out: PackedBin[] = new Array(count);
+  for (let i = 0; i < count; i++) {
+    const flags = bytes[i * 4];
+    const edgeCount = bytes[i * 4 + 1] | (bytes[i * 4 + 2] << 8);
+    out[i] = {
+      min: (flags & 1) as 0 | 1,
+      max: ((flags >> 1) & 1) as 0 | 1,
+      first: ((flags >> 2) & 1) as 0 | 1,
+      last: ((flags >> 3) & 1) as 0 | 1,
+      hasTransition: ((flags >> 4) & 1) === 1,
+      edgeCount,
+    };
+  }
+  return out;
+}
+
+export interface BackendDeviceInfo {
+  id: string;
+  driver_id: string;
+  vendor: string;
+  model: string;
+  serial?: string | null;
+  usb_vid_pid?: string | null;
+  capabilities: {
+    max_channels: number;
+    presets: {
+      id: string;
+      label: string;
+      mode: "stream" | "buffer";
+      max_channels: number;
+      max_sample_rate: number;
+      supported_rates: number[];
+      hardware_memory_bits?: number | null;
+    }[];
+    voltage_threshold?: {
+      min_volts: number;
+      max_volts: number;
+      step_volts: number;
+      default_volts: number;
+    } | null;
+    supports_rle: boolean;
+    supports_external_clock: boolean;
+    supports_glitch_filter: boolean;
+    triggers: {
+      hardware_triggers: boolean;
+      max_stages: number;
+      supports_pre_trigger_ratio: boolean;
+    };
+  };
+}
+
+export async function listDevices(): Promise<BackendDeviceInfo[]> {
+  if (isTauriRuntime()) {
+    return invoke<BackendDeviceInfo[]>("list_devices");
+  }
+  return [
+    {
+      id: "demo:default",
+      driver_id: "demo",
+      vendor: "Bus Badger",
+      model: "Synthetic Demo Analyzer (UART/SPI/I2C/PWM)",
+      usb_vid_pid: null,
+      capabilities: {
+        max_channels: 16,
+        presets: [
+          {
+            id: "stream_mixed",
+            label: "Stream 1 MHz × 8–16 ch",
+            mode: "stream",
+            max_channels: 16,
+            max_sample_rate: 100_000_000,
+            supported_rates: [1_000_000, 10_000_000, 20_000_000, 50_000_000, 100_000_000],
+          },
+        ],
+        voltage_threshold: {
+          min_volts: 0.0,
+          max_volts: 5.0,
+          step_volts: 0.1,
+          default_volts: 1.65,
+        },
+        supports_rle: true,
+        supports_external_clock: false,
+        supports_glitch_filter: true,
+        triggers: {
+          hardware_triggers: true,
+          max_stages: 16,
+          supports_pre_trigger_ratio: true,
+        },
+      },
+    },
+  ];
+}
+
+export async function runBackendCapture(params: {
+  sessionId: string;
+  device: string;
+  channelCount: 8 | 16;
+  sampleRate: number;
+  sampleCount: number;
+  mode?: "stream" | "buffer";
+  rleEnabled?: boolean;
+  voltageThresholdV?: number;
+  enabledChannels?: number[];
+}): Promise<CaptureSummaryResult> {
+  if (isTauriRuntime()) {
+    const resolvedDevice =
+      params.device === "dslogic-plus" ? "demo:default" : params.device;
+    const info = await invoke<{
+      session_id: string;
+      sample_rate: number;
+      sample_count: number;
+      trigger_sample: number | null;
+      memory_bytes: number;
+      channels: {
+        index: number;
+        name: string;
+        initial_level: 0 | 1;
+        final_level: 0 | 1;
+        edge_count: number;
+        stuck_level: 0 | 1 | null;
+      }[];
+    }>("run_capture", {
+      request: {
+        session_id: params.sessionId,
+        device: resolvedDevice,
+        sample_rate: params.sampleRate,
+        sample_count: params.sampleCount,
+        mode: params.mode ?? "stream",
+        rle_enabled: params.rleEnabled ?? false,
+        voltage_threshold_v: params.voltageThresholdV ?? null,
+        enabled_channels: params.enabledChannels ?? [],
+      },
+    });
+    return {
+      sessionId: info.session_id,
+      sampleRate: info.sample_rate,
+      sampleCount: info.sample_count,
+      triggerSample: info.trigger_sample ?? Math.floor(info.sample_count * 0.1),
+      memoryBytes: info.memory_bytes,
+      channels: info.channels.map((c) => ({
+        index: c.index,
+        name: c.name,
+        initialLevel: c.initial_level,
+        finalLevel: c.final_level,
+        edgeCount: c.edge_count,
+        stuckLevel: c.stuck_level,
+      })),
+    };
+  }
+
+  const cap = createDemoCapture(
+    params.sessionId,
+    params.channelCount,
+    params.sampleRate,
+    params.sampleCount
+  );
+  return {
+    sessionId: cap.sessionId,
+    sampleRate: cap.sampleRate,
+    sampleCount: cap.sampleCount,
+    triggerSample: cap.triggerSample,
+    memoryBytes: Math.ceil(cap.sampleCount / 8) * cap.planes.length,
+    channels: cap.channelNames.map((name, index) => {
+      const edges = cap.edges[index];
+      const init = (cap.planes[index][0] & 1) as 0 | 1;
+      const fin =
+        edges.length > 0 ? edges[edges.length - 1].level : init;
+      return {
+        index,
+        name,
+        initialLevel: init,
+        finalLevel: fin,
+        edgeCount: edges.length,
+        stuckLevel: edges.length === 0 ? init : null,
+      };
+    }),
+  };
+}
+
+export async function loadSrFile(
+  sessionId: string,
+  path: string
+): Promise<CaptureSummaryResult & { sessionJson?: string | null }> {
+  if (!isTauriRuntime()) {
+    throw new Error("Local path .sr loading requires the desktop Tauri runtime");
+  }
+  const info = await invoke<{
+    session_id: string;
+    sample_rate: number;
+    sample_count: number;
+    trigger_sample: number | null;
+    memory_bytes: number;
+    session_json: string | null;
+    channels: {
+      index: number;
+      name: string;
+      initial_level: 0 | 1;
+      final_level: 0 | 1;
+      edge_count: number;
+      stuck_level: 0 | 1 | null;
+    }[];
+  }>("load_sr_file", { sessionId, path });
+  return {
+    sessionId: info.session_id,
+    sampleRate: info.sample_rate,
+    sampleCount: info.sample_count,
+    triggerSample: info.trigger_sample ?? 0,
+    memoryBytes: info.memory_bytes,
+    sessionJson: info.session_json,
+    channels: info.channels.map((c) => ({
+      index: c.index,
+      name: c.name,
+      initialLevel: c.initial_level,
+      finalLevel: c.final_level,
+      edgeCount: c.edge_count,
+      stuckLevel: c.stuck_level,
+    })),
+  };
+}
+
+export async function loadSrBytes(
+  sessionId: string,
+  bytes: Uint8Array
+): Promise<CaptureSummaryResult & { sessionJson?: string | null }> {
+  if (isTauriRuntime()) {
+    const info = await invoke<{
+      session_id: string;
+      sample_rate: number;
+      sample_count: number;
+      trigger_sample: number | null;
+      memory_bytes: number;
+      session_json: string | null;
+      channels: {
+        index: number;
+        name: string;
+        initial_level: 0 | 1;
+        final_level: 0 | 1;
+        edge_count: number;
+        stuck_level: 0 | 1 | null;
+      }[];
+    }>("load_sr_bytes", { sessionId, bytes: Array.from(bytes) });
+    return {
+      sessionId: info.session_id,
+      sampleRate: info.sample_rate,
+      sampleCount: info.sample_count,
+      triggerSample: info.trigger_sample ?? 0,
+      memoryBytes: info.memory_bytes,
+      sessionJson: info.session_json,
+      channels: info.channels.map((c) => ({
+        index: c.index,
+        name: c.name,
+        initialLevel: c.initial_level,
+        finalLevel: c.final_level,
+        edgeCount: c.edge_count,
+        stuckLevel: c.stuck_level,
+      })),
+    };
+  }
+
+  const { capture, sessionJson } = await loadSyntheticSrBytes(sessionId, bytes);
+  return {
+    sessionId: capture.sessionId,
+    sampleRate: capture.sampleRate,
+    sampleCount: capture.sampleCount,
+    triggerSample: capture.triggerSample,
+    memoryBytes: Math.ceil(capture.sampleCount / 8) * capture.planes.length,
+    sessionJson,
+    channels: capture.channelNames.map((name, index) => {
+      const edges = capture.edges[index];
+      const init = (capture.planes[index][0] & 1) as 0 | 1;
+      const fin = edges.length > 0 ? edges[edges.length - 1].level : init;
+      return {
+        index,
+        name,
+        initialLevel: init,
+        finalLevel: fin,
+        edgeCount: edges.length,
+        stuckLevel: edges.length === 0 ? init : null,
+      };
+    }),
+  };
+}
+
+export async function renameChannelBackend(
+  sessionId: string,
+  channel: number,
+  name: string
+): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("rename_channel", { sessionId, channel, name });
+    return;
+  }
+  renameSyntheticChannel(sessionId, channel, name);
+}
+
+export async function onNativeFileDrop(
+  handler: (event: { kind: "enter" | "over" | "drop" | "leave"; paths: string[] }) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisten = await getCurrentWebview().onDragDropEvent((ev) => {
+    const payload = ev.payload;
+    if (payload.type === "enter") {
+      handler({ kind: "enter", paths: payload.paths });
+    } else if (payload.type === "over") {
+      handler({ kind: "over", paths: [] });
+    } else if (payload.type === "drop") {
+      handler({ kind: "drop", paths: payload.paths });
+    } else {
+      handler({ kind: "leave", paths: [] });
+    }
+  });
+  return unlisten;
+}
+
+export async function saveSrFile(
+  sessionId: string,
+  path: string,
+  sessionJson?: string
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("save_sr_file", {
+    sessionId,
+    path,
+    sessionJson: sessionJson ?? null,
+  });
+}
+
+export async function exportCaptureFile(
+  sessionId: string,
+  format: "vcd" | "csv",
+  path: string
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("export_capture_file", { sessionId, format, path });
+}
+
+export async function queryBins(
+  sessionId: string,
+  channel: number,
+  startSample: number,
+  endSample: number,
+  numBins: number
+): Promise<PackedBin[]> {
+  if (isTauriRuntime()) {
+    const raw = await invoke<number[]>("query_waveform_bins", {
+      sessionId,
+      channel,
+      startSample: Math.max(0, Math.floor(startSample)),
+      endSample: Math.max(1, Math.ceil(endSample)),
+      numBins,
+    });
+    return unpackBins(Uint8Array.from(raw));
+  }
+  return querySyntheticBins(sessionId, channel, startSample, endSample, numBins);
+}
+
+export function queryBinsSync(
+  sessionId: string,
+  channel: number,
+  startSample: number,
+  endSample: number,
+  numBins: number
+): PackedBin[] {
+  return querySyntheticBins(sessionId, channel, startSample, endSample, numBins);
+}
+
+export function unpackBinsBatch(buffer: ArrayBuffer): Record<number, PackedBin[]> {
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  const out: Record<number, PackedBin[]> = {};
+  if (bytes.byteLength < 4) return out;
+  const chCount = view.getUint32(0, true);
+  let offset = 4;
+  for (let c = 0; c < chCount; c++) {
+    if (offset + 8 > bytes.byteLength) break;
+    const chIdx = view.getUint32(offset, true);
+    const binCount = view.getUint32(offset + 4, true);
+    offset += 8;
+    const byteLen = binCount * 4;
+    if (offset + byteLen > bytes.byteLength) break;
+    out[chIdx] = unpackBins(bytes.subarray(offset, offset + byteLen));
+    offset += byteLen;
+  }
+  return out;
+}
+
+export async function queryBinsBatch(
+  sessionId: string,
+  channels: number[],
+  startSample: number,
+  endSample: number,
+  numBins: number
+): Promise<Record<number, PackedBin[]>> {
+  if (channels.length === 0) return {};
+  const qStart = Math.max(0, Math.floor(startSample));
+  const qEnd = Math.max(qStart + 1, Math.ceil(endSample));
+  if (isTauriRuntime()) {
+    const raw = await invoke<ArrayBuffer>("query_waveform_bins_batch", {
+      sessionId,
+      channels,
+      startSample: qStart,
+      endSample: qEnd,
+      numBins,
+    });
+    return unpackBinsBatch(raw);
+  }
+  const out: Record<number, PackedBin[]> = {};
+  for (const ch of channels) {
+    out[ch] = querySyntheticBins(sessionId, ch, qStart, qEnd, numBins);
+  }
+  return out;
+}
+
+export async function queryEdges(
+  sessionId: string,
+  channel: number,
+  startSample: number,
+  endSample: number
+): Promise<RawEdge[]> {
+  if (isTauriRuntime()) {
+    return invoke<RawEdge[]>("query_edges", {
+      sessionId,
+      channel,
+      startSample: Math.max(0, Math.floor(startSample)),
+      endSample: Math.max(1, Math.ceil(endSample)),
+      maxEdges: 10_000,
+    });
+  }
+  return querySyntheticEdges(sessionId, channel, startSample, endSample);
+}
+
+export function queryEdgesSync(
+  sessionId: string,
+  channel: number,
+  startSample: number,
+  endSample: number
+): RawEdge[] {
+  return querySyntheticEdges(sessionId, channel, startSample, endSample);
+}
+
+export async function inspectPulseAt(
+  sessionId: string,
+  channel: number,
+  sample: number
+): Promise<PulseInspection | null> {
+  if (isTauriRuntime()) {
+    const raw = await invoke<{
+      channel: number;
+      channel_name: string;
+      level: 0 | 1;
+      start_sample: number;
+      end_sample: number;
+      bounded: boolean;
+      width_samples: number;
+      width_us: number;
+      period_us: number | null;
+      freq_hz: number | null;
+      duty_percent: number | null;
+    } | null>("inspect_pulse_at", {
+      sessionId,
+      channel,
+      sample: Math.max(0, Math.floor(sample)),
+    });
+    if (!raw) return null;
+    return {
+      channel: raw.channel,
+      channelName: raw.channel_name,
+      level: raw.level,
+      startSample: raw.start_sample,
+      endSample: raw.end_sample,
+      bounded: raw.bounded,
+      widthSamples: raw.width_samples,
+      widthUs: raw.width_us,
+      periodUs: raw.period_us,
+      freqHz: raw.freq_hz,
+      dutyPercent: raw.duty_percent,
+    };
+  }
+  return inspectSyntheticPulseAt(sessionId, channel, sample);
+}
+
+export function inspectPulseAtSync(
+  sessionId: string,
+  channel: number,
+  sample: number
+): PulseInspection | null {
+  return inspectSyntheticPulseAt(sessionId, channel, sample);
+}
+
+export async function queryChannelActivity(
+  sessionId: string,
+  channels: number[],
+  startSample: number,
+  endSample: number
+): Promise<ChannelActivityBounds[]> {
+  if (isTauriRuntime()) {
+    const raw = await invoke<
+      {
+        channel: number;
+        first_visible_edge: number | null;
+        last_visible_edge: number | null;
+        prev_offscreen_edge: number | null;
+        next_offscreen_edge: number | null;
+      }[]
+    >("query_channel_activity", {
+      sessionId,
+      channels,
+      startSample: Math.max(0, Math.floor(startSample)),
+      endSample: Math.max(1, Math.ceil(endSample)),
+    });
+    return raw.map((item) => ({
+      channel: item.channel,
+      firstVisibleEdge: item.first_visible_edge,
+      lastVisibleEdge: item.last_visible_edge,
+      prevOffscreenEdge: item.prev_offscreen_edge,
+      nextOffscreenEdge: item.next_offscreen_edge,
+    }));
+  }
+  return querySyntheticChannelActivity(sessionId, channels, startSample, endSample);
+}
+
+export function queryChannelActivitySync(
+  sessionId: string,
+  channels: number[],
+  startSample: number,
+  endSample: number
+): ChannelActivityBounds[] {
+  return querySyntheticChannelActivity(sessionId, channels, startSample, endSample);
+}
+
+export async function findGlitches(
+  sessionId: string,
+  channels: number[],
+  rule: GlitchRule,
+  sampleRate: number
+): Promise<GlitchPulse[]> {
+  if (isTauriRuntime()) {
+    const mode =
+      rule.mode === "single_sample"
+        ? { mode: "single_sample" }
+        : rule.mode === "max_width_ns"
+          ? {
+              mode: "max_width_samples",
+              max_samples: Math.max(1, Math.floor((rule.maxNs / 1e9) * sampleRate)),
+            }
+          : { mode: "runt_ratio", ratio: rule.ratio };
+    const list = await invoke<
+      {
+        channel: number;
+        channel_name: string;
+        start_sample: number;
+        end_sample: number;
+        width_samples: number;
+        width_us: number;
+        level: 0 | 1;
+      }[]
+    >("find_glitches", { sessionId, channels, mode, maxResults: 200 });
+    return list.map((g) => ({
+      id: `g-${g.channel}-${g.start_sample}`,
+      channel: g.channel,
+      channelName: g.channel_name,
+      startSample: g.start_sample,
+      endSample: g.end_sample,
+      widthSamples: g.width_samples,
+      widthUs: g.width_us,
+      level: g.level,
+    }));
+  }
+  return findSyntheticGlitches(sessionId, channels, rule);
+}
+
+export function getChannelStatsSync(sessionId: string, channel: number): ChannelStatsSummary {
+  return computeSyntheticStats(sessionId, channel);
+}
+
+export async function runNativeDecoder(
+  sessionId: string,
+  analyzerId: string,
+  decoderId: string,
+  channels: Record<string, number>,
+  options: Record<string, unknown>
+): Promise<{ frames: DecodedFrame[]; elapsedMs: number }> {
+  if (isTauriRuntime()) {
+    const res = await invoke<{
+      frames: {
+        start_sample: number;
+        end_sample: number;
+        frame_type: string;
+        label: string;
+        fields: Record<string, unknown>;
+        row: number;
+        severity: "normal" | "info" | "warning" | "error";
+      }[];
+      elapsed_ms: number;
+    }>("run_native_decoder", { sessionId, decoderId, channels, options });
+    return {
+      elapsedMs: Number(res.elapsed_ms.toFixed(2)),
+      frames: res.frames.map((f, idx) => ({
+        id: `${analyzerId}-${idx}`,
+        analyzerId,
+        protocol: decoderId.toUpperCase(),
+        layer: "ll",
+        startSample: f.start_sample,
+        endSample: f.end_sample,
+        frameType: f.frame_type,
+        label: f.label,
+        row: f.row,
+        severity: f.severity,
+        fields: f.fields,
+      })),
+    };
+  }
+  return runSyntheticNativeDecoder(sessionId, analyzerId, decoderId, channels, options);
+}
+
+export async function runScriptDecoder(params: {
+  sessionId: string;
+  analyzerId: string;
+  source: string;
+  channels: Record<string, number>;
+  options: Record<string, unknown>;
+  inputChannels: Record<string, number>;
+  inputOptions: Record<string, unknown>;
+  upstreamFrames: DecodedFrame[];
+}): Promise<{
+  ok: boolean;
+  frames: DecodedFrame[];
+  logs: string[];
+  elapsedMs: number;
+  diagnostic: ScriptDiagnostic | null;
+}> {
+  if (isTauriRuntime()) {
+    const res = await invoke<{
+      ok: boolean;
+      frames: {
+        start_sample: number;
+        end_sample: number;
+        frame_type: string;
+        label: string;
+        fields: Record<string, unknown>;
+        row: number;
+        severity: "normal" | "info" | "warning" | "error";
+      }[];
+      logs: string[];
+      elapsed_ms: number;
+      diagnostic: ScriptDiagnostic | null;
+    }>("run_script_decoder", {
+      request: {
+        session_id: params.sessionId,
+        source: params.source,
+        channels: params.channels,
+        options: params.options,
+        input_channels: params.inputChannels,
+        input_options: params.inputOptions,
+      },
+    });
+    return {
+      ok: res.ok,
+      logs: res.logs,
+      elapsedMs: Number(res.elapsed_ms.toFixed(2)),
+      diagnostic: res.diagnostic,
+      frames: res.frames.map((f, idx) => ({
+        id: `${params.analyzerId}-js-${idx}`,
+        analyzerId: params.analyzerId,
+        protocol: "JS HLA",
+        layer: "hla",
+        startSample: f.start_sample,
+        endSample: f.end_sample,
+        frameType: f.frame_type,
+        label: f.label,
+        row: f.row,
+        severity: f.severity,
+        fields: f.fields,
+      })),
+    };
+  }
+  return runSyntheticScriptDecoder(params);
+}
+
+export async function pickOpenSrPath(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openDialog({
+    title: "Open Sigrok Capture (.sr)",
+    multiple: false,
+    directory: false,
+    filters: [{ name: "Sigrok Capture", extensions: ["sr"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function pickOpenJsPath(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openDialog({
+    title: "Open & Watch JavaScript Decoder",
+    multiple: false,
+    directory: false,
+    filters: [{ name: "JavaScript Decoder", extensions: ["js", "mjs"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function pickSavePath(
+  defaultName: string,
+  kind: "sr" | "vcd" | "csv" | "js" | "json"
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const filtersByKind: Record<typeof kind, { name: string; extensions: string[] }[]> = {
+    sr: [{ name: "Sigrok Capture Archive", extensions: ["sr"] }],
+    vcd: [{ name: "Value Change Dump", extensions: ["vcd"] }],
+    csv: [{ name: "Comma-Separated Values", extensions: ["csv"] }],
+    js: [{ name: "JavaScript Decoder", extensions: ["js", "mjs"] }],
+    json: [{ name: "Bus Badger Session JSON", extensions: ["json"] }],
+  };
+  const selected = await saveDialog({
+    title: `Save ${kind.toUpperCase()} File`,
+    defaultPath: defaultName,
+    filters: filtersByKind[kind],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function readTextFile(path: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Local file reading requires the desktop Tauri runtime");
+  }
+  return invoke<string>("read_text_file", { path });
+}
+
+export async function writeTextFile(path: string, contents: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("Local file writing requires the desktop Tauri runtime");
+  }
+  await invoke("write_text_file", { path, contents });
+}
+
+export async function watchJsFile(analyzerId: string, path: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("File watching requires the desktop Tauri runtime");
+  }
+  return invoke<string>("watch_js_file", { analyzerId, path });
+}
+
+export async function unwatchJsFile(analyzerId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("unwatch_js_file", { analyzerId });
+}
+
+export async function onJsFileChanged(
+  handler: (event: { analyzerId: string; path: string; source: string }) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisten = await listen<{
+    analyzer_id: string;
+    path: string;
+    source: string;
+  }>("js-script-changed", (ev) => {
+    handler({
+      analyzerId: ev.payload.analyzer_id,
+      path: ev.payload.path,
+      source: ev.payload.source,
+    });
+  });
+  return unlisten;
+}
+
+interface RawMcpActivityEvent {
+  id: string;
+  timestamp: string;
+  tool: string;
+  summary: string;
+  elapsed_ms: number;
+  status: string;
+  jump_sample?: number | null;
+}
+
+function mapRawMcpActivity(ev: RawMcpActivityEvent): McpActivityEntry {
+  return {
+    id: ev.id,
+    timestamp: ev.timestamp,
+    tool: ev.tool,
+    summary: ev.summary,
+    elapsedMs: Number(ev.elapsed_ms.toFixed(2)),
+    status: ev.status === "error" ? "error" : "ok",
+    jumpSample: ev.jump_sample ?? undefined,
+  };
+}
+
+export async function getRecentMcpActivity(limit = 50): Promise<McpActivityEntry[]> {
+  if (!isTauriRuntime()) return [];
+  const raw = await invoke<RawMcpActivityEvent[]>("get_recent_mcp_activity", { limit });
+  return raw.map(mapRawMcpActivity);
+}
+
+export async function onMcpActivity(
+  handler: (entry: McpActivityEntry) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisten = await listen<RawMcpActivityEvent>("mcp-activity", (ev) => {
+    handler(mapRawMcpActivity(ev.payload));
+  });
+  return unlisten;
+}
+
+

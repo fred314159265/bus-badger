@@ -1,0 +1,929 @@
+use bus_badger_core::{
+    export_csv, export_vcd, load_sr_bytes_with_session, load_sr_with_session, pack_bins,
+    save_sr_with_session, CaptureStore, ChannelActivityBounds, ChannelStats, DecodedFrame, Edge,
+    GlitchMode, GlitchPulse, PulseMeasurement, TriggerSpec,
+};
+use bus_badger_decoders::{DecodeRequest, DecoderMeta, DecoderRegistry};
+use bus_badger_driver_api::{CaptureConfig, CaptureMode, DeviceInfo, DriverRegistry};
+use bus_badger_script_runtime::{ScriptDecoder, ScriptDecoderKind, ScriptDiagnostic};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
+use tauri::{AppHandle, Emitter, State};
+use tokio::task::JoinHandle;
+
+pub struct DesktopState {
+    drivers: DriverRegistry,
+    decoders: DecoderRegistry,
+    sessions: Mutex<HashMap<String, CaptureStore>>,
+    scripts: Mutex<HashMap<String, ScriptDecoder>>,
+    watchers: Mutex<HashMap<String, JoinHandle<()>>>,
+}
+
+impl Default for DesktopState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DesktopState {
+    pub fn new() -> Self {
+        Self {
+            drivers: bus_badger_drivers::default_registry(),
+            decoders: bus_badger_decoders::default_registry(),
+            sessions: Mutex::new(HashMap::new()),
+            scripts: Mutex::new(HashMap::new()),
+            watchers: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureSessionInfo {
+    pub session_id: String,
+    pub sample_rate: u64,
+    pub sample_count: u64,
+    pub duration_ms: f64,
+    pub trigger_sample: Option<u64>,
+    pub channels: Vec<ChannelDescriptor>,
+    pub memory_bytes: usize,
+    pub session_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelDescriptor {
+    pub index: usize,
+    pub name: String,
+    pub initial_level: u8,
+    pub final_level: u8,
+    pub edge_count: u64,
+    pub stuck_level: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunCaptureRequest {
+    pub session_id: String,
+    pub device: String,
+    pub sample_rate: u64,
+    pub sample_count: u64,
+    #[serde(default)]
+    pub mode: Option<CaptureMode>,
+    #[serde(default)]
+    pub rle_enabled: bool,
+    #[serde(default)]
+    pub voltage_threshold_v: Option<f32>,
+    #[serde(default)]
+    pub enabled_channels: Vec<usize>,
+    #[serde(default)]
+    pub trigger: Option<TriggerSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeDecodeResponse {
+    pub frames: Vec<DecodedFrame>,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptDecodeRequest {
+    pub session_id: String,
+    pub source: String,
+    #[serde(default)]
+    pub channels: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub options: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub input_channels: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub input_options: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptDecodeResponse {
+    pub ok: bool,
+    pub frames: Vec<DecodedFrame>,
+    pub logs: Vec<String>,
+    pub upstream_frames: Vec<DecodedFrame>,
+    pub elapsed_ms: f64,
+    pub diagnostic: Option<ScriptDiagnostic>,
+}
+
+fn summarize_capture(
+    session_id: String,
+    store: &CaptureStore,
+    session_json: Option<String>,
+) -> CaptureSessionInfo {
+    let mut channels = Vec::with_capacity(store.num_channels());
+    for ch in store.channels() {
+        let stats = store.channel_stats(ch.index).ok();
+        let (initial_level, final_level, edge_count) = stats
+            .map(|s| (s.initial_level, s.final_level, s.edge_count))
+            .unwrap_or((0, 0, 0));
+        let stuck_level = if store.sample_count() > 0 && edge_count == 0 {
+            Some(initial_level)
+        } else {
+            None
+        };
+        channels.push(ChannelDescriptor {
+            index: ch.index,
+            name: ch.name.clone(),
+            initial_level,
+            final_level,
+            edge_count,
+            stuck_level,
+        });
+    }
+    let memory_bytes = (store.sample_count() as usize).div_ceil(8) * store.num_channels();
+    let duration_ms = if store.sample_rate() > 0 {
+        (store.sample_count() as f64 / store.sample_rate() as f64) * 1000.0
+    } else {
+        0.0
+    };
+    CaptureSessionInfo {
+        session_id,
+        sample_rate: store.sample_rate(),
+        sample_count: store.sample_count(),
+        duration_ms,
+        trigger_sample: store.trigger_sample(),
+        channels,
+        memory_bytes,
+        session_json,
+    }
+}
+
+#[tauri::command]
+async fn list_devices(state: State<'_, DesktopState>) -> Result<Vec<DeviceInfo>, String> {
+    Ok(state.drivers.scan_all().await)
+}
+
+#[tauri::command]
+fn list_native_decoders(state: State<'_, DesktopState>) -> Vec<DecoderMeta> {
+    state.decoders.list()
+}
+
+#[tauri::command]
+async fn run_capture(
+    state: State<'_, DesktopState>,
+    request: RunCaptureRequest,
+) -> Result<CaptureSessionInfo, String> {
+    let mut dev = state
+        .drivers
+        .open_device(&request.device)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut cfg = CaptureConfig {
+        sample_rate: request.sample_rate,
+        sample_count: request.sample_count,
+        enabled_channels: request.enabled_channels,
+        mode: request.mode.unwrap_or(CaptureMode::Stream),
+        voltage_threshold: request.voltage_threshold_v,
+        rle_compression: request.rle_enabled,
+        trigger: request.trigger,
+        options: BTreeMap::new(),
+    };
+    if cfg.sample_rate == 0 {
+        cfg.sample_rate = 1_000_000;
+    }
+    let mut store = dev.capture(&cfg).await.map_err(|e| e.to_string())?;
+    store.build_pyramids();
+    let info = summarize_capture(request.session_id.clone(), &store, None);
+    state
+        .sessions
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())?
+        .insert(request.session_id, store);
+    Ok(info)
+}
+
+#[tauri::command]
+fn load_sr_file(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    path: String,
+) -> Result<CaptureSessionInfo, String> {
+    let (mut store, session_json) = load_sr_with_session(&path).map_err(|e| e.to_string())?;
+    store.build_pyramids();
+    let info = summarize_capture(session_id.clone(), &store, session_json);
+    state
+        .sessions
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())?
+        .insert(session_id, store);
+    Ok(info)
+}
+
+#[tauri::command]
+fn load_sr_bytes(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    bytes: Vec<u8>,
+) -> Result<CaptureSessionInfo, String> {
+    let (mut store, session_json) =
+        load_sr_bytes_with_session(&bytes).map_err(|e| e.to_string())?;
+    store.build_pyramids();
+    let info = summarize_capture(session_id.clone(), &store, session_json);
+    state
+        .sessions
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())?
+        .insert(session_id, store);
+    Ok(info)
+}
+
+#[tauri::command]
+fn rename_channel(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    channel: usize,
+    name: String,
+) -> Result<(), String> {
+    let mut sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())?;
+    if let Some(store) = sessions.get_mut(&session_id) {
+        store
+            .set_channel_name(channel, name)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn save_sr_file(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    path: String,
+    session_json: Option<String>,
+) -> Result<(), String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())?;
+    let store = sessions
+        .get(&session_id)
+        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+    save_sr_with_session(store, &path, session_json.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_capture_file(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    format: String,
+    path: String,
+) -> Result<(), String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())?;
+    let store = sessions
+        .get(&session_id)
+        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+    match format.as_str() {
+        "vcd" => export_vcd(store, &path).map_err(|e| e.to_string()),
+        "csv" => export_csv(store, &path).map_err(|e| e.to_string()),
+        other => Err(format!("unsupported export format '{other}'")),
+    }
+}
+
+#[tauri::command]
+fn query_waveform_bins(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    channel: usize,
+    start_sample: u64,
+    end_sample: u64,
+    num_bins: usize,
+) -> Result<Vec<u8>, String> {
+    let mut sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())?;
+    let store = sessions
+        .get_mut(&session_id)
+        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+    let bins = store
+        .query_bins(channel, start_sample, end_sample, num_bins.max(1))
+        .map_err(|e| e.to_string())?;
+    Ok(pack_bins(&bins))
+}
+
+fn pack_bins_batch(
+    store: &mut CaptureStore,
+    channels: &[usize],
+    start_sample: u64,
+    end_sample: u64,
+    num_bins: usize,
+) -> Result<Vec<u8>, String> {
+    let target_bins = num_bins.max(1);
+    let mut out = Vec::with_capacity(4 + channels.len() * (8 + target_bins * 4));
+    out.extend_from_slice(&(channels.len() as u32).to_le_bytes());
+    for &ch in channels {
+        let bins = store
+            .query_bins(ch, start_sample, end_sample, target_bins)
+            .map_err(|e| e.to_string())?;
+        let packed = pack_bins(&bins);
+        out.extend_from_slice(&(ch as u32).to_le_bytes());
+        out.extend_from_slice(&(bins.len() as u32).to_le_bytes());
+        out.extend_from_slice(&packed);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+fn query_waveform_bins_batch(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    channels: Vec<usize>,
+    start_sample: u64,
+    end_sample: u64,
+    num_bins: usize,
+) -> Result<tauri::ipc::Response, String> {
+    let mut sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())?;
+    let store = sessions
+        .get_mut(&session_id)
+        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+    let payload = pack_bins_batch(store, &channels, start_sample, end_sample, num_bins)?;
+    Ok(tauri::ipc::Response::new(payload))
+}
+
+#[tauri::command]
+fn query_edges(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    channel: usize,
+    start_sample: u64,
+    end_sample: u64,
+    max_edges: Option<usize>,
+) -> Result<Vec<Edge>, String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())?;
+    let store = sessions
+        .get(&session_id)
+        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+    store
+        .edges_in_range(channel, start_sample, end_sample, max_edges)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn inspect_pulse_at(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    channel: usize,
+    sample: u64,
+) -> Result<Option<PulseMeasurement>, String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())?;
+    let store = sessions
+        .get(&session_id)
+        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+    store
+        .inspect_pulse_at(channel, sample)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn query_channel_activity(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    channels: Vec<usize>,
+    start_sample: u64,
+    end_sample: u64,
+) -> Result<Vec<ChannelActivityBounds>, String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())?;
+    let store = sessions
+        .get(&session_id)
+        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+    store
+        .channel_viewport_activity(&channels, start_sample, end_sample)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn find_glitches(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    channels: Vec<usize>,
+    mode: GlitchMode,
+    max_results: usize,
+) -> Result<Vec<GlitchPulse>, String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())?;
+    let store = sessions
+        .get(&session_id)
+        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+    store
+        .find_glitches(&channels, mode, max_results)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn channel_stats(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    channel: usize,
+) -> Result<ChannelStats, String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())?;
+    let store = sessions
+        .get(&session_id)
+        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+    store.channel_stats(channel).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn run_native_decoder(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    decoder_id: String,
+    channels: BTreeMap<String, usize>,
+    options: BTreeMap<String, Value>,
+) -> Result<NativeDecodeResponse, String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())?;
+    let store = sessions
+        .get(&session_id)
+        .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+    let dec = state
+        .decoders
+        .get(&decoder_id)
+        .ok_or_else(|| format!("unknown decoder '{decoder_id}'"))?;
+    let t0 = Instant::now();
+    let req = DecodeRequest {
+        channels,
+        options,
+        start_sample: None,
+        end_sample: None,
+    };
+    let frames = dec.decode(store, &req).map_err(|e| e.to_string())?;
+    Ok(NativeDecodeResponse {
+        frames,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+#[tauri::command]
+fn run_script_decoder(
+    state: State<'_, DesktopState>,
+    request: ScriptDecodeRequest,
+) -> Result<ScriptDecodeResponse, String> {
+    let sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "session lock poisoned".to_string())?;
+    let store = sessions
+        .get(&request.session_id)
+        .ok_or_else(|| format!("unknown session '{}'", request.session_id))?;
+
+    let t0 = Instant::now();
+    let script = match ScriptDecoder::compile(&request.source) {
+        Ok(s) => s,
+        Err(err) => {
+            return Ok(ScriptDecodeResponse {
+                ok: false,
+                frames: Vec::new(),
+                logs: Vec::new(),
+                upstream_frames: Vec::new(),
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                diagnostic: Some(err.diagnostic()),
+            });
+        }
+    };
+
+    let mut upstream_frames = Vec::new();
+    if script.meta.kind == ScriptDecoderKind::Hla {
+        if let Some(ref input_id) = script.meta.input_decoder {
+            if let Some(native) = state.decoders.get(input_id) {
+                let req = DecodeRequest {
+                    channels: request.input_channels.clone(),
+                    options: request.input_options.clone(),
+                    start_sample: None,
+                    end_sample: None,
+                };
+                upstream_frames = native.decode(store, &req).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    match script.run(store, &request.channels, &request.options, &upstream_frames) {
+        Ok(out) => {
+            if let Ok(mut guard) = state.scripts.lock() {
+                guard.insert(script.meta.id.clone(), script);
+            }
+            Ok(ScriptDecodeResponse {
+                ok: true,
+                frames: out.frames,
+                logs: out.logs,
+                upstream_frames,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                diagnostic: None,
+            })
+        }
+        Err(err) => Ok(ScriptDecodeResponse {
+            ok: false,
+            frames: Vec::new(),
+            logs: Vec::new(),
+            upstream_frames,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            diagnostic: Some(err.diagnostic()),
+        }),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsFileChangedEvent {
+    pub analyzer_id: String,
+    pub path: String,
+    pub source: String,
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn file_meta_stamp(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+fn spawn_file_watcher<F>(
+    path: PathBuf,
+    initial_source: String,
+    poll_interval: Duration,
+    mut on_change: F,
+) -> JoinHandle<()>
+where
+    F: FnMut(String) + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut last_hash = hash_str(&initial_source);
+        let mut last_stamp = file_meta_stamp(&path);
+        let mut ticks: u64 = 0;
+
+        loop {
+            tokio::time::sleep(poll_interval).await;
+            ticks = ticks.wrapping_add(1);
+
+            let current_stamp = file_meta_stamp(&path);
+            let stamp_changed = current_stamp.is_some() && current_stamp != last_stamp;
+            // Periodically verify content hash as well to catch same-size edits within 1s mtime granularity.
+            if !stamp_changed && !ticks.is_multiple_of(4) {
+                continue;
+            }
+            if let Ok(contents) = std::fs::read_to_string(&path) {
+                let h = hash_str(&contents);
+                if h != last_hash {
+                    last_hash = h;
+                    last_stamp = current_stamp;
+                    on_change(contents);
+                } else if stamp_changed {
+                    last_stamp = current_stamp;
+                }
+            }
+        }
+    })
+}
+
+#[tauri::command]
+fn read_text_file(path: String) -> Result<String, String> {
+    std::fs::read_to_string(&path).map_err(|e| format!("failed to read '{path}': {e}"))
+}
+
+#[tauri::command]
+fn write_text_file(path: String, contents: String) -> Result<(), String> {
+    std::fs::write(&path, contents).map_err(|e| format!("failed to write '{path}': {e}"))
+}
+
+#[tauri::command]
+async fn watch_js_file(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    analyzer_id: String,
+    path: String,
+) -> Result<String, String> {
+    let source =
+        std::fs::read_to_string(&path).map_err(|e| format!("failed to read '{path}': {e}"))?;
+
+    let mut watchers = state
+        .watchers
+        .lock()
+        .map_err(|_| "watchers lock poisoned".to_string())?;
+    if let Some(prev) = watchers.remove(&analyzer_id) {
+        prev.abort();
+    }
+
+    let aid = analyzer_id.clone();
+    let watched_path = path.clone();
+    let handle = spawn_file_watcher(
+        PathBuf::from(&path),
+        source.clone(),
+        Duration::from_millis(250),
+        move |next_source| {
+            let _ = app.emit(
+                "js-script-changed",
+                JsFileChangedEvent {
+                    analyzer_id: aid.clone(),
+                    path: watched_path.clone(),
+                    source: next_source,
+                },
+            );
+        },
+    );
+    watchers.insert(analyzer_id, handle);
+    Ok(source)
+}
+
+#[tauri::command]
+fn unwatch_js_file(state: State<'_, DesktopState>, analyzer_id: String) -> Result<(), String> {
+    let mut watchers = state
+        .watchers
+        .lock()
+        .map_err(|_| "watchers lock poisoned".to_string())?;
+    if let Some(prev) = watchers.remove(&analyzer_id) {
+        prev.abort();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_recent_mcp_activity(limit: Option<usize>) -> Vec<bus_badger_mcp::McpActivityEvent> {
+    let Some(path) = bus_badger_mcp::activity::default_activity_log_path() else {
+        return Vec::new();
+    };
+    let (events, _) = bus_badger_mcp::activity::read_recent_activity(&path, limit.unwrap_or(20));
+    events
+}
+
+async fn run_mcp_activity_tailer<F>(
+    path: PathBuf,
+    initial_offset: u64,
+    poll_interval: Duration,
+    mut on_event: F,
+) where
+    F: FnMut(bus_badger_mcp::McpActivityEvent) + Send + 'static,
+{
+    let mut offset = initial_offset;
+    loop {
+        tokio::time::sleep(poll_interval).await;
+        let (events, next_offset) =
+            bus_badger_mcp::activity::read_activity_since(&path, offset);
+        offset = next_offset;
+        for ev in events {
+            on_event(ev);
+        }
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(DesktopState::new())
+        .setup(|app| {
+            if let Some(log_path) = bus_badger_mcp::activity::default_activity_log_path() {
+                let initial_offset = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(run_mcp_activity_tailer(
+                    log_path,
+                    initial_offset,
+                    Duration::from_millis(300),
+                    move |ev| {
+                        let _ = handle.emit("mcp-activity", ev);
+                    },
+                ));
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_devices,
+            list_native_decoders,
+            run_capture,
+            load_sr_file,
+            load_sr_bytes,
+            rename_channel,
+            save_sr_file,
+            export_capture_file,
+            query_waveform_bins,
+            query_waveform_bins_batch,
+            query_edges,
+            inspect_pulse_at,
+            query_channel_activity,
+            find_glitches,
+            channel_stats,
+            run_native_decoder,
+            run_script_decoder,
+            read_text_file,
+            write_text_file,
+            watch_js_file,
+            unwatch_js_file,
+            get_recent_mcp_activity,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Bus Badger desktop application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn desktop_state_initializes_with_default_drivers_and_decoders() {
+        let state = DesktopState::new();
+        let driver_ids: Vec<String> = state
+            .drivers
+            .list_drivers()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert!(driver_ids.iter().any(|id| id == "demo"));
+        assert!(driver_ids.iter().any(|id| id == "dslogic"));
+        assert!(driver_ids.iter().any(|id| id == "fx2lafw"));
+
+        let devices = state.drivers.scan_all().await;
+        assert!(!devices.is_empty());
+        let decoders = state.decoders.list();
+        assert!(decoders.iter().any(|d| d.id == "uart"));
+        assert!(decoders.iter().any(|d| d.id == "spi"));
+        assert!(decoders.iter().any(|d| d.id == "i2c"));
+        assert!(decoders.iter().any(|d| d.id == "can"));
+        assert!(decoders.iter().any(|d| d.id == "onewire"));
+    }
+
+    #[tokio::test]
+    async fn mcp_activity_tailer_streams_new_events_live() {
+        let path = std::env::temp_dir().join(format!(
+            "bus_badger_tauri_mcp_tail_{}.ndjson",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = tokio::spawn(run_mcp_activity_tailer(
+            path.clone(),
+            0,
+            Duration::from_millis(25),
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        ));
+
+        let ev = bus_badger_mcp::activity::build_activity_event(
+            "find_glitches",
+            &serde_json::json!({}),
+            &Ok(serde_json::json!({ "glitches": [{ "start_sample": 12345 }] })),
+            0.42,
+        );
+        bus_badger_mcp::activity::append_activity_event(&path, &ev).unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("tailer should stream appended MCP activity")
+            .unwrap();
+        assert_eq!(received.tool, "find_glitches");
+        assert_eq!(received.jump_sample, Some(12345));
+
+        handle.abort();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn desktop_backend_capture_summarize_glitches_and_sr_session_roundtrip() {
+        let state = DesktopState::new();
+        let mut dev = state.drivers.open_device("demo").await.unwrap();
+        let mut store = dev.capture(&CaptureConfig::default()).await.unwrap();
+        store.build_pyramids();
+        let info = summarize_capture("tab-1".into(), &store, None);
+        assert_eq!(info.channels.len(), 8);
+        assert_eq!(info.sample_rate, 1_000_000);
+
+        let bins = store.query_bins(0, 0, store.sample_count(), 64).unwrap();
+        assert_eq!(pack_bins(&bins).len(), 64 * 4);
+
+        // Verify pulse inspection and viewport activity bounds on the demo capture
+        let activity = store
+            .channel_viewport_activity(&[0, 1], 0, (store.sample_count() / 4).max(1))
+            .unwrap();
+        assert_eq!(activity.len(), 2);
+        if let Some(first_edge) = activity[0].first_visible_edge {
+            let pulse = store.inspect_pulse_at(0, first_edge).unwrap().unwrap();
+            assert_eq!(pulse.start_sample, first_edge);
+            assert!(pulse.width_samples > 0);
+        }
+
+        let glitches = store
+            .find_glitches(&[7], GlitchMode::SingleSample, 20)
+            .unwrap();
+        assert!(!glitches.is_empty());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bus_badger_tauri_roundtrip_{}.sr",
+            std::process::id()
+        ));
+        let session_meta = r#"{"markers":[{"label":"M1","sample":1234}]}"#;
+        save_sr_with_session(&store, &tmp, Some(session_meta)).unwrap();
+        let (reloaded, loaded_meta) = load_sr_with_session(&tmp).unwrap();
+        assert_eq!(reloaded.sample_count(), store.sample_count());
+        assert_eq!(loaded_meta.as_deref(), Some(session_meta));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn js_file_watcher_detects_in_place_and_atomic_rename_edits() {
+        let dir = std::env::temp_dir().join(format!(
+            "bus_badger_js_watch_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("decoder.js");
+        let initial = "// v1\nexport const decoder = { id: 't', name: 'T', kind: 'hla', input: 'i2c', decode() {} };\n";
+        write_text_file(file.to_string_lossy().into_owned(), initial.to_string()).unwrap();
+        assert_eq!(
+            read_text_file(file.to_string_lossy().into_owned()).unwrap(),
+            initial
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let handle = spawn_file_watcher(
+            file.clone(),
+            initial.to_string(),
+            Duration::from_millis(25),
+            move |next| {
+                let _ = tx.send(next);
+            },
+        );
+
+        // 1. In-place edit (same length as initial to test hash detection)
+        let v2 = "// v2\nexport const decoder = { id: 't', name: 'T', kind: 'hla', input: 'i2c', decode() {} };\n";
+        std::fs::write(&file, v2).unwrap();
+        let got_v2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("watcher should detect v2 edit")
+            .unwrap();
+        assert_eq!(got_v2, v2);
+
+        // 2. Atomic write-and-rename edit (common in VS Code / Vim / Claude Code)
+        let v3 = "// v3 atomic\nexport const decoder = { id: 't', name: 'T', kind: 'hla', input: 'spi', decode() {} };\n";
+        let staging = dir.join("decoder.js.tmp");
+        std::fs::write(&staging, v3).unwrap();
+        std::fs::rename(&staging, &file).unwrap();
+        let got_v3 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("watcher should detect atomic rename edit")
+            .unwrap();
+        assert_eq!(got_v3, v3);
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_bins_batch_encodes_multiple_channels_compactly() {
+        let mut store = CaptureStore::new(
+            1_000_000,
+            vec![
+                bus_badger_core::ChannelInfo::new(0, "CH0"),
+                bus_badger_core::ChannelInfo::new(1, "CH1"),
+            ],
+        )
+        .unwrap();
+        for (i, &word) in [0x01u8, 0x02, 0x03, 0x00].iter().enumerate() {
+            store.set_sample(0, i as u64, (word & 1) != 0).unwrap();
+            store.set_sample(1, i as u64, (word & 2) != 0).unwrap();
+        }
+        store.build_pyramids();
+
+        let bytes = pack_bins_batch(&mut store, &[0, 1], 0, 4, 64).unwrap();
+        // Header: 4 bytes channel count + 2 * (8 bytes ch/len + 4 * 4 bytes bins) = 52 bytes
+        assert_eq!(bytes.len(), 4 + 2 * (8 + 4 * 4));
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 4);
+    }
+}

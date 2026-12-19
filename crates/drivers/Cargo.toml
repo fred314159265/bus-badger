@@ -1,0 +1,24 @@
+[package]
+name = "bus-badger-drivers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Logic analyzer hardware and synthetic drivers for Bus Badger"
+
+[features]
+default = ["bundled-dslogic-bitstreams"]
+bundled-dslogic-bitstreams = []
+
+[dependencies]
+async-trait.workspace = true
+bus-badger-core.workspace = true
+bus-badger-driver-api.workspace = true
+nusb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+bus-badger-decoders.workspace = true
+

@@ -1,0 +1,18 @@
+[package]
+name = "bus-badger-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native JSON-RPC 2.0 stdio MCP server and session engine for LLM-driven logic analysis in Bus Badger"
+
+[dependencies]
+bus-badger-core.workspace = true
+bus-badger-decoders.workspace = true
+bus-badger-driver-api.workspace = true
+bus-badger-drivers.workspace = true
+bus-badger-script-runtime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

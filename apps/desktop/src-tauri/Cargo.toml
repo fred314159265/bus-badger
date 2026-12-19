@@ -1,0 +1,26 @@
+[package]
+name = "bus-badger-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bus Badger Tauri v2 desktop logic analyzer shell"
+
+[lib]
+name = "bus_badger_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+bus-badger-core.workspace = true
+bus-badger-driver-api.workspace = true
+bus-badger-drivers.workspace = true
+bus-badger-decoders.workspace = true
+bus-badger-mcp.workspace = true
+bus-badger-script-runtime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio.workspace = true

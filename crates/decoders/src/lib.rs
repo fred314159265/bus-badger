@@ -1,0 +1,1061 @@
+pub mod can;
+pub mod i2c;
+pub mod onewire;
+pub mod registry;
+pub mod spi;
+pub mod uart;
+
+pub use registry::{
+    ChannelDecl, DecodeRequest, DecoderError, DecoderMeta, DecoderRegistry, OptionDecl,
+    ProtocolDecoder, Result,
+};
+
+/// Build a `DecoderRegistry` populated with all Tier-1 compiled Rust decoders.
+pub fn default_registry() -> DecoderRegistry {
+    let mut reg = DecoderRegistry::new();
+    reg.register(uart::UartDecoder);
+    reg.register(spi::SpiDecoder);
+    reg.register(i2c::I2cDecoder);
+    reg.register(can::CanDecoder);
+    reg.register(onewire::OneWireDecoder);
+    reg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bus_badger_core::{CaptureStore, FrameSeverity};
+    use serde_json::json;
+
+    // -------------------------------------------------------------------------
+    // Signal synthesis helpers
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn synthesize_uart(
+        sample_rate: u64,
+        baud: u64,
+        bytes: &[u16],
+        data_bits: u32,
+        parity: Option<bool>, // None = none, Some(false) = even, Some(true) = odd
+        corrupt_parity_idx: Option<usize>,
+        corrupt_stop_idx: Option<usize>,
+        msb_first: bool,
+        invert: bool,
+        inject_glitch_at: Option<u64>,
+    ) -> CaptureStore {
+        let bit_len = (sample_rate / baud).max(8);
+        let idle = !invert;
+        let total = bit_len * 20 * (bytes.len() as u64 + 2);
+        let mut store = CaptureStore::with_default_channels(sample_rate, 1).unwrap();
+        store.fill_range(0, 0, total, idle).unwrap();
+
+        if let Some(g) = inject_glitch_at {
+            // 1-sample noise spike shorter than half a bit period must be rejected.
+            store.set_sample(0, g, !idle).unwrap();
+        }
+
+        let mut cursor = bit_len * 4;
+        for (idx, &val) in bytes.iter().enumerate() {
+            let mut emit_bit = |logical_high: bool| {
+                let level = if invert { !logical_high } else { logical_high };
+                store.fill_range(0, cursor, cursor + bit_len, level).unwrap();
+                cursor += bit_len;
+            };
+
+            // Start bit (logical 0)
+            emit_bit(false);
+
+            // Data bits
+            let mut ones = 0u32;
+            for i in 0..data_bits {
+                let shift = if msb_first { data_bits - 1 - i } else { i };
+                let bit = ((val >> shift) & 1) != 0;
+                if bit {
+                    ones += 1;
+                }
+                emit_bit(bit);
+            }
+
+            // Optional parity bit
+            if let Some(is_odd) = parity {
+                let mut pbit = if is_odd { ones % 2 == 0 } else { ones % 2 == 1 };
+                if corrupt_parity_idx == Some(idx) {
+                    pbit = !pbit;
+                }
+                emit_bit(pbit);
+            }
+
+            // Stop bit (logical 1 unless intentionally corrupted)
+            let stop_high = corrupt_stop_idx != Some(idx);
+            emit_bit(stop_high);
+            // Extra idle bit between frames so framing-error recovery resynchronizes cleanly.
+            emit_bit(true);
+            cursor += bit_len;
+        }
+
+        store
+    }
+
+    fn synthesize_spi(
+        cpol: u8,
+        cpha: u8,
+        word_size: u32,
+        lsb_first: bool,
+        cs_active_low: bool,
+        mosi_words: &[u32],
+        miso_words: &[u32],
+    ) -> CaptureStore {
+        let half = 4u64;
+        let total = 64 + (mosi_words.len() as u64) * (word_size as u64) * half * 2 + 64;
+        let mut store = CaptureStore::with_default_channels(1_000_000, 4).unwrap();
+        // ch0=CLK, ch1=MOSI, ch2=MISO, ch3=CS
+        let clk_idle = cpol != 0;
+        let cs_idle = cs_active_low;
+        store.fill_range(0, 0, total, clk_idle).unwrap();
+        store.fill_range(1, 0, total, false).unwrap();
+        store.fill_range(2, 0, total, false).unwrap();
+        store.fill_range(3, 0, total, cs_idle).unwrap();
+
+        let mut t = 16u64;
+        // Assert CS
+        let cs_start = t;
+        t += half;
+
+        for (&mw, &sw) in mosi_words.iter().zip(miso_words.iter()) {
+            for b in 0..word_size {
+                let shift = if lsb_first { b } else { word_size - 1 - b };
+                let mosi_bit = ((mw >> shift) & 1) != 0;
+                let miso_bit = ((sw >> shift) & 1) != 0;
+
+                if cpha == 0 {
+                    // Drive data before leading edge; leading edge samples.
+                    store.fill_range(1, t, t + half * 2, mosi_bit).unwrap();
+                    store.fill_range(2, t, t + half * 2, miso_bit).unwrap();
+                    // Leading edge at t + half/2 -> toggle from idle to !idle
+                    store
+                        .fill_range(0, t + half / 2, t + half + half / 2, !clk_idle)
+                        .unwrap();
+                } else {
+                    // Leading edge shifts data out; trailing edge samples.
+                    store
+                        .fill_range(0, t, t + half, !clk_idle)
+                        .unwrap();
+                    store.fill_range(1, t + 1, t + half * 2, mosi_bit).unwrap();
+                    store.fill_range(2, t + 1, t + half * 2, miso_bit).unwrap();
+                }
+                t += half * 2;
+            }
+        }
+
+        let cs_end = t + half;
+        store.fill_range(3, cs_start, cs_end, !cs_idle).unwrap();
+        store
+    }
+
+    fn synthesize_i2c_sequence() -> CaptureStore {
+        // Synthesizes:
+        //   START -> 0x50 W ACK -> 0xAA ACK -> REPEATED START -> 0x50 R ACK -> 0x55 NACK -> STOP
+        //   START -> 0x3C W NACK -> STOP (to test Address NACK warning severity)
+        let mut store = CaptureStore::with_default_channels(1_000_000, 2).unwrap();
+        // ch0=SCL, ch1=SDA (both idle high)
+        store.fill_range(0, 0, 4000, true).unwrap();
+        store.fill_range(1, 0, 4000, true).unwrap();
+
+        let q = 8u64; // quarter-clock period
+        let mut t = 32u64;
+
+        let start = |store: &mut CaptureStore, t: &mut u64| {
+            // Ensure SCL=1, SDA=1 first, then SDA falls while SCL=1, then SCL falls.
+            store.fill_range(0, *t, *t + q * 2, true).unwrap();
+            store.fill_range(1, *t, *t + q, true).unwrap();
+            store.fill_range(1, *t + q, *t + q * 3, false).unwrap();
+            store.fill_range(0, *t + q * 2, *t + q * 3, false).unwrap();
+            *t += q * 3;
+        };
+
+        let stop = |store: &mut CaptureStore, t: &mut u64| {
+            // SCL=0, SDA=0 -> SCL rises -> SDA rises while SCL=1.
+            store.fill_range(0, *t, *t + q, false).unwrap();
+            store.fill_range(1, *t, *t + q * 2, false).unwrap();
+            store.fill_range(0, *t + q, *t + q * 3, true).unwrap();
+            store.fill_range(1, *t + q * 2, *t + q * 3, true).unwrap();
+            *t += q * 4;
+        };
+
+        let send_byte = |store: &mut CaptureStore, t: &mut u64, byte: u8, ack: bool| {
+            for bit_idx in (0..8).rev() {
+                let bit = ((byte >> bit_idx) & 1) != 0;
+                store.fill_range(0, *t, *t + q, false).unwrap();
+                store.fill_range(1, *t, *t + q * 3, bit).unwrap();
+                store.fill_range(0, *t + q, *t + q * 2, true).unwrap();
+                store.fill_range(0, *t + q * 2, *t + q * 3, false).unwrap();
+                *t += q * 3;
+            }
+            // 9th clock: ACK = SDA low, NACK = SDA high
+            let sda = !ack;
+            store.fill_range(0, *t, *t + q, false).unwrap();
+            store.fill_range(1, *t, *t + q * 3, sda).unwrap();
+            store.fill_range(0, *t + q, *t + q * 2, true).unwrap();
+            store.fill_range(0, *t + q * 2, *t + q * 3, false).unwrap();
+            *t += q * 3;
+        };
+
+        // Transaction 1: Write register 0xAA, repeated start, read 0x55 with NACK
+        start(&mut store, &mut t);
+        send_byte(&mut store, &mut t, 0x50 << 1, true);
+        send_byte(&mut store, &mut t, 0xAA, true);
+        // Repeated start: release SDA high while SCL low, then raise SCL, then drop SDA
+        store.fill_range(0, t, t + q, false).unwrap();
+        store.fill_range(1, t, t + q, true).unwrap();
+        t += q;
+        start(&mut store, &mut t);
+        send_byte(&mut store, &mut t, (0x50 << 1) | 1, true);
+        send_byte(&mut store, &mut t, 0x55, false);
+        stop(&mut store, &mut t);
+
+        // Transaction 2: Missing device at 0x3C -> address NACK
+        t += q * 4;
+        start(&mut store, &mut t);
+        send_byte(&mut store, &mut t, 0x3C << 1, false);
+        stop(&mut store, &mut t);
+
+        store
+    }
+
+    // -------------------------------------------------------------------------
+    // UART tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn uart_8n1_decodes_ascii_and_rejects_narrow_start_glitch() {
+        let msg = b"OK\r\n";
+        let words: Vec<u16> = msg.iter().map(|&b| b as u16).collect();
+        let store = synthesize_uart(1_000_000, 50_000, &words, 8, None, None, None, false, false, Some(10));
+
+        let reg = default_registry();
+        let req = DecodeRequest::new()
+            .with_channel("rx", 0)
+            .with_option("baud", json!(50_000));
+        let frames = reg.decode("uart", &store, &req).unwrap();
+
+        assert_eq!(frames.len(), 4);
+        let decoded: Vec<u8> = frames
+            .iter()
+            .map(|f| f.fields["value"].as_u64().unwrap() as u8)
+            .collect();
+        assert_eq!(decoded, msg);
+        assert_eq!(frames[0].fields["ascii"], json!("O"));
+        assert_eq!(frames[2].fields["ascii"], json!("\\r"));
+        assert_eq!(frames[3].fields["ascii"], json!("\\n"));
+        assert!(frames.iter().all(|f| f.frame_type == "data" && f.severity == FrameSeverity::Normal));
+    }
+
+    #[test]
+    fn uart_detects_even_and_odd_parity_errors_and_framing_errors() {
+        let reg = default_registry();
+
+        // Even parity: byte 1 has corrupted parity bit
+        let store_even =
+            synthesize_uart(1_000_000, 50_000, &[0x41, 0x42], 8, Some(false), Some(1), None, false, false, None);
+        let frames = reg
+            .decode(
+                "uart",
+                &store_even,
+                &DecodeRequest::new()
+                    .with_channel("rx", 0)
+                    .with_option("baud", json!(50_000))
+                    .with_option("parity", json!("even")),
+            )
+            .unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].frame_type, "data");
+        assert_eq!(frames[0].fields["parity_ok"], json!(true));
+        assert_eq!(frames[1].frame_type, "parity_error");
+        assert_eq!(frames[1].severity, FrameSeverity::Error);
+        assert_eq!(frames[1].fields["parity_ok"], json!(false));
+
+        // Odd parity valid + framing error on second byte
+        let store_odd =
+            synthesize_uart(1_000_000, 50_000, &[0x55, 0xAA], 8, Some(true), None, Some(1), false, false, None);
+        let frames = reg
+            .decode(
+                "uart",
+                &store_odd,
+                &DecodeRequest::new()
+                    .with_channel("rx", 0)
+                    .with_option("baud", json!(50_000))
+                    .with_option("parity", json!("odd")),
+            )
+            .unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].frame_type, "data");
+        assert_eq!(frames[0].fields["framing_ok"], json!(true));
+        assert_eq!(frames[1].frame_type, "framing_error");
+        assert_eq!(frames[1].severity, FrameSeverity::Error);
+        assert_eq!(frames[1].fields["framing_ok"], json!(false));
+    }
+
+    #[test]
+    fn uart_supports_inverted_polarity_and_msb_first_7bit() {
+        let store =
+            synthesize_uart(1_000_000, 50_000, &[0x5A, 0x2F], 7, None, None, None, true, true, None);
+        let reg = default_registry();
+        let frames = reg
+            .decode(
+                "uart",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("rx", 0)
+                    .with_option("baud", json!(50_000))
+                    .with_option("data_bits", json!(7))
+                    .with_option("bit_order", json!("msb"))
+                    .with_option("invert", json!(true)),
+            )
+            .unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].fields["value"], json!(0x5A));
+        assert_eq!(frames[1].fields["value"], json!(0x2F));
+    }
+
+    #[test]
+    fn uart_rejects_invalid_options_and_missing_channel() {
+        let store = CaptureStore::with_default_channels(1_000_000, 1).unwrap();
+        let reg = default_registry();
+
+        assert!(matches!(
+            reg.decode("uart", &store, &DecodeRequest::new()),
+            Err(DecoderError::MissingChannel(_))
+        ));
+        assert!(matches!(
+            reg.decode(
+                "uart",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("rx", 0)
+                    .with_option("baud", json!(0)),
+            ),
+            Err(DecoderError::InvalidOption(_, _))
+        ));
+        assert!(matches!(
+            reg.decode(
+                "uart",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("rx", 0)
+                    .with_option("data_bits", json!(10)),
+            ),
+            Err(DecoderError::InvalidOption(_, _))
+        ));
+        assert!(matches!(
+            reg.decode(
+                "uart",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("rx", 0)
+                    .with_option("parity", json!("mark")),
+            ),
+            Err(DecoderError::InvalidOption(_, _))
+        ));
+        assert!(matches!(
+            reg.decode(
+                "uart",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("rx", 0)
+                    .with_option("bit_order", json!("middle")),
+            ),
+            Err(DecoderError::InvalidOption(_, _))
+        ));
+    }
+
+    // -------------------------------------------------------------------------
+    // SPI tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn spi_decodes_all_four_cpol_cpha_modes() {
+        let reg = default_registry();
+        let mosi = [0x9F, 0xA5, 0x00, 0xFF];
+        let miso = [0xFF, 0xEF, 0x40, 0x18];
+
+        for (cpol, cpha) in [(0u8, 0u8), (0, 1), (1, 0), (1, 1)] {
+            let store = synthesize_spi(cpol, cpha, 8, false, true, &mosi, &miso);
+            let req = DecodeRequest::new()
+                .with_channel("clk", 0)
+                .with_channel("mosi", 1)
+                .with_channel("miso", 2)
+                .with_channel("cs", 3)
+                .with_option("cpol", json!(cpol))
+                .with_option("cpha", json!(cpha));
+
+            let frames = reg.decode("spi", &store, &req).unwrap();
+            let transfers: Vec<_> = frames.iter().filter(|f| f.frame_type == "transfer").collect();
+            let txs: Vec<_> = frames.iter().filter(|f| f.frame_type == "transaction").collect();
+
+            assert_eq!(transfers.len(), 4, "mode ({cpol},{cpha}) transfer count");
+            assert_eq!(txs.len(), 1, "mode ({cpol},{cpha}) transaction summary");
+            assert_eq!(txs[0].fields["mosi_words"], json!(mosi), "mode ({cpol},{cpha}) MOSI");
+            assert_eq!(txs[0].fields["miso_words"], json!(miso), "mode ({cpol},{cpha}) MISO");
+        }
+    }
+
+    #[test]
+    fn spi_supports_active_high_cs_lsb_first_16bit_and_no_cs() {
+        let reg = default_registry();
+        let mosi = [0xCAFE, 0x1234];
+        let miso = [0xBEEF, 0x5678];
+        let store = synthesize_spi(0, 0, 16, true, false, &mosi, &miso);
+
+        // With active-high CS
+        let frames = reg
+            .decode(
+                "spi",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("clk", 0)
+                    .with_channel("mosi", 1)
+                    .with_channel("miso", 2)
+                    .with_channel("cs", 3)
+                    .with_option("word_size", json!(16))
+                    .with_option("bit_order", json!("lsb"))
+                    .with_option("cs_active_low", json!(false)),
+            )
+            .unwrap();
+        let tx = frames.iter().find(|f| f.frame_type == "transaction").unwrap();
+        assert_eq!(tx.fields["mosi_words"], json!(mosi));
+        assert_eq!(tx.fields["miso_words"], json!(miso));
+
+        // Without CS channel (MOSI-only)
+        let no_cs_frames = reg
+            .decode(
+                "spi",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("clk", 0)
+                    .with_channel("mosi", 1)
+                    .with_option("word_size", json!(16))
+                    .with_option("bit_order", json!("lsb")),
+            )
+            .unwrap();
+        assert_eq!(no_cs_frames.len(), 2);
+        assert!(no_cs_frames.iter().all(|f| f.frame_type == "transfer"));
+        assert_eq!(no_cs_frames[0].fields["mosi"], json!(0xCAFE));
+        assert_eq!(no_cs_frames[1].fields["mosi"], json!(0x1234));
+    }
+
+    #[test]
+    fn spi_validates_channels_and_options() {
+        let store = CaptureStore::with_default_channels(1_000_000, 2).unwrap();
+        let reg = default_registry();
+
+        // Missing both MOSI and MISO
+        assert!(matches!(
+            reg.decode("spi", &store, &DecodeRequest::new().with_channel("clk", 0)),
+            Err(DecoderError::MissingChannel(_))
+        ));
+        // Invalid CPOL
+        assert!(matches!(
+            reg.decode(
+                "spi",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("clk", 0)
+                    .with_channel("mosi", 1)
+                    .with_option("cpol", json!(2)),
+            ),
+            Err(DecoderError::InvalidOption(_, _))
+        ));
+        // Invalid word_size
+        assert!(matches!(
+            reg.decode(
+                "spi",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("clk", 0)
+                    .with_channel("mosi", 1)
+                    .with_option("word_size", json!(3)),
+            ),
+            Err(DecoderError::InvalidOption(_, _))
+        ));
+    }
+
+    // -------------------------------------------------------------------------
+    // I2C tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn i2c_decodes_write_repeated_start_read_and_nack_warning() {
+        let store = synthesize_i2c_sequence();
+        let reg = default_registry();
+        let frames = reg
+            .decode(
+                "i2c",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("scl", 0)
+                    .with_channel("sda", 1),
+            )
+            .unwrap();
+
+        let types: Vec<&str> = frames.iter().map(|f| f.frame_type.as_str()).collect();
+        assert_eq!(
+            types,
+            vec![
+                "start",
+                "address",
+                "data",
+                "repeated_start",
+                "address",
+                "data",
+                "stop",
+                "start",
+                "address",
+                "stop",
+            ]
+        );
+
+        // Write address 0x50 ACK
+        assert_eq!(frames[1].fields["address"], json!(0x50));
+        assert_eq!(frames[1].fields["rw"], json!("write"));
+        assert_eq!(frames[1].fields["ack"], json!(true));
+        assert_eq!(frames[1].severity, FrameSeverity::Normal);
+
+        // Write data 0xAA ACK
+        assert_eq!(frames[2].fields["value"], json!(0xAA));
+        assert_eq!(frames[2].fields["ack"], json!(true));
+
+        // Repeated START
+        assert_eq!(frames[3].label, "Sr");
+
+        // Read address 0x50 ACK
+        assert_eq!(frames[4].fields["address"], json!(0x50));
+        assert_eq!(frames[4].fields["rw"], json!("read"));
+        assert_eq!(frames[4].fields["ack"], json!(true));
+
+        // Read data 0x55 NACK
+        assert_eq!(frames[5].fields["value"], json!(0x55));
+        assert_eq!(frames[5].fields["ack"], json!(false));
+
+        // Missing device at 0x3C -> Address NACK carries Warning severity
+        assert_eq!(frames[8].fields["address"], json!(0x3C));
+        assert_eq!(frames[8].fields["ack"], json!(false));
+        assert_eq!(frames[8].severity, FrameSeverity::Warning);
+    }
+
+    #[test]
+    fn registry_lists_builtin_decoders_and_errors_on_unknown_id() {
+        let reg = default_registry();
+        let ids: Vec<String> = reg.list().into_iter().map(|m| m.id).collect();
+        assert!(ids.contains(&"uart".to_string()));
+        assert!(ids.contains(&"spi".to_string()));
+        assert!(ids.contains(&"i2c".to_string()));
+        assert!(ids.contains(&"can".to_string()));
+        assert!(ids.contains(&"onewire".to_string()));
+
+        let store = CaptureStore::with_default_channels(1_000_000, 1).unwrap();
+        assert!(matches!(
+            reg.decode("nonexistent", &store, &DecodeRequest::new()),
+            Err(DecoderError::NotFound(_))
+        ));
+    }
+
+    // -------------------------------------------------------------------------
+    // CAN 2.0A/B synthesis & tests
+    // -------------------------------------------------------------------------
+
+    struct CanFrameSpec<'a> {
+        id: u32,
+        extended: bool,
+        rtr: bool,
+        dlc: u8,
+        data: &'a [u8],
+        ack: bool,
+        corrupt_crc: bool,
+        inject_stuff_error: bool,
+    }
+
+    fn build_can_wire_bits(spec: &CanFrameSpec<'_>) -> Vec<u8> {
+        let mut raw_stuffed_region = Vec::new();
+        // SOF = 0
+        raw_stuffed_region.push(0u8);
+        if !spec.extended {
+            for i in (0..11).rev() {
+                raw_stuffed_region.push(((spec.id >> i) & 1) as u8);
+            }
+            raw_stuffed_region.push(u8::from(spec.rtr)); // RTR
+            raw_stuffed_region.push(0); // IDE = 0
+            raw_stuffed_region.push(0); // r0
+        } else {
+            let base = (spec.id >> 18) & 0x7FF;
+            let ext = spec.id & 0x3FFFF;
+            for i in (0..11).rev() {
+                raw_stuffed_region.push(((base >> i) & 1) as u8);
+            }
+            raw_stuffed_region.push(1); // SRR = 1
+            raw_stuffed_region.push(1); // IDE = 1
+            for i in (0..18).rev() {
+                raw_stuffed_region.push(((ext >> i) & 1) as u8);
+            }
+            raw_stuffed_region.push(u8::from(spec.rtr)); // RTR
+            raw_stuffed_region.push(0); // r1
+            raw_stuffed_region.push(0); // r0
+        }
+        for i in (0..4).rev() {
+            raw_stuffed_region.push((spec.dlc >> i) & 1);
+        }
+        if !spec.rtr {
+            for &byte in spec.data {
+                for i in (0..8).rev() {
+                    raw_stuffed_region.push((byte >> i) & 1);
+                }
+            }
+        }
+
+        // Compute ISO 11898-1 CRC-15 over SOF..data
+        let mut crc = 0u16;
+        for &b in &raw_stuffed_region {
+            crc = can::can_crc15_step(crc, b);
+        }
+        if spec.corrupt_crc {
+            crc ^= 0x0001;
+        }
+        for i in (0..15).rev() {
+            raw_stuffed_region.push(((crc >> i) & 1) as u8);
+        }
+
+        // Apply CAN 2.0 5-bit stuffing
+        let mut wire = Vec::new();
+        let mut run_bit = 2u8;
+        let mut run_len = 0u8;
+        let mut stuffed_error_done = false;
+        for &b in &raw_stuffed_region {
+            wire.push(b);
+            if b == run_bit {
+                run_len += 1;
+            } else {
+                run_bit = b;
+                run_len = 1;
+            }
+            if run_len == 5 {
+                let stuff = if spec.inject_stuff_error && !stuffed_error_done {
+                    stuffed_error_done = true;
+                    run_bit // Deliberate 6th identical bit -> stuff error!
+                } else {
+                    run_bit ^ 1
+                };
+                wire.push(stuff);
+                run_bit = stuff;
+                run_len = 1;
+            }
+        }
+
+        // Fixed-form unstuffed trailer: CRC delim (1), ACK slot (0=ACK), ACK delim (1), 7x EOF (1), 3x IFS (1)
+        wire.push(1);
+        wire.push(u8::from(!spec.ack));
+        wire.push(1);
+        wire.extend(std::iter::repeat_n(1u8, 10));
+        wire
+    }
+
+    fn synthesize_can(sample_rate: u64, bitrate: u64, frames: &[CanFrameSpec<'_>], invert: bool) -> CaptureStore {
+        let bit_len = (sample_rate / bitrate).max(4);
+        let mut all_bits = vec![1u8; 16]; // Initial recessive idle
+        for f in frames {
+            all_bits.extend(build_can_wire_bits(f));
+            all_bits.extend(std::iter::repeat_n(1u8, 12)); // Inter-frame space
+        }
+        let total = (all_bits.len() as u64) * bit_len + 64;
+        let mut store = CaptureStore::with_default_channels(sample_rate, 1).unwrap();
+        let idle = !invert;
+        store.fill_range(0, 0, total, idle).unwrap();
+
+        for (idx, &b) in all_bits.iter().enumerate() {
+            let level = if invert { b == 0 } else { b != 0 };
+            let s = (idx as u64) * bit_len;
+            store.fill_range(0, s, s + bit_len, level).unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn can_decodes_standard_extended_rtr_and_bit_stuffing() {
+        // Find a standard ID whose ISO 11898-1 CRC-15 ends with 5 identical bits (00000 or 11111),
+        // exercising the trailing stuff bit right before the unstuffed CRC delimiter.
+        let trailing_stuff_id = (0u32..=0x7FF)
+            .find(|&candidate_id| {
+                let mut bits = vec![0u8]; // SOF
+                for i in (0..11).rev() {
+                    bits.push(((candidate_id >> i) & 1) as u8);
+                }
+                bits.extend_from_slice(&[0, 0, 0, 0, 0, 0, 1]); // RTR=0, IDE=0, r0=0, DLC=1
+                for i in (0..8).rev() {
+                    bits.push((0xA5u8 >> i) & 1);
+                }
+                let mut crc = 0u16;
+                for &b in &bits {
+                    crc = can::can_crc15_step(crc, b);
+                }
+                let tail5 = crc & 0x1F;
+                tail5 == 0x00 || tail5 == 0x1F
+            })
+            .expect("must find CAN ID whose CRC ends with 5 identical bits");
+
+        let specs = [
+            // Standard 11-bit with 0x00 and 0xFF to exercise bit-stuffing heavily
+            CanFrameSpec {
+                id: 0x123,
+                extended: false,
+                rtr: false,
+                dlc: 4,
+                data: &[0x00, 0xFF, 0xA5, 0x5A],
+                ack: true,
+                corrupt_crc: false,
+                inject_stuff_error: false,
+            },
+            // Extended 29-bit OBD-II / J1939 style frame
+            CanFrameSpec {
+                id: 0x18DA_F110,
+                extended: true,
+                rtr: false,
+                dlc: 3,
+                data: &[0x02, 0x01, 0x0C],
+                ack: true,
+                corrupt_crc: false,
+                inject_stuff_error: false,
+            },
+            // Standard RTR frame (DLC=6, 0 wire data bytes)
+            CanFrameSpec {
+                id: 0x7DF,
+                extended: false,
+                rtr: true,
+                dlc: 6,
+                data: &[],
+                ack: true,
+                corrupt_crc: false,
+                inject_stuff_error: false,
+            },
+            // Standard frame whose 15-bit CRC ends in 5 identical bits (trailing stuff bit before CRC delim)
+            CanFrameSpec {
+                id: trailing_stuff_id,
+                extended: false,
+                rtr: false,
+                dlc: 1,
+                data: &[0xA5],
+                ack: true,
+                corrupt_crc: false,
+                inject_stuff_error: false,
+            },
+        ];
+
+        let store = synthesize_can(10_000_000, 500_000, &specs, false);
+        let reg = default_registry();
+        let decoded = reg
+            .decode(
+                "can",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("rx", 0)
+                    .with_option("bitrate", json!(500_000)),
+            )
+            .unwrap();
+
+        assert_eq!(decoded.len(), 4);
+
+        assert_eq!(decoded[0].frame_type, "can_frame");
+        assert_eq!(decoded[0].severity, FrameSeverity::Normal);
+        assert_eq!(decoded[0].fields["id"], json!(0x123));
+        assert_eq!(decoded[0].fields["extended"], json!(false));
+        assert_eq!(decoded[0].fields["data"], json!([0x00, 0xFF, 0xA5, 0x5A]));
+        assert_eq!(decoded[0].fields["crc_ok"], json!(true));
+        assert!(decoded[0].fields["stuff_bits"].as_u64().unwrap() >= 2);
+
+        assert_eq!(decoded[1].fields["id"], json!(0x18DA_F110));
+        assert_eq!(decoded[1].fields["extended"], json!(true));
+        assert_eq!(decoded[1].fields["data"], json!([0x02, 0x01, 0x0C]));
+        assert_eq!(decoded[1].fields["crc_ok"], json!(true));
+
+        assert_eq!(decoded[2].fields["id"], json!(0x7DF));
+        assert_eq!(decoded[2].fields["rtr"], json!(true));
+        assert_eq!(decoded[2].fields["dlc"], json!(6));
+        assert_eq!(decoded[2].fields["data"], json!([]));
+
+        assert_eq!(decoded[3].frame_type, "can_frame");
+        assert_eq!(decoded[3].severity, FrameSeverity::Normal);
+        assert_eq!(decoded[3].fields["id"], json!(trailing_stuff_id));
+        assert_eq!(decoded[3].fields["data"], json!([0xA5]));
+        assert_eq!(decoded[3].fields["crc_ok"], json!(true));
+        assert_eq!(decoded[3].fields["form_ok"], json!(true));
+        assert_eq!(decoded[3].fields["ack"], json!(true));
+    }
+
+    #[test]
+    fn can_flags_nack_crc_error_stuff_error_and_supports_invert() {
+        let specs = [
+            // Unacknowledged frame -> Warning
+            CanFrameSpec {
+                id: 0x201,
+                extended: false,
+                rtr: false,
+                dlc: 2,
+                data: &[0x11, 0x22],
+                ack: false,
+                corrupt_crc: false,
+                inject_stuff_error: false,
+            },
+            // Corrupted CRC -> Error
+            CanFrameSpec {
+                id: 0x202,
+                extended: false,
+                rtr: false,
+                dlc: 1,
+                data: &[0x42],
+                ack: true,
+                corrupt_crc: true,
+                inject_stuff_error: false,
+            },
+            // Bit-stuff error -> Error, followed by recovery on next valid frame
+            CanFrameSpec {
+                id: 0x000,
+                extended: false,
+                rtr: false,
+                dlc: 2,
+                data: &[0x00, 0x00],
+                ack: true,
+                corrupt_crc: false,
+                inject_stuff_error: true,
+            },
+            // Valid recovery frame after stuff error
+            CanFrameSpec {
+                id: 0x333,
+                extended: false,
+                rtr: false,
+                dlc: 1,
+                data: &[0x99],
+                ack: true,
+                corrupt_crc: false,
+                inject_stuff_error: false,
+            },
+        ];
+
+        let store = synthesize_can(10_000_000, 500_000, &specs, true);
+        let reg = default_registry();
+        let decoded = reg
+            .decode(
+                "can",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("rx", 0)
+                    .with_option("bitrate", json!(500_000))
+                    .with_option("invert", json!(true)),
+            )
+            .unwrap();
+
+        assert_eq!(decoded.len(), 4);
+        assert_eq!(decoded[0].frame_type, "can_frame");
+        assert_eq!(decoded[0].severity, FrameSeverity::Warning);
+        assert_eq!(decoded[0].fields["ack"], json!(false));
+
+        assert_eq!(decoded[1].frame_type, "crc_error");
+        assert_eq!(decoded[1].severity, FrameSeverity::Error);
+        assert_eq!(decoded[1].fields["crc_ok"], json!(false));
+
+        assert_eq!(decoded[2].frame_type, "stuff_error");
+        assert_eq!(decoded[2].severity, FrameSeverity::Error);
+
+        assert_eq!(decoded[3].frame_type, "can_frame");
+        assert_eq!(decoded[3].severity, FrameSeverity::Normal);
+        assert_eq!(decoded[3].fields["id"], json!(0x333));
+        assert_eq!(decoded[3].fields["data"], json!([0x99]));
+    }
+
+    #[test]
+    fn can_validates_options() {
+        let store = CaptureStore::with_default_channels(1_000_000, 1).unwrap();
+        let reg = default_registry();
+
+        assert!(matches!(
+            reg.decode(
+                "can",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("rx", 0)
+                    .with_option("bitrate", json!(0)),
+            ),
+            Err(DecoderError::InvalidOption(_, _))
+        ));
+        assert!(matches!(
+            reg.decode(
+                "can",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("rx", 0)
+                    .with_option("sample_point", json!(99.0)),
+            ),
+            Err(DecoderError::InvalidOption(_, _))
+        ));
+        // 1 MHz sample rate cannot sample 1 Mbps CAN (< 2x Nyquist)
+        assert!(matches!(
+            reg.decode(
+                "can",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("rx", 0)
+                    .with_option("bitrate", json!(1_000_000)),
+            ),
+            Err(DecoderError::InvalidOption(_, _))
+        ));
+    }
+
+    // -------------------------------------------------------------------------
+    // 1-Wire synthesis & tests
+    // -------------------------------------------------------------------------
+
+    enum OwEvent {
+        Reset { presence: bool },
+        Byte(u8),
+        Glitch,
+    }
+
+    fn synthesize_onewire(sample_rate: u64, overdrive: bool, events: &[OwEvent]) -> CaptureStore {
+        let us = |v: f64| -> u64 { ((v * 1e-6) * (sample_rate as f64)).round() as u64 };
+        let mut pulses: Vec<(u64, u64)> = Vec::new();
+        let mut t = us(50.0);
+
+        for ev in events {
+            match *ev {
+                OwEvent::Glitch => {
+                    pulses.push((t, t + 1)); // 1-sample spike
+                    t += us(20.0);
+                }
+                OwEvent::Reset { presence } => {
+                    let reset_len = us(if overdrive { 56.0 } else { 500.0 });
+                    pulses.push((t, t + reset_len));
+                    t += reset_len;
+                    if presence {
+                        let gap = us(if overdrive { 4.0 } else { 30.0 });
+                        let pres_len = us(if overdrive { 12.0 } else { 100.0 });
+                        t += gap;
+                        pulses.push((t, t + pres_len));
+                        t += pres_len + us(if overdrive { 30.0 } else { 300.0 });
+                    } else {
+                        t += us(if overdrive { 60.0 } else { 480.0 });
+                    }
+                }
+                OwEvent::Byte(byte) => {
+                    for bit_idx in 0..8 {
+                        let bit = (byte >> bit_idx) & 1;
+                        let low = us(if overdrive {
+                            if bit == 1 { 1.5 } else { 9.0 }
+                        } else if bit == 1 {
+                            6.0
+                        } else {
+                            65.0
+                        });
+                        let slot = us(if overdrive { 14.0 } else { 80.0 });
+                        pulses.push((t, t + low));
+                        t += slot;
+                    }
+                }
+            }
+        }
+
+        let total = t + us(100.0);
+        let mut store = CaptureStore::with_default_channels(sample_rate, 1).unwrap();
+        store.fill_range(0, 0, total, true).unwrap();
+        for (s, e) in pulses {
+            store.fill_range(0, s, e, false).unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn onewire_decodes_standard_reset_presence_rom_commands_and_data() {
+        let store = synthesize_onewire(
+            4_000_000,
+            false,
+            &[
+                OwEvent::Glitch,
+                OwEvent::Reset { presence: true },
+                OwEvent::Byte(0xCC), // SKIP ROM
+                OwEvent::Byte(0x44), // DS18B20 Convert T
+                OwEvent::Reset { presence: false },
+                OwEvent::Reset { presence: true },
+                OwEvent::Byte(0x33), // READ ROM
+                OwEvent::Byte(0x28), // DS18B20 family code
+            ],
+        );
+
+        let reg = default_registry();
+        let frames = reg
+            .decode("onewire", &store, &DecodeRequest::new().with_channel("owr", 0))
+            .unwrap();
+
+        assert_eq!(frames.len(), 7);
+        assert_eq!(frames[0].frame_type, "reset");
+        assert_eq!(frames[0].fields["presence"], json!(true));
+        assert_eq!(frames[0].severity, FrameSeverity::Info);
+
+        assert_eq!(frames[1].frame_type, "rom_command");
+        assert_eq!(frames[1].fields["value"], json!(0xCC));
+        assert_eq!(frames[1].fields["command"], json!("SKIP ROM"));
+
+        assert_eq!(frames[2].frame_type, "data");
+        assert_eq!(frames[2].fields["value"], json!(0x44));
+
+        // Reset with no slave presence -> Warning
+        assert_eq!(frames[3].frame_type, "reset");
+        assert_eq!(frames[3].fields["presence"], json!(false));
+        assert_eq!(frames[3].severity, FrameSeverity::Warning);
+
+        assert_eq!(frames[4].frame_type, "reset");
+        assert_eq!(frames[4].fields["presence"], json!(true));
+
+        assert_eq!(frames[5].frame_type, "rom_command");
+        assert_eq!(frames[5].fields["command"], json!("READ ROM"));
+
+        assert_eq!(frames[6].frame_type, "data");
+        assert_eq!(frames[6].fields["value"], json!(0x28));
+    }
+
+    #[test]
+    fn onewire_decodes_overdrive_and_validates_speed_option() {
+        let store = synthesize_onewire(
+            10_000_000,
+            true,
+            &[
+                OwEvent::Reset { presence: true },
+                OwEvent::Byte(0x3C), // OVERDRIVE SKIP ROM
+                OwEvent::Byte(0xBE), // Read scratchpad
+            ],
+        );
+        let reg = default_registry();
+        let frames = reg
+            .decode(
+                "onewire",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("owr", 0)
+                    .with_option("speed", json!("overdrive")),
+            )
+            .unwrap();
+
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].frame_type, "reset");
+        assert_eq!(frames[0].fields["presence"], json!(true));
+        assert_eq!(frames[1].fields["command"], json!("OVERDRIVE SKIP ROM"));
+        assert_eq!(frames[2].fields["value"], json!(0xBE));
+
+        assert!(matches!(
+            reg.decode(
+                "onewire",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("owr", 0)
+                    .with_option("speed", json!("warp")),
+            ),
+            Err(DecoderError::InvalidOption(_, _))
+        ));
+    }
+}
+

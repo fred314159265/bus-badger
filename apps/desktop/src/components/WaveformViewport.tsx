@@ -1,0 +1,1805 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronRight, Code2, Sparkles } from "lucide-react";
+import {
+  inspectPulseAt,
+  inspectPulseAtSync,
+  isTauriRuntime,
+  queryBinsBatch,
+  queryBinsSync,
+  queryChannelActivity,
+  queryChannelActivitySync,
+  queryEdgesSync,
+} from "../backend/api";
+import {
+  computeActivityJumpViewport,
+  computeChannelJumpButtons,
+  type ActivityJumpButtonSpec,
+} from "../utils/activityNav";
+import { computeWheelViewportAction } from "../utils/viewportWheel";
+import {
+  isOverscanCacheFresh,
+  planOverscanWindow,
+  type OverscanBinsCache,
+} from "../utils/waveformCache";
+import {
+  formatDuration,
+  formatFrequency,
+  formatTimeUs,
+  type AnalyzerInstance,
+  type BusGroup,
+  type CaptureTab,
+  type ChannelActivityBounds,
+  type ChannelConfig,
+  type DecodedFrame,
+  type HoverMeasurement,
+  type PulseInspection,
+  type RadixFormat,
+  type ThemeMode,
+} from "../types/studio";
+
+interface WaveformViewportProps {
+  tab: CaptureTab;
+  theme: ThemeMode;
+  gutterWidth: number;
+  compactRows: boolean;
+  channelFilter: string;
+  selectedFrameId: string | null;
+  activeGlitchId: string | null;
+  canvasRef: React.RefObject<HTMLCanvasElement | null>;
+  onGutterWidthChange: (w: number) => void;
+  onViewportChange: (start: number, end: number, recordHistory?: boolean) => void;
+  onMoveCursor: (which: "A" | "B", sample: number, snappedChannel?: number, snappedEdge?: "R" | "F") => void;
+  onToggleGroupCollapsed: (groupId: string) => void;
+  onRenameChannel: (chIndex: number, nextName: string) => void;
+  onCycleChannelColor: (chIndex: number) => void;
+  onCycleChannelTrigger: (chIndex: number) => void;
+  onCycleAnalyzerRadix: (analyzerId: string) => void;
+  onSelectFrame: (frame: DecodedFrame) => void;
+  onZoomToCursors: () => void;
+  onAddMarkerAtCursorA: () => void;
+  onJumpToSample: (sample: number) => void;
+  onEditJsAnalyzer: (analyzerId: string) => void;
+}
+
+type RenderRow =
+  | { kind: "group"; group: BusGroup; height: number; y: number }
+  | { kind: "channel"; channel: ChannelConfig; groupColor: string | null; height: number; y: number }
+  | {
+      kind: "decoder";
+      analyzer: AnalyzerInstance;
+      rowIndex: number;
+      label: string;
+      groupColor: string | null;
+      height: number;
+      y: number;
+    };
+
+const RADIX_LABEL: Record<RadixFormat, string> = {
+  hex: "HEX",
+  ascii: "ASC",
+  dec: "DEC",
+  bin: "BIN",
+};
+
+const COND_GLYPH: Record<string, string> = {
+  "0": "0",
+  "1": "1",
+  R: "↑",
+  F: "↓",
+  E: "↕",
+};
+
+function formatFrameByRadix(frame: DecodedFrame, radix: RadixFormat): string {
+  const val = frame.fields.value;
+  if (typeof val === "number" && (frame.frameType === "data" || frame.frameType === "byte")) {
+    if (radix === "ascii") {
+      if (val >= 0x20 && val <= 0x7e) return `'${String.fromCharCode(val)}'`;
+      if (val === 0x0d) return "\\r";
+      if (val === 0x0a) return "\\n";
+      return `0x${val.toString(16).toUpperCase().padStart(2, "0")}`;
+    }
+    if (radix === "dec") return String(val);
+    if (radix === "bin") return val.toString(2).padStart(8, "0");
+    return `0x${val.toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+  return frame.label;
+}
+
+function getChannelTriggerBadge(tab: CaptureTab, chIndex: number): string | null {
+  if (!tab.hardware.trigger.enabled) return null;
+  for (const st of tab.hardware.trigger.stages) {
+    const cond = st.conditions[chIndex];
+    if (cond && cond !== "X") {
+      const glyph = COND_GLYPH[cond] ?? cond;
+      return tab.hardware.trigger.stages.length > 1 ? `${st.id}${glyph}` : `S1${glyph}`;
+    }
+  }
+  return null;
+}
+
+function mapAnalyzerToGroup(analyzer: AnalyzerInstance, channels: ChannelConfig[]): string | null {
+  const mappedIndices = Object.values(analyzer.channels);
+  for (const chIdx of mappedIndices) {
+    const ch = channels[chIdx];
+    if (ch?.groupId) return ch.groupId;
+  }
+  if (analyzer.decoderId.includes("uart")) return "grp-uart";
+  if (analyzer.decoderId.includes("spi") || analyzer.decoderId.includes("w25q")) return "grp-spi";
+  if (analyzer.decoderId.includes("i2c") || analyzer.decoderId.includes("tmp102")) return "grp-i2c";
+  return null;
+}
+
+export function WaveformViewport({
+  tab,
+  theme,
+  gutterWidth,
+  compactRows,
+  channelFilter,
+  selectedFrameId,
+  activeGlitchId,
+  canvasRef,
+  onGutterWidthChange,
+  onViewportChange,
+  onMoveCursor,
+  onToggleGroupCollapsed,
+  onRenameChannel,
+  onCycleChannelColor,
+  onCycleChannelTrigger,
+  onCycleAnalyzerRadix,
+  onSelectFrame,
+  onZoomToCursors,
+  onAddMarkerAtCursorA,
+  onJumpToSample,
+  onEditJsAnalyzer,
+}: WaveformViewportProps) {
+  const rulerCanvasRef = useRef<HTMLCanvasElement>(null);
+  const rulerWrapRef = useRef<HTMLDivElement>(null);
+  const canvasHostRef = useRef<HTMLDivElement>(null);
+  const [canvasWidth, setCanvasWidth] = useState(900);
+  const [editingChannel, setEditingChannel] = useState<number | null>(null);
+  const [editValue, setEditValue] = useState("");
+  const [hoverHud, setHoverHud] = useState<HoverMeasurement | null>(null);
+  const [hoveredChannel, setHoveredChannel] = useState<number | null>(null);
+  const [binsCache, setBinsCache] = useState<OverscanBinsCache | null>(null);
+  const [activityBounds, setActivityBounds] = useState<Record<number, ChannelActivityBounds>>({});
+  const binsCacheRef = useRef<OverscanBinsCache | null>(null);
+  binsCacheRef.current = binsCache;
+  const activeSessionRef = useRef(tab.id);
+  activeSessionRef.current = tab.id;
+  const binsInFlightRef = useRef(false);
+  const binsPendingRef = useRef<{
+    sessionId: string;
+    channels: number[];
+    channelsKey: string;
+    startSample: number;
+    endSample: number;
+    recordedSampleCount: number;
+    canvasWidth: number;
+  } | null>(null);
+  const activityInFlightRef = useRef(false);
+  const activityPendingRef = useRef<{
+    sessionId: string;
+    channels: number[];
+    startSample: number;
+    endSample: number;
+  } | null>(null);
+  const hoverReqSeqRef = useRef(0);
+  const dragModeRef = useRef<null | { kind: "pan"; startX: number; startSa: number; endSa: number } | { kind: "cursor"; which: "A" | "B" }>(null);
+  const gutterResizeRef = useRef<{ startX: number; startW: number } | null>(null);
+
+  const chRowH = compactRows ? 26 : 38;
+  const decRowH = compactRows ? 21 : 25;
+  const grpRowH = 22;
+
+  // Build ordered render rows: Bus Groups -> Raw Wire Tracks -> Stacked Decoder Sub-Lanes
+  const rows = useMemo<RenderRow[]>(() => {
+    const out: RenderRow[] = [];
+    const q = channelFilter.trim().toLowerCase();
+    let y = 0;
+
+    const enabledAnalyzers = tab.analyzers.filter((a) => a.enabled);
+    const analyzersByGroup = new Map<string, AnalyzerInstance[]>();
+    const ungroupedAnalyzers: AnalyzerInstance[] = [];
+
+    for (const a of enabledAnalyzers) {
+      let gid = mapAnalyzerToGroup(a, tab.channels);
+      if (!gid && a.parentId) {
+        const parent = tab.analyzers.find((p) => p.id === a.parentId);
+        if (parent) gid = mapAnalyzerToGroup(parent, tab.channels);
+      }
+      if (gid && tab.groups.some((g) => g.id === gid)) {
+        const list = analyzersByGroup.get(gid) ?? [];
+        list.push(a);
+        analyzersByGroup.set(gid, list);
+      } else {
+        ungroupedAnalyzers.push(a);
+      }
+    }
+
+    const pushDecoderSubRows = (list: AnalyzerInstance[], groupColor: string | null) => {
+      // Order LL decoders first, then their child HLAs directly underneath
+      const ll = list.filter((a) => a.kind !== "js_hla");
+      const hlas = list.filter((a) => a.kind === "js_hla");
+      const ordered: AnalyzerInstance[] = [];
+      for (const a of ll) {
+        ordered.push(a);
+        for (const h of hlas) {
+          if (h.parentId === a.id) ordered.push(h);
+        }
+      }
+      for (const h of hlas) {
+        if (!ordered.includes(h)) ordered.push(h);
+      }
+
+      for (const a of ordered) {
+        const labels = a.rowLabels.length > 0 ? a.rowLabels : [a.name];
+        labels.forEach((lbl, rIdx) => {
+          out.push({
+            kind: "decoder",
+            analyzer: a,
+            rowIndex: rIdx,
+            label: lbl,
+            groupColor,
+            height: decRowH,
+            y,
+          });
+          y += decRowH;
+        });
+      }
+    };
+
+    const groupedChannelSet = new Set<number>();
+
+    for (const grp of tab.groups) {
+      const grpChannels = tab.channels.filter((c) => {
+        if (c.groupId !== grp.id || !c.visible) return false;
+        if (q && !c.name.toLowerCase().includes(q) && !`d${c.index}`.includes(q)) return false;
+        return true;
+      });
+      if (grpChannels.length === 0) continue;
+
+      out.push({ kind: "group", group: grp, height: grpRowH, y });
+      y += grpRowH;
+
+      grpChannels.forEach((c) => groupedChannelSet.add(c.index));
+
+      if (!grp.collapsed) {
+        for (const ch of grpChannels) {
+          out.push({ kind: "channel", channel: ch, groupColor: grp.color, height: chRowH, y });
+          y += chRowH;
+        }
+        pushDecoderSubRows(analyzersByGroup.get(grp.id) ?? [], grp.color);
+      }
+    }
+
+    // Any remaining visible ungrouped channels
+    const ungroupedChs = tab.channels.filter((c) => {
+      if (groupedChannelSet.has(c.index) || !c.visible) return false;
+      if (q && !c.name.toLowerCase().includes(q) && !`d${c.index}`.includes(q)) return false;
+      return true;
+    });
+    for (const ch of ungroupedChs) {
+      out.push({ kind: "channel", channel: ch, groupColor: null, height: chRowH, y });
+      y += chRowH;
+    }
+
+    pushDecoderSubRows(ungroupedAnalyzers, null);
+    return out;
+  }, [tab, channelFilter, chRowH, decRowH]);
+
+  const totalHeight = useMemo(
+    () => Math.max(240, rows.reduce((acc, r) => acc + r.height, 0) + 18),
+    [rows]
+  );
+
+  // Track canvas width via ResizeObserver
+  useEffect(() => {
+    const host = canvasHostRef.current;
+    if (!host) return;
+    const update = () => {
+      const w = Math.max(240, Math.floor(host.getBoundingClientRect().width));
+      setCanvasWidth(w);
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(host);
+    return () => ro.disconnect();
+  }, []);
+
+  // Load 3x-overscanned waveform bins in a single batched binary IPC call (zero JSON, non-starving during drag)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const visibleChannelRows = rows.filter(
+      (r): r is Extract<RenderRow, { kind: "channel" }> => r.kind === "channel"
+    );
+    const visibleChannelIndices = visibleChannelRows.map((r) => r.channel.index);
+    if (visibleChannelIndices.length === 0) return;
+
+    const edgeSignature = visibleChannelRows.reduce((acc, r) => acc + r.channel.edgeCount, 0);
+    const channelsKey = `${tab.recordedSampleCount}:${edgeSignature}:${visibleChannelIndices.join(",")}`;
+
+    const req = {
+      sessionId: tab.id,
+      channels: visibleChannelIndices,
+      channelsKey,
+      startSample: tab.viewport.startSample,
+      endSample: tab.viewport.endSample,
+      recordedSampleCount: tab.recordedSampleCount,
+      canvasWidth,
+    };
+
+    // Fast path: existing 3x overscan window already covers viewport with headroom & matching zoom resolution
+    if (isOverscanCacheFresh(binsCacheRef.current, req)) {
+      return;
+    }
+
+    const drainNext = (nextReq: typeof req) => {
+      // Re-check freshness before issuing IPC in case an in-flight batch already satisfied it
+      if (isOverscanCacheFresh(binsCacheRef.current, nextReq)) {
+        binsInFlightRef.current = false;
+        return;
+      }
+      binsInFlightRef.current = true;
+      const plan = planOverscanWindow({
+        startSample: nextReq.startSample,
+        endSample: nextReq.endSample,
+        recordedSampleCount: nextReq.recordedSampleCount,
+        canvasWidth: nextReq.canvasWidth,
+      });
+
+      queryBinsBatch(
+        nextReq.sessionId,
+        nextReq.channels,
+        plan.qStart,
+        plan.qEnd,
+        plan.numBins
+      )
+        .then((byChannel) => {
+          if (activeSessionRef.current === nextReq.sessionId) {
+            const nextCache: OverscanBinsCache = {
+              sessionId: nextReq.sessionId,
+              channelsKey: nextReq.channelsKey,
+              qStart: plan.qStart,
+              qEnd: plan.qEnd,
+              binsPerSample: plan.binsPerSample,
+              byChannel,
+            };
+            binsCacheRef.current = nextCache;
+            setBinsCache(nextCache);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          const queued = binsPendingRef.current;
+          binsPendingRef.current = null;
+          if (queued && activeSessionRef.current === queued.sessionId) {
+            drainNext(queued);
+          } else {
+            binsInFlightRef.current = false;
+          }
+        });
+    };
+
+    if (binsInFlightRef.current) {
+      binsPendingRef.current = req;
+      return;
+    }
+    drainNext(req);
+  }, [
+    tab.id,
+    tab.recordedSampleCount,
+    tab.viewport.startSample,
+    tab.viewport.endSample,
+    canvasWidth,
+    rows,
+  ]);
+
+  // Query visible edge endpoints and nearest off-screen activity per visible channel (coalesced, non-starving)
+  useEffect(() => {
+    const visibleChannelIndices = rows
+      .filter((r): r is Extract<RenderRow, { kind: "channel" }> => r.kind === "channel")
+      .map((r) => r.channel.index);
+
+    if (visibleChannelIndices.length === 0) {
+      setActivityBounds({});
+      return;
+    }
+
+    if (!isTauriRuntime()) {
+      const list = queryChannelActivitySync(
+        tab.id,
+        visibleChannelIndices,
+        tab.viewport.startSample,
+        tab.viewport.endSample
+      );
+      const next: Record<number, ChannelActivityBounds> = {};
+      for (const b of list) next[b.channel] = b;
+      setActivityBounds(next);
+      return;
+    }
+
+    const req = {
+      sessionId: tab.id,
+      channels: visibleChannelIndices,
+      startSample: tab.viewport.startSample,
+      endSample: tab.viewport.endSample,
+    };
+
+    const drainActivity = (nextReq: typeof req) => {
+      activityInFlightRef.current = true;
+      queryChannelActivity(
+        nextReq.sessionId,
+        nextReq.channels,
+        nextReq.startSample,
+        nextReq.endSample
+      )
+        .then((list) => {
+          if (activeSessionRef.current === nextReq.sessionId) {
+            const next: Record<number, ChannelActivityBounds> = {};
+            for (const b of list) next[b.channel] = b;
+            setActivityBounds(next);
+          }
+        })
+        .catch(() => {
+          if (activeSessionRef.current === nextReq.sessionId) setActivityBounds({});
+        })
+        .finally(() => {
+          const queued = activityPendingRef.current;
+          activityPendingRef.current = null;
+          if (queued && activeSessionRef.current === queued.sessionId) {
+            drainActivity(queued);
+          } else {
+            activityInFlightRef.current = false;
+          }
+        });
+    };
+
+    if (activityInFlightRef.current) {
+      activityPendingRef.current = req;
+      return;
+    }
+    drainActivity(req);
+  }, [
+    tab.id,
+    tab.recordedSampleCount,
+    tab.viewport.startSample,
+    tab.viewport.endSample,
+    rows,
+  ]);
+
+  const sampleToX = useCallback(
+    (sample: number) => {
+      const span = Math.max(1, tab.viewport.endSample - tab.viewport.startSample);
+      return ((sample - tab.viewport.startSample) / span) * canvasWidth;
+    },
+    [tab.viewport.startSample, tab.viewport.endSample, canvasWidth]
+  );
+
+  const xToSample = useCallback(
+    (x: number) => {
+      const span = Math.max(1, tab.viewport.endSample - tab.viewport.startSample);
+      return tab.viewport.startSample + (x / Math.max(1, canvasWidth)) * span;
+    },
+    [tab.viewport.startSample, tab.viewport.endSample, canvasWidth]
+  );
+
+  // Snap a sample to the nearest real signal edge on the channel under Y
+  const snapSample = useCallback(
+    (rawSample: number, localY: number): { sample: number; ch?: number; edge?: "R" | "F" } => {
+      if (!tab.snapEnabled) {
+        return { sample: Math.max(0, Math.min(tab.recordedSampleCount, Math.round(rawSample))) };
+      }
+      const row = rows.find((r) => localY >= r.y && localY < r.y + r.height);
+      const chIdx = row && row.kind === "channel" ? row.channel.index : undefined;
+      if (chIdx === undefined || isTauriRuntime()) {
+        return { sample: Math.max(0, Math.min(tab.recordedSampleCount, Math.round(rawSample))) };
+      }
+      const span = tab.viewport.endSample - tab.viewport.startSample;
+      const tol = Math.max(2, (12 / Math.max(1, canvasWidth)) * span);
+      const edges = queryEdgesSync(tab.id, chIdx, rawSample - tol, rawSample + tol);
+      let bestSample = Math.round(rawSample);
+      let bestDist = tol;
+      let bestEdge: "R" | "F" | undefined;
+      for (const e of edges) {
+        const d = Math.abs(e.sample - rawSample);
+        if (d <= bestDist) {
+          bestDist = d;
+          bestSample = e.sample;
+          bestEdge = e.level === 1 ? "R" : "F";
+        }
+      }
+      return { sample: bestSample, ch: bestEdge ? chIdx : undefined, edge: bestEdge };
+    },
+    [tab, rows, canvasWidth]
+  );
+
+  // Render Time Ruler Canvas (2-lane layout: top 0..24px markers/cursors/span, bottom 25..52px timebase axis)
+  useEffect(() => {
+    const canvas = rulerCanvasRef.current;
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    const h = 52;
+    const laneSplitY = 24;
+    if (canvas.width !== Math.floor(canvasWidth * dpr) || canvas.height !== Math.floor(h * dpr)) {
+      canvas.width = Math.floor(canvasWidth * dpr);
+      canvas.height = Math.floor(h * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const cs = getComputedStyle(document.documentElement);
+    const bg = cs.getPropertyValue("--bg-surface").trim() || "#111927";
+    const bgPanel = cs.getPropertyValue("--bg-panel").trim() || "#0f1724";
+    const rowDiv = cs.getPropertyValue("--row-divider").trim() || "rgba(148,163,184,0.1)";
+    const tickCol = cs.getPropertyValue("--border-strong").trim() || "#2c3d58";
+    const textMuted = cs.getPropertyValue("--text-muted").trim() || "#64748b";
+    const trigCol = cs.getPropertyValue("--trigger-line").trim() || "#f59e0b";
+    const curACol = cs.getPropertyValue("--cursor-a").trim() || "#a855f7";
+    const curBCol = cs.getPropertyValue("--cursor-b").trim() || "#fb7185";
+
+    // Top annotation lane background + bottom timebase axis background
+    ctx.fillStyle = bgPanel;
+    ctx.fillRect(0, 0, canvasWidth, laneSplitY);
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, laneSplitY, canvasWidth, h - laneSplitY);
+
+    // Subtle divider separating marker/cursor lane from timebase axis
+    ctx.strokeStyle = rowDiv;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, laneSplitY + 0.5);
+    ctx.lineTo(canvasWidth, laneSplitY + 0.5);
+    ctx.stroke();
+
+    // Choose clean engineering tick step
+    const spanSec = Math.max(1e-9, (tab.viewport.endSample - tab.viewport.startSample) / tab.recordedSampleRate);
+    const targetTicks = Math.max(4, Math.floor(canvasWidth / 110));
+    const rawStepSec = spanSec / targetTicks;
+    const mag = Math.pow(10, Math.floor(Math.log10(rawStepSec)));
+    const norm = rawStepSec / mag;
+    const stepMult = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10;
+    const stepSec = stepMult * mag;
+    const stepSamples = stepSec * tab.recordedSampleRate;
+
+    const firstTick =
+      Math.floor((tab.viewport.startSample - tab.triggerSample) / stepSamples) * stepSamples +
+      tab.triggerSample;
+
+    ctx.font = "500 10px 'JetBrains Mono', monospace";
+    ctx.fillStyle = textMuted;
+    ctx.strokeStyle = tickCol;
+    ctx.lineWidth = 1;
+
+    for (let s = firstTick; s <= tab.viewport.endSample + stepSamples; s += stepSamples) {
+      const x = Math.round(sampleToX(s)) + 0.5;
+      if (x < -40 || x > canvasWidth + 40) continue;
+      ctx.beginPath();
+      ctx.moveTo(x, h - 9);
+      ctx.lineTo(x, h);
+      ctx.stroke();
+
+      // Minor sub-ticks
+      for (let m = 1; m < 5; m++) {
+        const mx = Math.round(sampleToX(s + (stepSamples * m) / 5)) + 0.5;
+        if (mx >= 0 && mx <= canvasWidth) {
+          ctx.beginPath();
+          ctx.moveTo(mx, h - 4.5);
+          ctx.lineTo(mx, h);
+          ctx.stroke();
+        }
+      }
+
+      ctx.fillText(formatTimeUs(s, tab.recordedSampleRate, tab.triggerSample), x + 4, h - 12);
+    }
+
+    // Trigger T badge in top annotation lane + subtle stem to bottom edge
+    const tx = sampleToX(tab.triggerSample);
+    if (tx >= -10 && tx <= canvasWidth + 10) {
+      ctx.save();
+      ctx.strokeStyle = trigCol;
+      ctx.globalAlpha = 0.45;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(Math.round(tx) + 0.5, 19);
+      ctx.lineTo(Math.round(tx) + 0.5, h);
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.fillStyle = trigCol;
+      ctx.beginPath();
+      ctx.roundRect(tx - 8, 5, 16, 14, 3);
+      ctx.fill();
+      ctx.fillStyle = "#0b111b";
+      ctx.font = "700 9.5px 'JetBrains Mono', monospace";
+      ctx.textAlign = "center";
+      ctx.fillText("T", tx, 15.5);
+      ctx.textAlign = "left";
+    }
+
+    // Persistent M1/M2 markers in top annotation lane + subtle stem
+    for (const m of tab.markers) {
+      const mx = sampleToX(m.sample);
+      if (mx < -14 || mx > canvasWidth + 14) continue;
+      ctx.save();
+      ctx.strokeStyle = m.color;
+      ctx.globalAlpha = 0.4;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(Math.round(mx) + 0.5, 19);
+      ctx.lineTo(Math.round(mx) + 0.5, h);
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.fillStyle = m.color;
+      ctx.beginPath();
+      ctx.roundRect(mx - 12, 5, 24, 14, 3);
+      ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "700 9px 'JetBrains Mono', monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(m.label, mx, 15);
+      ctx.textAlign = "left";
+    }
+
+    // Cursor A & B ruler tags in top annotation lane + crisp pointer stem down to waveform
+    if (tab.cursorsEnabled) {
+      const drawTag = (sample: number, label: string, color: string) => {
+        const cx = sampleToX(sample);
+        if (cx < -10 || cx > canvasWidth + 10) return;
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = 0.65;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(cx) + 0.5, 19);
+        ctx.lineTo(Math.round(cx) + 0.5, h);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.roundRect(cx - 8, 4, 16, 15, 3);
+        ctx.fill();
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "700 10px 'JetBrains Mono', monospace";
+        ctx.textAlign = "center";
+        ctx.fillText(label, cx, 15);
+        ctx.textAlign = "left";
+      };
+      drawTag(tab.cursorA.sample, "A", curACol);
+      drawTag(tab.cursorB.sample, "B", curBCol);
+    }
+  }, [tab, theme, canvasWidth, sampleToX]);
+
+  // Render Main Waveform + Stacked Decoder Canvas (60fps Canvas 2D)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    if (
+      canvas.width !== Math.floor(canvasWidth * dpr) ||
+      canvas.height !== Math.floor(totalHeight * dpr)
+    ) {
+      canvas.width = Math.floor(canvasWidth * dpr);
+      canvas.height = Math.floor(totalHeight * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const cs = getComputedStyle(document.documentElement);
+    const bgCanvas = cs.getPropertyValue("--bg-canvas").trim() || "#0b111b";
+    const bgSurface = cs.getPropertyValue("--bg-surface").trim() || "#111927";
+    const rowDiv = cs.getPropertyValue("--row-divider").trim() || "rgba(148,163,184,0.08)";
+    const gridCol = cs.getPropertyValue("--grid-line").trim() || "rgba(148,163,184,0.08)";
+    const textPrimary = cs.getPropertyValue("--text-primary").trim() || "#e6edf3";
+    const textMuted = cs.getPropertyValue("--text-muted").trim() || "#64748b";
+    const accent = cs.getPropertyValue("--accent").trim() || "#14b8a6";
+    const accentSoft = cs.getPropertyValue("--accent-soft").trim() || "rgba(20,184,166,0.14)";
+    const trigCol = cs.getPropertyValue("--trigger-line").trim() || "#f59e0b";
+    const curACol = cs.getPropertyValue("--cursor-a").trim() || "#a855f7";
+    const curBCol = cs.getPropertyValue("--cursor-b").trim() || "#fb7185";
+    const errCol = cs.getPropertyValue("--status-err-strong").trim() || "#ef4444";
+    const warnCol = cs.getPropertyValue("--status-warn").trim() || "#f59e0b";
+
+    // Clear background
+    ctx.fillStyle = bgCanvas;
+    ctx.fillRect(0, 0, canvasWidth, totalHeight);
+
+    // Subtle vertical time grid
+    const spanSec = Math.max(1e-9, (tab.viewport.endSample - tab.viewport.startSample) / tab.recordedSampleRate);
+    const targetTicks = Math.max(4, Math.floor(canvasWidth / 110));
+    const rawStepSec = spanSec / targetTicks;
+    const mag = Math.pow(10, Math.floor(Math.log10(rawStepSec)));
+    const norm = rawStepSec / mag;
+    const stepSamples = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * mag * tab.recordedSampleRate;
+    const firstTick =
+      Math.floor((tab.viewport.startSample - tab.triggerSample) / stepSamples) * stepSamples +
+      tab.triggerSample;
+
+    ctx.strokeStyle = gridCol;
+    ctx.lineWidth = 1;
+    for (let s = firstTick; s <= tab.viewport.endSample + stepSamples; s += stepSamples) {
+      const x = Math.round(sampleToX(s)) + 0.5;
+      if (x < 0 || x > canvasWidth) continue;
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, totalHeight);
+      ctx.stroke();
+    }
+
+    // Selected frame vertical correlation highlight band
+    let selectedFrame: DecodedFrame | null = null;
+    if (selectedFrameId) {
+      for (const a of tab.analyzers) {
+        const hit = a.frames.find((f) => f.id === selectedFrameId);
+        if (hit) {
+          selectedFrame = hit;
+          break;
+        }
+      }
+    }
+    if (selectedFrame) {
+      const sx1 = sampleToX(selectedFrame.startSample);
+      const sx2 = Math.max(sx1 + 2, sampleToX(selectedFrame.endSample));
+      ctx.fillStyle = theme === "dark" ? "rgba(20, 184, 166, 0.08)" : "rgba(13, 148, 136, 0.08)";
+      ctx.fillRect(sx1, 0, sx2 - sx1, totalHeight);
+    }
+
+    // Cursor A-B shaded span band
+    if (tab.cursorsEnabled) {
+      const ax = sampleToX(tab.cursorA.sample);
+      const bx = sampleToX(tab.cursorB.sample);
+      const lo = Math.min(ax, bx);
+      const hi = Math.max(ax, bx);
+      ctx.fillStyle = theme === "dark" ? "rgba(168, 85, 247, 0.07)" : "rgba(124, 58, 237, 0.07)";
+      ctx.fillRect(lo, 0, hi - lo, totalHeight);
+    }
+
+    // Draw rows
+    const numBins = Math.max(120, Math.min(2048, canvasWidth));
+    const syncQStart = Math.max(0, Math.floor(tab.viewport.startSample));
+    const syncQEnd = Math.min(
+      Math.max(1, tab.recordedSampleCount),
+      Math.max(syncQStart + 1, Math.ceil(tab.viewport.endSample))
+    );
+
+    for (const row of rows) {
+      // Row separator
+      ctx.strokeStyle = rowDiv;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, row.y + row.height - 0.5);
+      ctx.lineTo(canvasWidth, row.y + row.height - 0.5);
+      ctx.stroke();
+
+      if (row.kind === "group") {
+        ctx.fillStyle = bgSurface;
+        ctx.fillRect(0, row.y, canvasWidth, row.height - 1);
+        continue;
+      }
+
+      if (row.kind === "channel") {
+        const ch = row.channel;
+        const pad = compactRows ? 4 : 7;
+        const yHigh = row.y + pad;
+        const yLow = row.y + row.height - pad;
+        const activeCache = binsCache && binsCache.sessionId === tab.id ? binsCache : null;
+        const binEntry = isTauriRuntime()
+          ? activeCache && activeCache.byChannel[ch.index]
+            ? {
+                qStart: activeCache.qStart,
+                qEnd: activeCache.qEnd,
+                bins: activeCache.byChannel[ch.index],
+              }
+            : null
+          : {
+              qStart: syncQStart,
+              qEnd: syncQEnd,
+              bins: queryBinsSync(tab.id, ch.index, syncQStart, syncQEnd, numBins),
+            };
+
+        if (binEntry && binEntry.bins.length > 0) {
+          const { qStart, qEnd, bins } = binEntry;
+          const binSpan = Math.max(1, qEnd - qStart);
+          const binCount = bins.length;
+          const binX = (idx: number) => sampleToX(qStart + (binSpan * idx) / binCount);
+
+          // Restrict iteration to the visible slice of the 3x overscan window
+          const startIdx = Math.max(
+            0,
+            Math.floor(((tab.viewport.startSample - qStart) / binSpan) * binCount) - 1
+          );
+          const endIdx = Math.min(
+            binCount,
+            Math.ceil(((tab.viewport.endSample - qStart) / binSpan) * binCount) + 1
+          );
+
+          if (startIdx < endIdx) {
+            // Subtle filled high-level area tint
+            ctx.fillStyle = ch.color;
+            ctx.globalAlpha = theme === "dark" ? 0.1 : 0.11;
+            for (let i = startIdx; i < endIdx; i++) {
+              const b = bins[i];
+              if (b.max === 1) {
+                const x0 = binX(i);
+                const x1 = binX(i + 1);
+                if (x1 < 0 || x0 > canvasWidth) continue;
+                ctx.fillRect(x0, yHigh, Math.max(0.75, x1 - x0), yLow - yHigh);
+              }
+            }
+            ctx.globalAlpha = 1;
+
+            // Crisp digital square-wave path + dense-activity solid/hatched bands
+            ctx.strokeStyle = ch.color;
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            let prevY = bins[startIdx].first === 1 ? yHigh : yLow;
+            ctx.moveTo(binX(startIdx), prevY);
+
+            for (let i = startIdx; i < endIdx; i++) {
+              const b = bins[i];
+              const x0 = binX(i);
+              const x1 = binX(i + 1);
+              const yStart = b.first === 1 ? yHigh : yLow;
+              const yEnd = b.last === 1 ? yHigh : yLow;
+
+              if (b.hasTransition) {
+                if (b.edgeCount >= 4) {
+                  // High-density toggling band
+                  ctx.stroke();
+                  ctx.fillStyle = ch.color;
+                  ctx.globalAlpha = theme === "dark" ? 0.36 : 0.32;
+                  ctx.fillRect(x0, yHigh, Math.max(1.2, x1 - x0), yLow - yHigh);
+                  ctx.globalAlpha = 1;
+                  ctx.beginPath();
+                  ctx.moveTo(x1, yEnd);
+                  prevY = yEnd;
+                } else {
+                  const xm = (x0 + x1) * 0.5;
+                  if (yStart !== prevY) ctx.lineTo(x0, yStart);
+                  ctx.lineTo(xm, yStart);
+                  ctx.lineTo(xm, b.min === 0 && b.max === 1 ? (yStart === yHigh ? yLow : yHigh) : yEnd);
+                  ctx.lineTo(x1, yEnd);
+                  prevY = yEnd;
+                }
+              } else {
+                if (yStart !== prevY) ctx.lineTo(x0, yStart);
+                ctx.lineTo(x1, yEnd);
+                prevY = yEnd;
+              }
+            }
+            ctx.stroke();
+          }
+        }
+
+        // Draw anchored glitch highlights & callout badge on this channel
+        const chGlitches = tab.glitches.filter((g) => g.channel === ch.index);
+        for (const g of chGlitches) {
+          const gx1 = sampleToX(g.startSample);
+          const gx2 = Math.max(gx1 + 3, sampleToX(g.endSample));
+          if (gx2 < -20 || gx1 > canvasWidth + 20) continue;
+          const isFocus = g.id === activeGlitchId;
+
+          ctx.fillStyle = isFocus ? "rgba(239, 68, 68, 0.36)" : "rgba(239, 68, 68, 0.22)";
+          ctx.fillRect(gx1 - 2, row.y + 1, gx2 - gx1 + 4, row.height - 2);
+          ctx.strokeStyle = errCol;
+          ctx.lineWidth = isFocus ? 1.8 : 1.2;
+          ctx.strokeRect(gx1 - 2, row.y + 1.5, gx2 - gx1 + 4, row.height - 3);
+
+          // Callout badge
+          const badgeText = `GLITCH ${g.widthUs.toFixed(1)} µs`;
+          ctx.font = "600 9.5px 'JetBrains Mono', monospace";
+          const tw = ctx.measureText(badgeText).width + 10;
+          const bx = Math.min(canvasWidth - tw - 4, Math.max(4, gx2 + 5));
+          const by = row.y + 3;
+          ctx.fillStyle = errCol;
+          ctx.beginPath();
+          ctx.roundRect(bx, by, tw, 15, 3);
+          ctx.fill();
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(badgeText, bx + 5, by + 10.5);
+        }
+
+        // On-canvas pulse width measurement bracket when hovering a HIGH or LOW pulse
+        if (hoverHud && hoverHud.channel === ch.index) {
+          const px1 = sampleToX(hoverHud.pulseStart);
+          const px2 = sampleToX(hoverHud.pulseEnd);
+          const vx1 = Math.max(0, px1);
+          const vx2 = Math.min(canvasWidth, px2);
+          const visW = vx2 - vx1;
+          if (visW > 0.5) {
+            const bracketY = Math.round((yHigh + yLow) * 0.5) + 0.5;
+            const pulseCol = hoverHud.level === 1 ? ch.color : accent;
+
+            ctx.save();
+            ctx.fillStyle = pulseCol;
+            ctx.globalAlpha = theme === "dark" ? 0.14 : 0.12;
+            ctx.fillRect(vx1, yHigh, Math.max(1.5, visW), yLow - yHigh);
+
+            ctx.globalAlpha = 0.95;
+            ctx.strokeStyle = pulseCol;
+            ctx.lineWidth = 1.25;
+            ctx.beginPath();
+            ctx.moveTo(vx1, bracketY);
+            ctx.lineTo(vx2, bracketY);
+            if (px1 >= 0 && px1 <= canvasWidth) {
+              ctx.moveTo(px1, yHigh + 1);
+              ctx.lineTo(px1, yLow - 1);
+            }
+            if (px2 >= 0 && px2 <= canvasWidth) {
+              ctx.moveTo(px2, yHigh + 1);
+              ctx.lineTo(px2, yLow - 1);
+            }
+            ctx.stroke();
+
+            // Inline width badge centered on the pulse when wide enough on screen
+            const label = `${hoverHud.bounded ? "" : "≥"}${formatDuration(hoverHud.widthSamples, tab.recordedSampleRate)}`;
+            ctx.font = "600 9.5px 'JetBrains Mono', monospace";
+            const labelW = ctx.measureText(label).width + 10;
+            if (visW >= labelW + 10) {
+              const midX = (vx1 + vx2) * 0.5;
+              const pillH = 14;
+              const pillX = midX - labelW * 0.5;
+              const pillY = bracketY - pillH * 0.5;
+              ctx.fillStyle = bgCanvas;
+              ctx.beginPath();
+              ctx.roundRect(pillX, pillY, labelW, pillH, 3);
+              ctx.fill();
+              ctx.strokeStyle = pulseCol;
+              ctx.lineWidth = 1;
+              ctx.stroke();
+              ctx.fillStyle = textPrimary;
+              ctx.textAlign = "center";
+              ctx.fillText(label, midX, pillY + 10);
+              ctx.textAlign = "left";
+            }
+            ctx.restore();
+          }
+        }
+        continue;
+      }
+
+      // Dedicated Stacked Decoder Sub-Row (strictly below raw wire tracks)
+      if (row.kind === "decoder") {
+        const { analyzer, rowIndex } = row;
+        const isHla = analyzer.kind === "js_hla";
+        ctx.fillStyle = isHla ? accentSoft : bgSurface;
+        ctx.fillRect(0, row.y, canvasWidth, row.height - 1);
+
+        const rowFrames = analyzer.frames.filter(
+          (f) =>
+            f.row === rowIndex &&
+            f.endSample >= tab.viewport.startSample &&
+            f.startSample <= tab.viewport.endSample
+        );
+
+        const pillTop = row.y + 2.5;
+        const pillH = row.height - 5.5;
+        const chm = Math.min(5, pillH * 0.35);
+
+        for (const f of rowFrames) {
+          const x1 = Math.max(-2, sampleToX(f.startSample));
+          const x2 = Math.min(canvasWidth + 2, sampleToX(f.endSample));
+          const pw = x2 - x1;
+          if (pw < 1.2) {
+            ctx.fillStyle = f.severity === "warning" ? warnCol : f.severity === "error" ? errCol : accent;
+            ctx.fillRect(x1, pillTop, 1.5, pillH);
+            continue;
+          }
+
+          const isSelected = f.id === selectedFrameId;
+          let fill = theme === "dark" ? "#16263d" : "#e2ecf9";
+          let stroke = row.groupColor ?? accent;
+          let textCol = textPrimary;
+
+          if (isHla) {
+            fill = theme === "dark" ? "#11323b" : "#ccfbf1";
+            stroke = accent;
+          }
+          if (f.severity === "warning") {
+            fill = theme === "dark" ? "rgba(245, 158, 11, 0.22)" : "rgba(217, 119, 6, 0.16)";
+            stroke = warnCol;
+          } else if (f.severity === "error") {
+            fill = theme === "dark" ? "rgba(239, 68, 68, 0.25)" : "rgba(220, 38, 38, 0.16)";
+            stroke = errCol;
+          }
+
+          // Hexagonal beveled protocol pill (classic logic analyzer diamond-end packet)
+          const c = Math.min(chm, pw * 0.28);
+          const midY = pillTop + pillH / 2;
+          ctx.beginPath();
+          ctx.moveTo(x1 + c, pillTop);
+          ctx.lineTo(x2 - c, pillTop);
+          ctx.lineTo(x2, midY);
+          ctx.lineTo(x2 - c, pillTop + pillH);
+          ctx.lineTo(x1 + c, pillTop + pillH);
+          ctx.lineTo(x1, midY);
+          ctx.closePath();
+
+          ctx.fillStyle = fill;
+          ctx.fill();
+          ctx.strokeStyle = isSelected ? textPrimary : stroke;
+          ctx.lineWidth = isSelected ? 1.8 : 1.1;
+          ctx.stroke();
+
+          const innerW = Math.max(0, pw - c * 2 - 2);
+          if (innerW >= 9) {
+            const full = formatFrameByRadix(f, analyzer.radix);
+            ctx.font = `${isHla ? "600" : "500"} 10px 'JetBrains Mono', monospace`;
+            ctx.fillStyle = textCol;
+
+            let textToDraw = full;
+            if (ctx.measureText(textToDraw).width > innerW) {
+              // Try compact domain-aware label before falling back to ellipsis
+              const compact = full
+                .replace(/^'(.)'$/, "$1")
+                .replace(/^W25Q Flash:\s*/i, "")
+                .replace(/\s+ACK$/i, "✓")
+                .replace(/\s+NACK$/i, "!")
+                .replace(/^0x([0-9A-F]{2})\s+/i, "$1 ");
+              textToDraw = compact;
+              if (ctx.measureText(textToDraw).width > innerW) {
+                let end = textToDraw.length;
+                while (end > 1 && ctx.measureText(textToDraw.slice(0, end) + "…").width > innerW) {
+                  end--;
+                }
+                textToDraw = end > 1 ? textToDraw.slice(0, end) + "…" : textToDraw.slice(0, 1);
+              }
+            }
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(x1 + c + 1, pillTop, innerW, pillH);
+            ctx.clip();
+            ctx.textAlign = "center";
+            ctx.fillText(textToDraw, (x1 + x2) / 2, midY + 3.5);
+            ctx.restore();
+            ctx.textAlign = "left";
+          }
+        }
+      }
+    }
+
+    // Trigger vertical dashed line
+    const tx = sampleToX(tab.triggerSample);
+    if (tx >= 0 && tx <= canvasWidth) {
+      ctx.save();
+      ctx.strokeStyle = trigCol;
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(tx + 0.5, 0);
+      ctx.lineTo(tx + 0.5, totalHeight);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Persistent markers M1 / M2 vertical lines
+    for (const m of tab.markers) {
+      const mx = sampleToX(m.sample);
+      if (mx < 0 || mx > canvasWidth) continue;
+      ctx.save();
+      ctx.strokeStyle = m.color;
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(mx + 0.5, 0);
+      ctx.lineTo(mx + 0.5, totalHeight);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Dual A / B Non-Trace-Hue Cursors with edge-snap dots
+    if (tab.cursorsEnabled) {
+      const drawCursor = (
+        binding: CaptureTab["cursorA"],
+        color: string
+      ) => {
+        const cx = sampleToX(binding.sample);
+        if (cx < -2 || cx > canvasWidth + 2) return;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(cx) + 0.5, 0);
+        ctx.lineTo(Math.round(cx) + 0.5, totalHeight);
+        ctx.stroke();
+
+        // Highlight snapped edge target ring
+        if (binding.snappedChannel !== undefined) {
+          const r = rows.find(
+            (rr) => rr.kind === "channel" && rr.channel.index === binding.snappedChannel
+          );
+          if (r) {
+            const cy = r.y + r.height / 2;
+            ctx.fillStyle = color;
+            ctx.beginPath();
+            ctx.arc(cx, cy, 3.8, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = bgCanvas;
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+          }
+        }
+      };
+      drawCursor(tab.cursorA, curACol);
+      drawCursor(tab.cursorB, curBCol);
+    }
+
+    // Subtle hint if all channels filtered out
+    if (rows.length === 0) {
+      ctx.fillStyle = textMuted;
+      ctx.font = "500 13px 'IBM Plex Sans', sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("No visible channels match the current filter.", canvasWidth / 2, 80);
+      ctx.textAlign = "left";
+    }
+  }, [tab, theme, rows, canvasWidth, totalHeight, binsCache, compactRows, selectedFrameId, activeGlitchId, hoverHud, sampleToX, canvasRef]);
+
+  // Gutter resize mouse handlers
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (!gutterResizeRef.current) return;
+      const dx = e.clientX - gutterResizeRef.current.startX;
+      const next = Math.max(165, Math.min(340, gutterResizeRef.current.startW + dx));
+      onGutterWidthChange(next);
+    };
+    const onUp = () => {
+      gutterResizeRef.current = null;
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [onGutterWidthChange]);
+
+  // Non-passive native wheel listener so zoom/pan prevents simultaneous vertical track scrolling.
+  // (React synthetic `onWheel` is passive in Chromium/WebView2, which ignores `preventDefault()`.)
+  const wheelStateRef = useRef({
+    startSample: tab.viewport.startSample,
+    endSample: tab.viewport.endSample,
+    recordedSampleCount: tab.recordedSampleCount,
+    onViewportChange,
+  });
+  wheelStateRef.current = {
+    startSample: tab.viewport.startSample,
+    endSample: tab.viewport.endSample,
+    recordedSampleCount: tab.recordedSampleCount,
+    onViewportChange,
+  };
+
+  useEffect(() => {
+    const onNativeWheel = (e: WheelEvent) => {
+      const targetEl = (e.currentTarget as HTMLElement | null) ?? canvasHostRef.current;
+      const rect = targetEl?.getBoundingClientRect();
+      if (!rect) return;
+
+      const state = wheelStateRef.current;
+      const action = computeWheelViewportAction({
+        deltaX: e.deltaX,
+        deltaY: e.deltaY,
+        deltaMode: e.deltaMode,
+        shiftKey: e.shiftKey,
+        altKey: e.altKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        localX: e.clientX - rect.left,
+        canvasWidth: rect.width,
+        startSample: state.startSample,
+        endSample: state.endSample,
+        recordedSampleCount: state.recordedSampleCount,
+      });
+
+      if (action.preventDefault) {
+        e.preventDefault();
+      }
+      if (action.kind === "zoom" || action.kind === "pan") {
+        state.onViewportChange(action.startSample, action.endSample, action.recordHistory);
+      }
+    };
+
+    const host = canvasHostRef.current;
+    const rulerWrap = rulerWrapRef.current;
+    host?.addEventListener("wheel", onNativeWheel, { passive: false });
+    rulerWrap?.addEventListener("wheel", onNativeWheel, { passive: false });
+    return () => {
+      host?.removeEventListener("wheel", onNativeWheel);
+      rulerWrap?.removeEventListener("wheel", onNativeWheel);
+    };
+  }, []);
+
+  const handleCanvasMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = canvasHostRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+
+    // Check if grabbing Cursor A or B handle (within 8px)
+    if (tab.cursorsEnabled) {
+      const ax = sampleToX(tab.cursorA.sample);
+      const bx = sampleToX(tab.cursorB.sample);
+      if (Math.abs(localX - ax) <= 8) {
+        dragModeRef.current = { kind: "cursor", which: "A" };
+        return;
+      }
+      if (Math.abs(localX - bx) <= 8) {
+        dragModeRef.current = { kind: "cursor", which: "B" };
+        return;
+      }
+    }
+
+    // Check if clicking a decoded protocol pill
+    const row = rows.find((r) => localY >= r.y && localY < r.y + r.height);
+    if (row && row.kind === "decoder") {
+      const sa = xToSample(localX);
+      const hit = row.analyzer.frames.find(
+        (f) => f.row === row.rowIndex && sa >= f.startSample && sa <= f.endSample
+      );
+      if (hit) {
+        onSelectFrame(hit);
+        return;
+      }
+    }
+
+    // Start pan drag
+    hoverReqSeqRef.current++;
+    if (hoverHud) setHoverHud(null);
+    dragModeRef.current = {
+      kind: "pan",
+      startX: e.clientX,
+      startSa: tab.viewport.startSample,
+      endSa: tab.viewport.endSample,
+    };
+  };
+
+  const applyPulseToHud = useCallback(
+    (
+      pulse: PulseInspection | null,
+      fallbackName: string,
+      sample: number,
+      hudX: number,
+      hudY: number
+    ) => {
+      if (!pulse) {
+        setHoverHud(null);
+        return;
+      }
+      setHoverHud({
+        channel: pulse.channel,
+        channelName: fallbackName || pulse.channelName,
+        level: pulse.level,
+        bounded: pulse.bounded,
+        sample,
+        pulseStart: pulse.startSample,
+        pulseEnd: pulse.endSample,
+        widthSamples: pulse.widthSamples,
+        widthUs: pulse.widthUs,
+        periodUs: pulse.periodUs,
+        freqHz: pulse.freqHz,
+        dutyPercent: pulse.dutyPercent,
+        clientX: hudX,
+        clientY: hudY,
+      });
+    },
+    []
+  );
+
+  const handleCanvasMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = canvasHostRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+
+    if (dragModeRef.current) {
+      if (dragModeRef.current.kind === "cursor") {
+        const snapped = snapSample(xToSample(localX), localY);
+        onMoveCursor(dragModeRef.current.which, snapped.sample, snapped.ch, snapped.edge);
+        return;
+      }
+      const dx = e.clientX - dragModeRef.current.startX;
+      const span = dragModeRef.current.endSa - dragModeRef.current.startSa;
+      const deltaSa = -(dx / Math.max(1, canvasWidth)) * span;
+      let ns = dragModeRef.current.startSa + deltaSa;
+      let ne = dragModeRef.current.endSa + deltaSa;
+      if (ns < 0) {
+        ne -= ns;
+        ns = 0;
+      }
+      if (ne > tab.recordedSampleCount) {
+        ns -= ne - tab.recordedSampleCount;
+        ne = tab.recordedSampleCount;
+      }
+      onViewportChange(Math.max(0, ns), Math.min(tab.recordedSampleCount, ne), false);
+      return;
+    }
+
+    const row = rows.find((r) => localY >= r.y && localY < r.y + r.height);
+    if (!row || row.kind !== "channel") {
+      hoverReqSeqRef.current++;
+      if (hoveredChannel !== null) setHoveredChannel(null);
+      if (hoverHud) setHoverHud(null);
+      return;
+    }
+
+    if (hoveredChannel !== row.channel.index) {
+      setHoveredChannel(row.channel.index);
+    }
+
+    // Do not show pulse HUD while directly hovering an edge-jump pill
+    if ((e.target as HTMLElement | null)?.closest(".activity-jump-btn")) {
+      hoverReqSeqRef.current++;
+      if (hoverHud) setHoverHud(null);
+      return;
+    }
+
+    if (row.channel.edgeCount < 1 || tab.recordedSampleCount <= 0) {
+      hoverReqSeqRef.current++;
+      if (hoverHud) setHoverHud(null);
+      return;
+    }
+
+    const sa = Math.max(0, Math.min(tab.recordedSampleCount - 1, Math.floor(xToSample(localX))));
+    const hudX = Math.min(Math.max(8, canvasWidth - 310), Math.max(10, localX + 14));
+    const hudY = row.y >= 32 ? row.y - 28 : row.y + row.height + 6;
+
+    // Zero-IPC fast path while cursor remains inside the same pulse
+    if (
+      hoverHud &&
+      hoverHud.channel === row.channel.index &&
+      sa >= hoverHud.pulseStart &&
+      sa < hoverHud.pulseEnd
+    ) {
+      setHoverHud((prev) =>
+        prev
+          ? {
+              ...prev,
+              sample: sa,
+              clientX: hudX,
+              clientY: hudY,
+            }
+          : prev
+      );
+      return;
+    }
+
+    if (!isTauriRuntime()) {
+      const pulse = inspectPulseAtSync(tab.id, row.channel.index, sa);
+      applyPulseToHud(pulse, row.channel.name, sa, hudX, hudY);
+      return;
+    }
+
+    const seq = ++hoverReqSeqRef.current;
+    const chIdx = row.channel.index;
+    const chName = row.channel.name;
+    inspectPulseAt(tab.id, chIdx, sa)
+      .then((pulse) => {
+        if (seq !== hoverReqSeqRef.current) return;
+        applyPulseToHud(pulse, chName, sa, hudX, hudY);
+      })
+      .catch(() => {
+        if (seq === hoverReqSeqRef.current) setHoverHud(null);
+      });
+  };
+
+  const handleCanvasMouseUp = () => {
+    dragModeRef.current = null;
+  };
+
+  const handleJumpToActivity = useCallback(
+    (btn: ActivityJumpButtonSpec) => {
+      hoverReqSeqRef.current++;
+      setHoverHud(null);
+      const next = computeActivityJumpViewport(
+        btn.direction,
+        btn.targetSample,
+        tab.viewport.startSample,
+        tab.viewport.endSample,
+        tab.recordedSampleCount
+      );
+      onViewportChange(next.startSample, next.endSample, true);
+    },
+    [tab.viewport.startSample, tab.viewport.endSample, tab.recordedSampleCount, onViewportChange]
+  );
+
+  // Compute edge-adjacent / border-pinned "Jump to Prev / Next Activity" buttons per channel row
+  const activityJumpOverlays = useMemo(() => {
+    const out: {
+      btn: ActivityJumpButtonSpec;
+      rowY: number;
+      rowHeight: number;
+      channelName: string;
+      channelColor: string;
+    }[] = [];
+    for (const row of rows) {
+      if (row.kind !== "channel") continue;
+      const bounds = activityBounds[row.channel.index];
+      if (!bounds) continue;
+      const buttons = computeChannelJumpButtons({
+        bounds,
+        startSample: tab.viewport.startSample,
+        endSample: tab.viewport.endSample,
+        canvasWidth,
+        isHovered: hoveredChannel === row.channel.index,
+      });
+      for (const btn of buttons) {
+        out.push({
+          btn,
+          rowY: row.y,
+          rowHeight: row.height,
+          channelName: row.channel.name,
+          channelColor: row.channel.color,
+        });
+      }
+    }
+    return out;
+  }, [
+    rows,
+    activityBounds,
+    tab.viewport.startSample,
+    tab.viewport.endSample,
+    canvasWidth,
+    hoveredChannel,
+  ]);
+
+  // Cursor span pill coordinates & off-screen directional chips
+  const ax = sampleToX(tab.cursorA.sample);
+  const bx = sampleToX(tab.cursorB.sample);
+  const aOffLeft = tab.cursorsEnabled && ax < 0;
+  const aOffRight = tab.cursorsEnabled && ax > canvasWidth;
+  const bOffLeft = tab.cursorsEnabled && bx < 0;
+  const bOffRight = tab.cursorsEnabled && bx > canvasWidth;
+  const deltaSamples = Math.abs(tab.cursorB.sample - tab.cursorA.sample);
+  const deltaSec = deltaSamples / tab.recordedSampleRate;
+  const spanMidX = Math.max(125, Math.min(canvasWidth - 135, (ax + bx) / 2));
+
+  return (
+    <section className="waveform-section" aria-label="Waveform and stacked protocol viewport">
+      {/* Time Ruler Row */}
+      <div className="ruler-row">
+        <div className="ruler-gutter-head" style={{ width: gutterWidth }}>
+          <span style={{ fontWeight: 600 }}>Channels</span>
+          <span className="mono" style={{ fontSize: 10 }}>
+            T = {formatTimeUs(tab.triggerSample, tab.recordedSampleRate, 0)}
+          </span>
+        </div>
+        <div ref={rulerWrapRef} className="ruler-canvas-wrap">
+          <canvas ref={rulerCanvasRef} style={{ width: "100%", height: "100%", display: "block" }} />
+
+          {/* Floating Cursor A–B Measurement Span Pill */}
+          {tab.cursorsEnabled && deltaSamples > 0 && !(aOffLeft && bOffLeft) && !(aOffRight && bOffRight) && (
+            <div className="cursor-span-pill" style={{ left: spanMidX }}>
+              <span style={{ color: "var(--cursor-a)", fontWeight: 700 }}>A↔B</span>
+              <span>Δt: {formatDuration(deltaSamples, tab.recordedSampleRate)}</span>
+              {deltaSec > 0 && (
+                <span style={{ color: "var(--text-secondary)" }}>
+                  ({formatFrequency(1 / deltaSec)})
+                </span>
+              )}
+              <button
+                type="button"
+                className="span-mini-action"
+                onClick={onZoomToCursors}
+                title="Zoom viewport to Cursor A–B range"
+              >
+                Zoom
+              </button>
+              <button
+                type="button"
+                className="span-mini-action"
+                onClick={onAddMarkerAtCursorA}
+                title="Drop persistent marker at Cursor A"
+              >
+                +M
+              </button>
+            </div>
+          )}
+
+          {/* Off-screen cursor directional chips */}
+          {aOffLeft && (
+            <button
+              type="button"
+              className="offscreen-chip"
+              style={{ left: 6, borderColor: "var(--cursor-a)", color: "var(--cursor-a)" }}
+              onClick={() => onJumpToSample(tab.cursorA.sample)}
+            >
+              ◀ A
+            </button>
+          )}
+          {bOffLeft && (
+            <button
+              type="button"
+              className="offscreen-chip"
+              style={{ left: aOffLeft ? 48 : 6, borderColor: "var(--cursor-b)", color: "var(--cursor-b)" }}
+              onClick={() => onJumpToSample(tab.cursorB.sample)}
+            >
+              ◀ B
+            </button>
+          )}
+          {aOffRight && (
+            <button
+              type="button"
+              className="offscreen-chip"
+              style={{ right: bOffRight ? 48 : 6, borderColor: "var(--cursor-a)", color: "var(--cursor-a)" }}
+              onClick={() => onJumpToSample(tab.cursorA.sample)}
+            >
+              A ▶
+            </button>
+          )}
+          {bOffRight && (
+            <button
+              type="button"
+              className="offscreen-chip"
+              style={{ right: 6, borderColor: "var(--cursor-b)", color: "var(--cursor-b)" }}
+              onClick={() => onJumpToSample(tab.cursorB.sample)}
+            >
+              B ▶
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Scrollable Synchronized Left Gutter + Waveform Canvas */}
+      <div className="tracks-scroll-area">
+        {/* Pinned Left Channel Gutter */}
+        <div className="channel-gutter" style={{ width: gutterWidth, height: totalHeight }}>
+          {rows.map((row) => {
+            if (row.kind === "group") {
+              const gCount = tab.channels.filter(
+                (c) => c.groupId === row.group.id && c.visible
+              ).length;
+              return (
+                <div
+                  key={row.group.id}
+                  className="bus-group-row"
+                  style={{ height: row.height }}
+                  onClick={() => onToggleGroupCollapsed(row.group.id)}
+                  title={`Click to ${row.group.collapsed ? "expand" : "collapse"} ${row.group.name}`}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                    {row.group.collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                    <span
+                      style={{
+                        width: 7,
+                        height: 7,
+                        borderRadius: 2,
+                        background: row.group.color,
+                      }}
+                    />
+                    <span>{row.group.name}</span>
+                  </span>
+                  <span className="mono" style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                    {gCount}ch
+                  </span>
+                </div>
+              );
+            }
+
+            if (row.kind === "channel") {
+              const ch = row.channel;
+              const trigBadge = getChannelTriggerBadge(tab, ch.index);
+              const isEditing = editingChannel === ch.index;
+              const stuck = ch.stuckLevel !== null;
+
+              return (
+                <div
+                  key={`ch-${ch.index}`}
+                  className="channel-row-gutter"
+                  style={{ height: row.height }}
+                >
+                  {row.groupColor && (
+                    <span className="bus-bracket" style={{ background: row.groupColor }} />
+                  )}
+                  <button
+                    type="button"
+                    className="ch-swatch"
+                    style={{ background: ch.color }}
+                    onClick={() => onCycleChannelColor(ch.index)}
+                    title={`Cycle D${ch.index} trace color`}
+                    aria-label={`Cycle D${ch.index} trace color`}
+                  />
+                  <span className="ch-index">D{ch.index}</span>
+
+                  {isEditing ? (
+                    <input
+                      type="text"
+                      className="ch-name-input"
+                      autoFocus
+                      value={editValue}
+                      onChange={(e) => setEditValue(e.target.value)}
+                      onBlur={() => {
+                        if (editValue.trim()) onRenameChannel(ch.index, editValue.trim());
+                        setEditingChannel(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          if (editValue.trim()) onRenameChannel(ch.index, editValue.trim());
+                          setEditingChannel(null);
+                        } else if (e.key === "Escape") {
+                          setEditingChannel(null);
+                        }
+                      }}
+                    />
+                  ) : (
+                    <span
+                      className="ch-name"
+                      onDoubleClick={() => {
+                        setEditingChannel(ch.index);
+                        setEditValue(ch.name);
+                      }}
+                      title={`${ch.name} (double-click to rename)`}
+                    >
+                      {ch.name}
+                    </span>
+                  )}
+
+                  {stuck ? (
+                    <span
+                      className="pin-state-chip stuck"
+                      title={`No transitions detected — line stayed ${ch.stuckLevel === 1 ? "HIGH" : "LOW"}`}
+                    >
+                      {ch.stuckLevel === 1 ? "HIGH" : "LOW"}
+                    </span>
+                  ) : (
+                    <span className="pin-state-chip" title={`Final pin state: ${ch.finalLevel === 1 ? "High" : "Low"}`}>
+                      {ch.finalLevel === 1 ? "H" : "L"}
+                    </span>
+                  )}
+
+                  {tab.kind !== "file" && (
+                    <button
+                      type="button"
+                      className={`ch-trig-slot${trigBadge ? " active" : ""}`}
+                      onClick={() => onCycleChannelTrigger(ch.index)}
+                      title={`Click to cycle Stage 1 hardware trigger on D${ch.index} (${ch.name})`}
+                    >
+                      {trigBadge ?? "–"}
+                    </button>
+                  )}
+                </div>
+              );
+            }
+
+            // Dedicated Pinned Decoder Sub-Row Gutter
+            const isHla = row.analyzer.kind === "js_hla";
+            return (
+              <div
+                key={`dec-${row.analyzer.id}-${row.rowIndex}`}
+                className={`decoder-row-gutter${isHla ? " hla" : ""}`}
+                style={{ height: row.height }}
+              >
+                {isHla ? (
+                  <Sparkles size={11} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                ) : (
+                  <Code2 size={11} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                )}
+                <span
+                  style={{
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    fontWeight: isHla ? 600 : 500,
+                    cursor: isHla ? "pointer" : "default",
+                  }}
+                  onClick={() => {
+                    if (isHla) onEditJsAnalyzer(row.analyzer.id);
+                  }}
+                  title={isHla ? `${row.label} — click to edit in JS Studio` : row.label}
+                >
+                  {row.label}
+                </span>
+                <button
+                  type="button"
+                  className="radix-mini-btn"
+                  onClick={() => onCycleAnalyzerRadix(row.analyzer.id)}
+                  title="Cycle display radix (HEX / ASC / DEC / BIN)"
+                >
+                  {RADIX_LABEL[row.analyzer.radix]}
+                </button>
+              </div>
+            );
+          })}
+
+          {/* Gutter resize handle */}
+          <div
+            className="gutter-resizer"
+            onMouseDown={(e) => {
+              gutterResizeRef.current = { startX: e.clientX, startW: gutterWidth };
+            }}
+            title="Drag to resize channel gutter"
+          />
+        </div>
+
+        {/* High-FPS Canvas 2D Waveform & Protocol Pill Host */}
+        <div
+          ref={canvasHostRef}
+          className="waveform-canvas-host"
+          style={{ height: totalHeight }}
+          onMouseDown={handleCanvasMouseDown}
+          onMouseMove={handleCanvasMouseMove}
+          onMouseUp={handleCanvasMouseUp}
+          onMouseLeave={() => {
+            dragModeRef.current = null;
+            hoverReqSeqRef.current++;
+            setHoveredChannel(null);
+            setHoverHud(null);
+          }}
+        >
+          <canvas
+            ref={canvasRef}
+            className="waveform-canvas"
+            style={{ width: canvasWidth, height: totalHeight }}
+          />
+
+          {/* Edge-Adjacent "Jump to Prev / Next Activity" Arrows (Expand to Full Pill on Hover) */}
+          {activityJumpOverlays.map(({ btn, rowY, rowHeight, channelName, channelColor }) => {
+            const deltaText = formatDuration(btn.deltaSamples, tab.recordedSampleRate);
+            const isPrev = btn.direction === "prev";
+            const posStyle: React.CSSProperties & { "--jump-accent": string } = {
+              top: rowY + rowHeight / 2,
+              ...(btn.align === "left"
+                ? { left: btn.anchorX }
+                : { right: Math.max(4, canvasWidth - btn.anchorX) }),
+              "--jump-accent": channelColor,
+            };
+            return (
+              <button
+                key={`act-${btn.channel}-${btn.direction}`}
+                type="button"
+                className={`activity-jump-btn${btn.pinned ? " pinned" : ""}${btn.emphasized ? " emphasized" : ""}`}
+                style={posStyle}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleJumpToActivity(btn);
+                }}
+                title={`Jump to ${isPrev ? "previous" : "next"} activity on ${channelName} (${isPrev ? "-" : "+"}${deltaText}, keeps current zoom)`}
+                aria-label={`Jump to ${isPrev ? "previous" : "next"} activity on ${channelName}`}
+              >
+                {isPrev ? (
+                  <>
+                    <span className="activity-jump-arrow" style={{ color: channelColor }}>◀</span>
+                    <span className="activity-jump-label">-{deltaText}</span>
+                  </>
+                ) : (
+                  <>
+                    <span className="activity-jump-label">+{deltaText}</span>
+                    <span className="activity-jump-arrow" style={{ color: channelColor }}>▶</span>
+                  </>
+                )}
+              </button>
+            );
+          })}
+
+          {/* Instant Hover Pulse Measurement HUD (HIGH or LOW pulses) */}
+          {hoverHud && (
+            <div
+              className="hover-pulse-hud"
+              style={{ left: hoverHud.clientX, top: hoverHud.clientY }}
+            >
+              <span style={{ color: "var(--accent)", fontWeight: 600 }}>{hoverHud.channelName}</span>
+              <span className={`pulse-level-badge ${hoverHud.level === 1 ? "high" : "low"}`}>
+                {hoverHud.level === 1 ? "HIGH" : "LOW"}
+              </span>
+              <span>
+                W: {hoverHud.bounded ? "" : "≥"}
+                {formatDuration(hoverHud.widthSamples, tab.recordedSampleRate)}
+              </span>
+              {hoverHud.periodUs !== null && (
+                <span>
+                  {" · "}T: {formatDuration((hoverHud.periodUs / 1e6) * tab.recordedSampleRate, tab.recordedSampleRate)}
+                </span>
+              )}
+              {hoverHud.freqHz !== null && <span>{` · f: ${formatFrequency(hoverHud.freqHz)}`}</span>}
+              {hoverHud.dutyPercent !== null && (
+                <span>{` · Duty: ${hoverHud.dutyPercent.toFixed(0)}%`}</span>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}

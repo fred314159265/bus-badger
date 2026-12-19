@@ -1,0 +1,13 @@
+[package]
+name = "bus-badger-script-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tier-2 embedded JavaScript hot-reload protocol decoder and High-Level Analyzer (HLA) runtime for Bus Badger"
+
+[dependencies]
+boa_engine.workspace = true
+bus-badger-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

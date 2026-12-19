@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/driver-api",
+    "crates/drivers",
+    "crates/decoders",
+    "crates/script-runtime",
+    "crates/mcp",
+    "crates/cli",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/bus-badger/bus-badger"
+rust-version = "1.85"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+boa_engine = "0.20"
+clap = { version = "4.5", features = ["derive"] }
+nusb = { version = "0.2", features = ["tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+bus-badger-core = { path = "crates/core" }
+bus-badger-driver-api = { path = "crates/driver-api" }
+bus-badger-drivers = { path = "crates/drivers" }
+bus-badger-decoders = { path = "crates/decoders" }
+bus-badger-script-runtime = { path = "crates/script-runtime" }
+bus-badger-mcp = { path = "crates/mcp" }
