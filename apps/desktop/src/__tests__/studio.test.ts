@@ -22,6 +22,7 @@ import {
   runSyntheticScriptDecoder,
 } from "../backend/browserFallback";
 import { serializeSessionJson } from "../components/ExportModal";
+import { formatFrameByRadix } from "../components/WaveformViewport";
 import {
   buildLlmDecoderPrompt,
   RAW_GLITCH_DECODER_SOURCE,
@@ -32,11 +33,14 @@ import {
   formatBytes,
   formatDuration,
   formatFrequency,
+  formatRulerTick,
   formatSampleCount,
   formatSampleRate,
   formatTimeUs,
   type CaptureTab,
   type ChannelConfig,
+  type DecodedFrame,
+  type GlitchPulse,
 } from "../types/studio";
 import {
   computeActivityJumpViewport,
@@ -47,6 +51,14 @@ import {
   pickDefaultDecoderChannels,
 } from "../utils/decoderConfig";
 import { compileFrameFilter } from "../utils/frameFilter";
+import {
+  buildChannelGlitchIndex,
+  computeMaxFrameDuration,
+  computePointEventBadgeSpan,
+  isPointEventFrame,
+  visibleFrameIndexRange,
+  visibleGlitchIndexRange,
+} from "../utils/rangeIndex";
 import { parseSrArchiveBytes } from "../utils/srParser";
 import { computeWheelViewportAction } from "../utils/viewportWheel";
 import { isOverscanCacheFresh, planOverscanWindow } from "../utils/waveformCache";
@@ -1003,6 +1015,115 @@ describe("decoder channel auto-selection and .sr load progress reporting", () =>
     }
     expect(events[events.length - 1].phase).toBe("done");
     expect(events[events.length - 1].percent).toBe(100);
+  });
+});
+
+describe("I2C point-event badges, ACK/NACK formatting, ruler precision, and O(log N) viewport slicing", () => {
+  it("preserves ACK/NACK on I2C data frames across radices and identifies S/Sr/P point events", () => {
+    const dataAck: DecodedFrame = {
+      id: "i2c-1",
+      analyzerId: "an-i2c",
+      protocol: "I2C",
+      layer: "ll",
+      startSample: 100,
+      endSample: 200,
+      frameType: "data",
+      label: "0xD5 ACK",
+      row: 0,
+      severity: "normal",
+      fields: { value: 0xd5, hex: "0xD5", ack: true },
+    };
+    const dataNack: DecodedFrame = {
+      ...dataAck,
+      id: "i2c-2",
+      label: "0x41 NACK",
+      fields: { value: 0x41, hex: "0x41", ack: false },
+    };
+    expect(formatFrameByRadix(dataAck, "hex")).toBe("0xD5 ACK");
+    expect(formatFrameByRadix(dataAck, "dec")).toBe("213 ACK");
+    expect(formatFrameByRadix(dataAck, "bin")).toBe("11010101 ACK");
+    expect(formatFrameByRadix(dataNack, "ascii")).toBe("'A' NACK");
+
+    const startEv: DecodedFrame = {
+      ...dataAck,
+      id: "i2c-s",
+      startSample: 90,
+      endSample: 91,
+      frameType: "start",
+      label: "S",
+      fields: {},
+    };
+    const repStartEv: DecodedFrame = { ...startEv, id: "i2c-sr", frameType: "repeated_start", label: "Sr" };
+    const stopEv: DecodedFrame = { ...startEv, id: "i2c-p", frameType: "stop", label: "P" };
+    expect(isPointEventFrame(startEv)).toBe(true);
+    expect(isPointEventFrame(repStartEv)).toBe(true);
+    expect(isPointEventFrame(stopEv)).toBe(true);
+    expect(isPointEventFrame(dataAck)).toBe(false);
+
+    expect(computePointEventBadgeSpan(120, "S").width).toBe(18);
+    expect(computePointEventBadgeSpan(120, "Sr").width).toBe(22);
+    expect(computePointEventBadgeSpan(120, "P").width).toBe(18);
+  });
+
+  it("binary-searches 50,000 decoded frames and 10,000 glitches to exact visible viewport slices", () => {
+    const frames: DecodedFrame[] = [];
+    for (let i = 0; i < 50_000; i++) {
+      const start = i * 100;
+      frames.push({
+        id: `f-${i}`,
+        analyzerId: "an-i2c",
+        protocol: "I2C",
+        layer: "ll",
+        startSample: start,
+        endSample: start + 80,
+        frameType: i % 5 === 0 ? "start" : "data",
+        label: i % 5 === 0 ? "S" : "0xAA ACK",
+        row: 0,
+        severity: "normal",
+        fields: {},
+      });
+    }
+    const maxDur = computeMaxFrameDuration(frames);
+    expect(maxDur).toBe(80);
+
+    const slice = visibleFrameIndexRange(frames, 2_500_050, 2_500_350, maxDur);
+    // Frames 25000 (2500000..2500080), 25001 (..180), 25002 (..280), 25003 (..380) overlap [2500050, 2500350]
+    const visible = frames.slice(slice.startIdx, slice.endIdx).filter(
+      (f) => f.endSample >= 2_500_050 && f.startSample <= 2_500_350
+    );
+    expect(visible.map((f) => f.id)).toEqual(["f-25000", "f-25001", "f-25002", "f-25003"]);
+    expect(slice.endIdx - slice.startIdx).toBeLessThanOrEqual(6);
+
+    const glitches: GlitchPulse[] = [];
+    for (let i = 0; i < 10_000; i++) {
+      glitches.push({
+        id: `g-${i}`,
+        channel: i % 4,
+        channelName: `D${i % 4}`,
+        startSample: i * 50,
+        endSample: i * 50 + 2,
+        widthSamples: 2,
+        widthUs: 0.2,
+        level: 1,
+      });
+    }
+    const idx = buildChannelGlitchIndex(glitches);
+    const ch0 = idx.byChannel.get(0)!;
+    expect(ch0.items).toHaveLength(2_500);
+    const gRange = visibleGlitchIndexRange(ch0.items, ch0.maxWidth, 100_000, 100_500);
+    const visibleG = ch0.items.slice(gRange.startIdx, gRange.endIdx);
+    expect(visibleG.length).toBeGreaterThan(0);
+    expect(visibleG.length).toBeLessThanOrEqual(5);
+    expect(visibleG.every((g) => g.channel === 0 && g.endSample >= 100_000 && g.startSample <= 100_500)).toBe(true);
+  });
+
+  it("formats zoomed-in ruler ticks at large timestamps with distinguishable precision", () => {
+    // 1 MHz capture at t = 54.2890 s and t = 54.2891 s with 100 us tick spacing
+    const t0 = formatRulerTick(54_289_000, 1_000_000, 0, 100e-6);
+    const t1 = formatRulerTick(54_289_100, 1_000_000, 0, 100e-6);
+    expect(t0).toBe("+54.2890 s");
+    expect(t1).toBe("+54.2891 s");
+    expect(t0).not.toBe(t1);
   });
 });
 

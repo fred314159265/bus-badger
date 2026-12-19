@@ -234,6 +234,41 @@ export function formatTimeUs(samples: number, sampleRate: number, triggerSample 
   return `${sign}${abs.toFixed(3)} s`;
 }
 
+/**
+ * Format a ruler tick label with enough decimal places to distinguish adjacent ticks
+ * separated by `stepSec` (e.g. zooming to 100 µs ticks around t = +54.289 s formats
+ * `+54.2890 s`, `+54.2891 s` instead of repeating `+54.289 s`).
+ */
+export function formatRulerTick(
+  samples: number,
+  sampleRate: number,
+  triggerSample: number,
+  stepSec: number
+): string {
+  const sec = (samples - triggerSample) / sampleRate;
+  const abs = Math.abs(sec);
+  const sign = sec < 0 ? "-" : sec > 0 ? "+" : "";
+  if (abs === 0) return "0 µs";
+
+  const safeStep = Math.max(1e-12, Math.abs(stepSec));
+  const decimalsForUnit = (unitScale: number, minDecimals: number) => {
+    const stepInUnit = safeStep * unitScale;
+    const needed = stepInUnit >= 1 ? 0 : Math.ceil(-Math.log10(stepInUnit) - 1e-9);
+    return Math.min(6, Math.max(minDecimals, needed));
+  };
+
+  if (abs < 1e-6) {
+    return `${sign}${(abs * 1e9).toFixed(decimalsForUnit(1e9, 1))} ns`;
+  }
+  if (abs < 1e-3) {
+    return `${sign}${(abs * 1e6).toFixed(decimalsForUnit(1e6, abs < 1e-5 ? 2 : 1))} µs`;
+  }
+  if (abs < 1) {
+    return `${sign}${(abs * 1e3).toFixed(decimalsForUnit(1e3, 2))} ms`;
+  }
+  return `${sign}${abs.toFixed(decimalsForUnit(1, 3))} s`;
+}
+
 export function formatDuration(deltaSamples: number, sampleRate: number): string {
   const sec = Math.abs(deltaSamples) / sampleRate;
   if (sec < 1e-6) return `${(sec * 1e9).toFixed(1)} ns`;

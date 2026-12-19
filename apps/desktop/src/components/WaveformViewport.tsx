@@ -15,6 +15,14 @@ import {
   computeChannelJumpButtons,
   type ActivityJumpButtonSpec,
 } from "../utils/activityNav";
+import {
+  buildChannelGlitchIndex,
+  computeMaxFrameDuration,
+  computePointEventBadgeSpan,
+  isPointEventFrame,
+  visibleFrameIndexRange,
+  visibleGlitchIndexRange,
+} from "../utils/rangeIndex";
 import { computeWheelViewportAction } from "../utils/viewportWheel";
 import {
   isOverscanCacheFresh,
@@ -24,6 +32,7 @@ import {
 import {
   formatDuration,
   formatFrequency,
+  formatRulerTick,
   formatTimeUs,
   type AnalyzerInstance,
   type BusGroup,
@@ -89,18 +98,26 @@ const COND_GLYPH: Record<string, string> = {
   E: "↕",
 };
 
-function formatFrameByRadix(frame: DecodedFrame, radix: RadixFormat): string {
+export function formatFrameByRadix(frame: DecodedFrame, radix: RadixFormat): string {
   const val = frame.fields.value;
   if (typeof val === "number" && (frame.frameType === "data" || frame.frameType === "byte")) {
+    let formatted: string;
     if (radix === "ascii") {
-      if (val >= 0x20 && val <= 0x7e) return `'${String.fromCharCode(val)}'`;
-      if (val === 0x0d) return "\\r";
-      if (val === 0x0a) return "\\n";
-      return `0x${val.toString(16).toUpperCase().padStart(2, "0")}`;
+      if (val >= 0x20 && val <= 0x7e) formatted = `'${String.fromCharCode(val)}'`;
+      else if (val === 0x0d) formatted = "\\r";
+      else if (val === 0x0a) formatted = "\\n";
+      else formatted = `0x${val.toString(16).toUpperCase().padStart(2, "0")}`;
+    } else if (radix === "dec") {
+      formatted = String(val);
+    } else if (radix === "bin") {
+      formatted = val.toString(2).padStart(8, "0");
+    } else {
+      formatted = `0x${val.toString(16).toUpperCase().padStart(2, "0")}`;
     }
-    if (radix === "dec") return String(val);
-    if (radix === "bin") return val.toString(2).padStart(8, "0");
-    return `0x${val.toString(16).toUpperCase().padStart(2, "0")}`;
+    if (typeof frame.fields.ack === "boolean") {
+      return `${formatted} ${frame.fields.ack ? "ACK" : "NACK"}`;
+    }
+    return formatted;
   }
   return frame.label;
 }
@@ -159,6 +176,7 @@ export function WaveformViewport({
   const [editingChannel, setEditingChannel] = useState<number | null>(null);
   const [editValue, setEditValue] = useState("");
   const [hoverHud, setHoverHud] = useState<HoverMeasurement | null>(null);
+  const [hoverHudPos, setHoverHudPos] = useState<{ x: number; y: number }>({ x: 10, y: 10 });
   const [hoveredChannel, setHoveredChannel] = useState<number | null>(null);
   const [binsCache, setBinsCache] = useState<OverscanBinsCache | null>(null);
   const [activityBounds, setActivityBounds] = useState<Record<number, ChannelActivityBounds>>({});
@@ -184,8 +202,49 @@ export function WaveformViewport({
     endSample: number;
   } | null>(null);
   const hoverReqSeqRef = useRef(0);
+  const panRafRef = useRef<number | null>(null);
+  const pendingPanRef = useRef<{ start: number; end: number } | null>(null);
   const dragModeRef = useRef<null | { kind: "pan"; startX: number; startSa: number; endSa: number } | { kind: "cursor"; which: "A" | "B" }>(null);
   const gutterResizeRef = useRef<{ startX: number; startW: number } | null>(null);
+
+  // Cache resolved CSS theme colors per theme change (avoids forced style recalc via getComputedStyle on every frame)
+  const palette = useMemo(() => {
+    const cs = getComputedStyle(document.documentElement);
+    return {
+      bgCanvas: cs.getPropertyValue("--bg-canvas").trim() || "#0b111b",
+      bgSurface: cs.getPropertyValue("--bg-surface").trim() || "#111927",
+      bgPanel: cs.getPropertyValue("--bg-panel").trim() || "#0f1724",
+      rowDiv: cs.getPropertyValue("--row-divider").trim() || "rgba(148,163,184,0.08)",
+      gridCol: cs.getPropertyValue("--grid-line").trim() || "rgba(148,163,184,0.08)",
+      tickCol: cs.getPropertyValue("--border-strong").trim() || "#2c3d58",
+      textPrimary: cs.getPropertyValue("--text-primary").trim() || "#e6edf3",
+      textMuted: cs.getPropertyValue("--text-muted").trim() || "#64748b",
+      accent: cs.getPropertyValue("--accent").trim() || "#14b8a6",
+      accentSoft: cs.getPropertyValue("--accent-soft").trim() || "rgba(20,184,166,0.14)",
+      trigCol: cs.getPropertyValue("--trigger-line").trim() || "#f59e0b",
+      curACol: cs.getPropertyValue("--cursor-a").trim() || "#a855f7",
+      curBCol: cs.getPropertyValue("--cursor-b").trim() || "#fb7185",
+      errCol: cs.getPropertyValue("--status-err-strong").trim() || "#ef4444",
+      warnCol: cs.getPropertyValue("--status-warn").trim() || "#f59e0b",
+    };
+  }, [theme]);
+
+  // Pre-index glitches by channel and max frame durations per analyzer for O(log N) viewport slicing
+  const glitchIndex = useMemo(() => buildChannelGlitchIndex(tab.glitches), [tab.glitches]);
+  const analyzerMaxDurations = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const a of tab.analyzers) {
+      map.set(a.id, computeMaxFrameDuration(a.frames));
+    }
+    return map;
+  }, [tab.analyzers]);
+
+  // Cancel any pending pan rAF on unmount
+  useEffect(() => {
+    return () => {
+      if (panRafRef.current !== null) cancelAnimationFrame(panRafRef.current);
+    };
+  }, []);
 
   const chRowH = compactRows ? 26 : 38;
   const decRowH = compactRows ? 21 : 25;
@@ -285,7 +344,7 @@ export function WaveformViewport({
 
     pushDecoderSubRows(ungroupedAnalyzers, null);
     return out;
-  }, [tab, channelFilter, chRowH, decRowH]);
+  }, [tab.channels, tab.groups, tab.analyzers, channelFilter, chRowH, decRowH]);
 
   const totalHeight = useMemo(
     () => Math.max(240, rows.reduce((acc, r) => acc + r.height, 0) + 18),
@@ -528,15 +587,7 @@ export function WaveformViewport({
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const cs = getComputedStyle(document.documentElement);
-    const bg = cs.getPropertyValue("--bg-surface").trim() || "#111927";
-    const bgPanel = cs.getPropertyValue("--bg-panel").trim() || "#0f1724";
-    const rowDiv = cs.getPropertyValue("--row-divider").trim() || "rgba(148,163,184,0.1)";
-    const tickCol = cs.getPropertyValue("--border-strong").trim() || "#2c3d58";
-    const textMuted = cs.getPropertyValue("--text-muted").trim() || "#64748b";
-    const trigCol = cs.getPropertyValue("--trigger-line").trim() || "#f59e0b";
-    const curACol = cs.getPropertyValue("--cursor-a").trim() || "#a855f7";
-    const curBCol = cs.getPropertyValue("--cursor-b").trim() || "#fb7185";
+    const { bgSurface: bg, bgPanel, rowDiv, tickCol, textMuted, trigCol, curACol, curBCol } = palette;
 
     // Top annotation lane background + bottom timebase axis background
     ctx.fillStyle = bgPanel;
@@ -590,7 +641,11 @@ export function WaveformViewport({
         }
       }
 
-      ctx.fillText(formatTimeUs(s, tab.recordedSampleRate, tab.triggerSample), x + 4, h - 12);
+      ctx.fillText(
+        formatRulerTick(s, tab.recordedSampleRate, tab.triggerSample, stepSec),
+        x + 4,
+        h - 12
+      );
     }
 
     // Trigger T badge in top annotation lane + subtle stem to bottom edge
@@ -670,7 +725,19 @@ export function WaveformViewport({
       drawTag(tab.cursorA.sample, "A", curACol);
       drawTag(tab.cursorB.sample, "B", curBCol);
     }
-  }, [tab, theme, canvasWidth, sampleToX]);
+  }, [
+    tab.viewport.startSample,
+    tab.viewport.endSample,
+    tab.recordedSampleRate,
+    tab.triggerSample,
+    tab.markers,
+    tab.cursorsEnabled,
+    tab.cursorA.sample,
+    tab.cursorB.sample,
+    palette,
+    canvasWidth,
+    sampleToX,
+  ]);
 
   // Render Main Waveform + Stacked Decoder Canvas (60fps Canvas 2D)
   useEffect(() => {
@@ -688,20 +755,21 @@ export function WaveformViewport({
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const cs = getComputedStyle(document.documentElement);
-    const bgCanvas = cs.getPropertyValue("--bg-canvas").trim() || "#0b111b";
-    const bgSurface = cs.getPropertyValue("--bg-surface").trim() || "#111927";
-    const rowDiv = cs.getPropertyValue("--row-divider").trim() || "rgba(148,163,184,0.08)";
-    const gridCol = cs.getPropertyValue("--grid-line").trim() || "rgba(148,163,184,0.08)";
-    const textPrimary = cs.getPropertyValue("--text-primary").trim() || "#e6edf3";
-    const textMuted = cs.getPropertyValue("--text-muted").trim() || "#64748b";
-    const accent = cs.getPropertyValue("--accent").trim() || "#14b8a6";
-    const accentSoft = cs.getPropertyValue("--accent-soft").trim() || "rgba(20,184,166,0.14)";
-    const trigCol = cs.getPropertyValue("--trigger-line").trim() || "#f59e0b";
-    const curACol = cs.getPropertyValue("--cursor-a").trim() || "#a855f7";
-    const curBCol = cs.getPropertyValue("--cursor-b").trim() || "#fb7185";
-    const errCol = cs.getPropertyValue("--status-err-strong").trim() || "#ef4444";
-    const warnCol = cs.getPropertyValue("--status-warn").trim() || "#f59e0b";
+    const {
+      bgCanvas,
+      bgSurface,
+      rowDiv,
+      gridCol,
+      textPrimary,
+      textMuted,
+      accent,
+      accentSoft,
+      trigCol,
+      curACol,
+      curBCol,
+      errCol,
+      warnCol,
+    } = palette;
 
     // Clear background
     ctx.fillStyle = bgCanvas;
@@ -889,71 +957,79 @@ export function WaveformViewport({
         }
 
         // Draw anchored glitch highlights & non-overlapping callout badges on this channel
-        // (pixel-culled so dense captures with hundreds/thousands of glitches stay at 60fps)
-        let focusedGlitch: (typeof tab.glitches)[number] | null = null;
-        let lastHighlightX = -Infinity;
-        let lastBadgeRightX = -Infinity;
-        ctx.font = "600 9.5px 'JetBrains Mono', monospace";
+        // (binary-searched to visible viewport + pixel-culled so 100k+ glitches stay at 60fps)
+        const chGlitches = glitchIndex.byChannel.get(ch.index);
+        if (chGlitches && chGlitches.items.length > 0) {
+          const gRange = visibleGlitchIndexRange(
+            chGlitches.items,
+            chGlitches.maxWidth,
+            tab.viewport.startSample,
+            tab.viewport.endSample
+          );
+          let focusedGlitch: (typeof tab.glitches)[number] | null = null;
+          let lastHighlightX = -Infinity;
+          let lastBadgeRightX = -Infinity;
+          ctx.font = "600 9.5px 'JetBrains Mono', monospace";
 
-        for (let gi = 0; gi < tab.glitches.length; gi++) {
-          const g = tab.glitches[gi];
-          if (g.channel !== ch.index) continue;
-          const gx1 = sampleToX(g.startSample);
-          const gx2 = Math.max(gx1 + 3, sampleToX(g.endSample));
-          if (gx2 < -20 || gx1 > canvasWidth + 20) continue;
-          if (g.id === activeGlitchId) {
-            focusedGlitch = g;
-            continue;
-          }
+          for (let gi = gRange.startIdx; gi < gRange.endIdx; gi++) {
+            const g = chGlitches.items[gi];
+            const gx1 = sampleToX(g.startSample);
+            const gx2 = Math.max(gx1 + 3, sampleToX(g.endSample));
+            if (gx2 < -20 || gx1 > canvasWidth + 20) continue;
+            if (g.id === activeGlitchId) {
+              focusedGlitch = g;
+              continue;
+            }
 
-          if (gx1 - lastHighlightX >= 3) {
-            ctx.fillStyle = "rgba(239, 68, 68, 0.22)";
-            ctx.fillRect(gx1 - 2, row.y + 1, gx2 - gx1 + 4, row.height - 2);
-            ctx.strokeStyle = errCol;
-            ctx.lineWidth = 1.2;
-            ctx.strokeRect(gx1 - 2, row.y + 1.5, gx2 - gx1 + 4, row.height - 3);
-            lastHighlightX = gx1;
-          }
+            if (gx1 - lastHighlightX >= 3) {
+              ctx.fillStyle = "rgba(239, 68, 68, 0.22)";
+              ctx.fillRect(gx1 - 2, row.y + 1, gx2 - gx1 + 4, row.height - 2);
+              ctx.strokeStyle = errCol;
+              ctx.lineWidth = 1.2;
+              ctx.strokeRect(gx1 - 2, row.y + 1.5, gx2 - gx1 + 4, row.height - 3);
+              lastHighlightX = gx1;
+            }
 
-          // Only draw callout badge when it won't pile on top of the previous badge
-          const approxBx = Math.max(4, gx2 + 5);
-          if (approxBx > lastBadgeRightX + 8) {
-            const badgeText = `GLITCH ${g.widthUs.toFixed(1)} µs`;
-            const tw = ctx.measureText(badgeText).width + 10;
-            const bx = Math.min(canvasWidth - tw - 4, approxBx);
-            if (bx > lastBadgeRightX + 6) {
-              const by = row.y + 3;
-              ctx.fillStyle = errCol;
-              ctx.beginPath();
-              ctx.roundRect(bx, by, tw, 15, 3);
-              ctx.fill();
-              ctx.fillStyle = "#ffffff";
-              ctx.fillText(badgeText, bx + 5, by + 10.5);
-              lastBadgeRightX = bx + tw;
+            // Only draw callout badge when it won't pile on top of the previous badge
+            const approxBx = Math.max(4, gx2 + 5);
+            if (approxBx > lastBadgeRightX + 8) {
+              const badgeText = `GLITCH ${g.widthUs.toFixed(1)} µs`;
+              const tw = ctx.measureText(badgeText).width + 10;
+              const bx = Math.min(canvasWidth - tw - 4, approxBx);
+              if (bx > lastBadgeRightX + 6) {
+                const by = row.y + 3;
+                ctx.fillStyle = errCol;
+                ctx.beginPath();
+                ctx.roundRect(bx, by, tw, 15, 3);
+                ctx.fill();
+                ctx.fillStyle = "#ffffff";
+                ctx.fillText(badgeText, bx + 5, by + 10.5);
+                lastBadgeRightX = bx + tw;
+              }
             }
           }
-        }
 
-        // Always render the focused glitch on top so stepping through glitches stays prominent
-        if (focusedGlitch) {
-          const gx1 = sampleToX(focusedGlitch.startSample);
-          const gx2 = Math.max(gx1 + 3, sampleToX(focusedGlitch.endSample));
-          ctx.fillStyle = "rgba(239, 68, 68, 0.36)";
-          ctx.fillRect(gx1 - 2, row.y + 1, gx2 - gx1 + 4, row.height - 2);
-          ctx.strokeStyle = errCol;
-          ctx.lineWidth = 1.8;
-          ctx.strokeRect(gx1 - 2, row.y + 1.5, gx2 - gx1 + 4, row.height - 3);
+          // Always render the focused glitch on top so stepping through glitches stays prominent
+          if (focusedGlitch) {
+            const gx1 = sampleToX(focusedGlitch.startSample);
+            const gx2 = Math.max(gx1 + 3, sampleToX(focusedGlitch.endSample));
+            ctx.fillStyle = "rgba(239, 68, 68, 0.36)";
+            ctx.fillRect(gx1 - 2, row.y + 1, gx2 - gx1 + 4, row.height - 2);
+            ctx.strokeStyle = errCol;
+            ctx.lineWidth = 1.8;
+            ctx.strokeRect(gx1 - 2, row.y + 1.5, gx2 - gx1 + 4, row.height - 3);
 
-          const badgeText = `GLITCH ${focusedGlitch.widthUs.toFixed(1)} µs`;
-          const tw = ctx.measureText(badgeText).width + 10;
-          const bx = Math.min(canvasWidth - tw - 4, Math.max(4, gx2 + 5));
-          const by = row.y + 3;
-          ctx.fillStyle = errCol;
-          ctx.beginPath();
-          ctx.roundRect(bx, by, tw, 15, 3);
-          ctx.fill();
-          ctx.fillStyle = "#ffffff";
-          ctx.fillText(badgeText, bx + 5, by + 10.5);
+            const badgeText = `GLITCH ${focusedGlitch.widthUs.toFixed(1)} µs`;
+            const tw = ctx.measureText(badgeText).width + 10;
+            const bx = Math.min(canvasWidth - tw - 4, Math.max(4, gx2 + 5));
+            const by = row.y + 3;
+            ctx.fillStyle = errCol;
+            ctx.beginPath();
+            ctx.roundRect(bx, by, tw, 15, 3);
+            ctx.fill();
+            ctx.fillStyle = "#ffffff";
+            ctx.fillText(badgeText, bx + 5, by + 10.5);
+          }
         }
 
         // On-canvas pulse width measurement bracket when hovering a HIGH or LOW pulse
@@ -1022,37 +1098,69 @@ export function WaveformViewport({
         ctx.fillStyle = isHla ? accentSoft : bgSurface;
         ctx.fillRect(0, row.y, canvasWidth, row.height - 1);
 
-        const rowFrames = analyzer.frames.filter(
-          (f) =>
-            f.row === rowIndex &&
-            f.endSample >= tab.viewport.startSample &&
-            f.startSample <= tab.viewport.endSample
+        const maxDur = analyzerMaxDurations.get(analyzer.id) ?? 0;
+        const { startIdx, endIdx } = visibleFrameIndexRange(
+          analyzer.frames,
+          tab.viewport.startSample,
+          tab.viewport.endSample,
+          maxDur
         );
 
         const pillTop = row.y + 2.5;
         const pillH = row.height - 5.5;
+        const midY = pillTop + pillH / 2;
         const chm = Math.min(5, pillH * 0.35);
 
-        for (const f of rowFrames) {
+        // Two-pass / coalesced draw: render standard span pills first, then point-event
+        // badges (I2C S / Sr / P) cleanly on top so 1-sample markers are always unmistakable.
+        const pointEvents: DecodedFrame[] = [];
+        let lastDenseNormalPx = -10;
+        let lastDenseAlertPx = -10;
+
+        for (let fi = startIdx; fi < endIdx; fi++) {
+          const f = analyzer.frames[fi];
+          if (f.row !== rowIndex) continue;
+          if (f.endSample < tab.viewport.startSample || f.startSample > tab.viewport.endSample) {
+            continue;
+          }
+
+          if (isPointEventFrame(f)) {
+            pointEvents.push(f);
+            continue;
+          }
+
           const x1 = Math.max(-2, sampleToX(f.startSample));
           const x2 = Math.min(canvasWidth + 2, sampleToX(f.endSample));
           const pw = x2 - x1;
-          if (pw < 1.2) {
-            ctx.fillStyle = f.severity === "warning" ? warnCol : f.severity === "error" ? errCol : accent;
-            ctx.fillRect(x1, pillTop, 1.5, pillH);
+          if (pw < 1.5) {
+            // Pixel-coalesce ultra-dense zoomed-out frames so 50k+ frames render at 60fps
+            const pxCol = Math.floor(x1);
+            const isAlert = f.severity === "warning" || f.severity === "error";
+            if (isAlert) {
+              if (pxCol - lastDenseAlertPx < 2) continue;
+              lastDenseAlertPx = pxCol;
+              ctx.fillStyle = f.severity === "error" ? errCol : warnCol;
+              ctx.fillRect(x1, pillTop, 1.8, pillH);
+            } else {
+              if (pxCol - lastDenseNormalPx < 2) continue;
+              lastDenseNormalPx = pxCol;
+              ctx.fillStyle = row.groupColor ?? accent;
+              ctx.fillRect(x1, pillTop, 1.5, pillH);
+            }
             continue;
           }
 
           const isSelected = f.id === selectedFrameId;
+          const isDataNack = f.frameType === "data" && f.fields.ack === false;
           let fill = theme === "dark" ? "#16263d" : "#e2ecf9";
           let stroke = row.groupColor ?? accent;
-          let textCol = textPrimary;
+          const textCol = textPrimary;
 
           if (isHla) {
             fill = theme === "dark" ? "#11323b" : "#ccfbf1";
             stroke = accent;
           }
-          if (f.severity === "warning") {
+          if (f.severity === "warning" || isDataNack) {
             fill = theme === "dark" ? "rgba(245, 158, 11, 0.22)" : "rgba(217, 119, 6, 0.16)";
             stroke = warnCol;
           } else if (f.severity === "error") {
@@ -1062,7 +1170,6 @@ export function WaveformViewport({
 
           // Hexagonal beveled protocol pill (classic logic analyzer diamond-end packet)
           const c = Math.min(chm, pw * 0.28);
-          const midY = pillTop + pillH / 2;
           ctx.beginPath();
           ctx.moveTo(x1 + c, pillTop);
           ctx.lineTo(x2 - c, pillTop);
@@ -1111,6 +1218,66 @@ export function WaveformViewport({
             ctx.fillText(textToDraw, (x1 + x2) / 2, midY + 3.5);
             ctx.restore();
             ctx.textAlign = "left";
+          }
+        }
+
+        // Draw point-event badges (I2C START `S`, REPEATED START `Sr`, STOP `P`)
+        // with semantic color coding and guaranteed readable badge width when not densely packed.
+        if (pointEvents.length > 0) {
+          let lastBadgeRight = -Infinity;
+          let lastTickPx = -10;
+          ctx.font = "700 10px 'JetBrains Mono', monospace";
+
+          for (let pi = 0; pi < pointEvents.length; pi++) {
+            const f = pointEvents[pi];
+            const centerX = sampleToX((f.startSample + f.endSample) * 0.5);
+            if (centerX < -16 || centerX > canvasWidth + 16) continue;
+
+            const isStop = f.frameType === "stop";
+            const isRepStart = f.frameType === "repeated_start";
+            const strokeCol = isStop
+              ? theme === "dark" ? "#fb7185" : "#e11d48"
+              : isRepStart
+                ? theme === "dark" ? "#38bdf8" : "#0284c7"
+                : theme === "dark" ? "#34d399" : "#059669";
+            const fillCol = isStop
+              ? theme === "dark" ? "#361522" : "#ffe4e6"
+              : isRepStart
+                ? theme === "dark" ? "#0e2b3d" : "#e0f2fe"
+                : theme === "dark" ? "#0d2f29" : "#d1fae5";
+
+            const nextCenterX =
+              pi + 1 < pointEvents.length
+                ? sampleToX((pointEvents[pi + 1].startSample + pointEvents[pi + 1].endSample) * 0.5)
+                : Infinity;
+            const badge = computePointEventBadgeSpan(centerX, f.label);
+
+            // If zoomed out so tightly that consecutive S/Sr/P events are < 16px apart,
+            // fall back to a crisp colored tick so zoomed-out views never smear.
+            if (badge.x1 < lastBadgeRight + 2 || nextCenterX - centerX < 16) {
+              const pxCol = Math.floor(centerX);
+              if (pxCol - lastTickPx >= 2) {
+                lastTickPx = pxCol;
+                ctx.fillStyle = strokeCol;
+                ctx.fillRect(centerX - 0.75, pillTop, 1.6, pillH);
+              }
+              continue;
+            }
+
+            const isSelected = f.id === selectedFrameId;
+            ctx.beginPath();
+            ctx.roundRect(badge.x1, pillTop, badge.width, pillH, 4);
+            ctx.fillStyle = fillCol;
+            ctx.fill();
+            ctx.strokeStyle = isSelected ? textPrimary : strokeCol;
+            ctx.lineWidth = isSelected ? 1.8 : 1.25;
+            ctx.stroke();
+
+            ctx.fillStyle = strokeCol;
+            ctx.textAlign = "center";
+            ctx.fillText(f.label, centerX, midY + 3.5);
+            ctx.textAlign = "left";
+            lastBadgeRight = badge.x2;
           }
         }
       }
@@ -1189,7 +1356,33 @@ export function WaveformViewport({
       ctx.fillText("No visible channels match the current filter.", canvasWidth / 2, 80);
       ctx.textAlign = "left";
     }
-  }, [tab, theme, rows, canvasWidth, totalHeight, binsCache, compactRows, selectedFrameId, activeGlitchId, hoverHud, sampleToX, canvasRef]);
+  }, [
+    tab.id,
+    tab.recordedSampleRate,
+    tab.recordedSampleCount,
+    tab.triggerSample,
+    tab.viewport.startSample,
+    tab.viewport.endSample,
+    tab.analyzers,
+    tab.markers,
+    tab.cursorsEnabled,
+    tab.cursorA,
+    tab.cursorB,
+    theme,
+    palette,
+    rows,
+    glitchIndex,
+    analyzerMaxDurations,
+    canvasWidth,
+    totalHeight,
+    binsCache,
+    compactRows,
+    selectedFrameId,
+    activeGlitchId,
+    hoverHud,
+    sampleToX,
+    canvasRef,
+  ]);
 
   // Gutter resize mouse handlers
   useEffect(() => {
@@ -1285,13 +1478,34 @@ export function WaveformViewport({
       }
     }
 
-    // Check if clicking a decoded protocol pill
+    // Check if clicking a decoded protocol pill (including point-event badges S / Sr / P)
     const row = rows.find((r) => localY >= r.y && localY < r.y + r.height);
     if (row && row.kind === "decoder") {
       const sa = xToSample(localX);
-      const hit = row.analyzer.frames.find(
-        (f) => f.row === row.rowIndex && sa >= f.startSample && sa <= f.endSample
+      const maxDur = analyzerMaxDurations.get(row.analyzer.id) ?? 0;
+      const hitTolSa = (12 / Math.max(1, canvasWidth)) * Math.max(1, tab.viewport.endSample - tab.viewport.startSample);
+      const { startIdx, endIdx } = visibleFrameIndexRange(
+        row.analyzer.frames,
+        sa - hitTolSa,
+        sa + hitTolSa,
+        maxDur
       );
+      let pointHit: DecodedFrame | null = null;
+      let spanHit: DecodedFrame | null = null;
+      for (let fi = startIdx; fi < endIdx; fi++) {
+        const f = row.analyzer.frames[fi];
+        if (f.row !== row.rowIndex) continue;
+        if (isPointEventFrame(f)) {
+          const cx = sampleToX((f.startSample + f.endSample) * 0.5);
+          if (Math.abs(localX - cx) <= 11) {
+            pointHit = f;
+            break;
+          }
+        } else if (sa >= f.startSample && sa <= f.endSample) {
+          spanHit = f;
+        }
+      }
+      const hit = pointHit ?? spanHit;
       if (hit) {
         onSelectFrame(hit);
         return;
@@ -1321,6 +1535,7 @@ export function WaveformViewport({
         setHoverHud(null);
         return;
       }
+      setHoverHudPos({ x: hudX, y: hudY });
       setHoverHud({
         channel: pulse.channel,
         channelName: fallbackName || pulse.channelName,
@@ -1366,7 +1581,19 @@ export function WaveformViewport({
         ns -= ne - tab.recordedSampleCount;
         ne = tab.recordedSampleCount;
       }
-      onViewportChange(Math.max(0, ns), Math.min(tab.recordedSampleCount, ne), false);
+      const nextStart = Math.max(0, ns);
+      const nextEnd = Math.min(tab.recordedSampleCount, ne);
+      pendingPanRef.current = { start: nextStart, end: nextEnd };
+      if (panRafRef.current === null) {
+        panRafRef.current = requestAnimationFrame(() => {
+          panRafRef.current = null;
+          const pending = pendingPanRef.current;
+          pendingPanRef.current = null;
+          if (pending) {
+            onViewportChange(pending.start, pending.end, false);
+          }
+        });
+      }
       return;
     }
 
@@ -1399,23 +1626,14 @@ export function WaveformViewport({
     const hudX = Math.min(Math.max(8, canvasWidth - 310), Math.max(10, localX + 14));
     const hudY = row.y >= 32 ? row.y - 28 : row.y + row.height + 6;
 
-    // Zero-IPC fast path while cursor remains inside the same pulse
+    // Zero-IPC, zero-canvas-redraw fast path while cursor remains inside the same pulse
     if (
       hoverHud &&
       hoverHud.channel === row.channel.index &&
       sa >= hoverHud.pulseStart &&
       sa < hoverHud.pulseEnd
     ) {
-      setHoverHud((prev) =>
-        prev
-          ? {
-              ...prev,
-              sample: sa,
-              clientX: hudX,
-              clientY: hudY,
-            }
-          : prev
-      );
+      setHoverHudPos((prev) => (prev.x === hudX && prev.y === hudY ? prev : { x: hudX, y: hudY }));
       return;
     }
 
@@ -1831,7 +2049,7 @@ export function WaveformViewport({
           {hoverHud && (
             <div
               className="hover-pulse-hud"
-              style={{ left: hoverHud.clientX, top: hoverHud.clientY }}
+              style={{ left: hoverHudPos.x, top: hoverHudPos.y }}
             >
               <span style={{ color: "var(--accent)", fontWeight: 600 }}>{hoverHud.channelName}</span>
               <span className={`pulse-level-badge ${hoverHud.level === 1 ? "high" : "low"}`}>

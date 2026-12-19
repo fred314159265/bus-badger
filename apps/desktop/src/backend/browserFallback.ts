@@ -765,6 +765,7 @@ export function runSyntheticNativeDecoder(
 
     for (const ev of events) {
       if (ev.kind === "start") {
+        const isRepeated = inTx;
         inTx = true;
         expectAddr = true;
         bits = [];
@@ -773,10 +774,10 @@ export function runSyntheticNativeDecoder(
           analyzerId,
           protocol: "I2C",
           layer: "ll",
-          startSample: ev.sample - 2,
-          endSample: ev.sample + 6,
-          frameType: "start",
-          label: "S",
+          startSample: Math.max(0, ev.sample),
+          endSample: Math.min(cap.sampleCount, ev.sample + 1),
+          frameType: isRepeated ? "repeated_start" : "start",
+          label: isRepeated ? "Sr" : "S",
           row: 0,
           severity: "normal",
           fields: {},
@@ -789,8 +790,8 @@ export function runSyntheticNativeDecoder(
           analyzerId,
           protocol: "I2C",
           layer: "ll",
-          startSample: ev.sample - 4,
-          endSample: ev.sample + 4,
+          startSample: Math.max(0, ev.sample),
+          endSample: Math.min(cap.sampleCount, ev.sample + 1),
           frameType: "stop",
           label: "P",
           row: 0,

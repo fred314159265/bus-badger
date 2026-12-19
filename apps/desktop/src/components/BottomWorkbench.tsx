@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowUpRight,
@@ -102,16 +102,43 @@ export function BottomWorkbench({
   const [promptMenuOpen, setPromptMenuOpen] = useState(false);
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
   const resizeDragRef = useRef<{ startY: number; startH: number } | null>(null);
+  const framesWrapRef = useRef<HTMLDivElement | null>(null);
+  const [framesScrollTop, setFramesScrollTop] = useState(0);
+  const [framesViewportH, setFramesViewportH] = useState(220);
+
+  const FRAME_ROW_H = 26;
+  const FRAME_OVERSCAN = 12;
+
+  useEffect(() => {
+    const el = framesWrapRef.current;
+    if (!el || activeTab !== "frames") return;
+    const updateH = () => {
+      const h = el.clientHeight || 220;
+      setFramesViewportH((prev) => (prev === h ? prev : h));
+    };
+    updateH();
+    const ro = new ResizeObserver(updateH);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [activeTab, height, dock]);
 
   const allFrames = useMemo(() => {
-    const out: (DecodedFrame & { analyzerName: string })[] = [];
-    for (const a of tab.analyzers) {
-      if (!a.enabled) continue;
-      for (const f of a.frames) {
-        out.push({ ...f, analyzerName: a.name });
+    const enabled = tab.analyzers.filter((a) => a.enabled && a.frames.length > 0);
+    if (enabled.length === 0) return [];
+    const total = enabled.reduce((acc, a) => acc + a.frames.length, 0);
+    const out: (DecodedFrame & { analyzerName: string })[] = new Array(total);
+    let idx = 0;
+    for (const a of enabled) {
+      const aName = a.name;
+      const list = a.frames;
+      for (let i = 0; i < list.length; i++) {
+        out[idx++] = { ...list[i], analyzerName: aName };
       }
     }
-    return out.sort((a, b) => a.startSample - b.startSample);
+    if (enabled.length > 1) {
+      out.sort((a, b) => a.startSample - b.startSample);
+    }
+    return out;
   }, [tab.analyzers]);
 
   const errorCount = useMemo(
@@ -124,25 +151,45 @@ export function BottomWorkbench({
     [frameSearch, regexMode]
   );
 
+  const cursorLo = onlyCursorsRange ? Math.min(tab.cursorA.sample, tab.cursorB.sample) : 0;
+  const cursorHi = onlyCursorsRange ? Math.max(tab.cursorA.sample, tab.cursorB.sample) : 0;
+
   const filteredFrames = useMemo(() => {
-    const lo = Math.min(tab.cursorA.sample, tab.cursorB.sample);
-    const hi = Math.max(tab.cursorA.sample, tab.cursorB.sample);
+    if (
+      protoFilter === "ALL" &&
+      !onlyErrors &&
+      !onlyCursorsRange &&
+      compiledFilter.mode === "empty"
+    ) {
+      return allFrames;
+    }
 
     return allFrames.filter((f) => {
       if (protoFilter !== "ALL" && !f.protocol.toUpperCase().includes(protoFilter)) return false;
       if (onlyErrors && f.severity !== "warning" && f.severity !== "error") return false;
-      if (onlyCursorsRange && (f.endSample < lo || f.startSample > hi)) return false;
+      if (onlyCursorsRange && (f.endSample < cursorLo || f.startSample > cursorHi)) return false;
       if (compiledFilter.mode !== "empty") {
         const hay = `${f.protocol} ${f.analyzerName} ${f.frameType} ${f.label} ${JSON.stringify(f.fields)}`;
         if (!compiledFilter.test(hay)) return false;
       }
       return true;
     });
-  }, [allFrames, protoFilter, onlyErrors, onlyCursorsRange, compiledFilter, tab.cursorA.sample, tab.cursorB.sample]);
+  }, [allFrames, protoFilter, onlyErrors, onlyCursorsRange, compiledFilter, cursorLo, cursorHi]);
 
   const selectedFrame = useMemo(
     () => filteredFrames.find((f) => f.id === selectedFrameId) ?? allFrames.find((f) => f.id === selectedFrameId) ?? filteredFrames[0] ?? null,
     [filteredFrames, allFrames, selectedFrameId]
+  );
+
+  // Virtualized slice of filteredFrames so 50k+ decoded frames mount only ~25 DOM <tr> nodes
+  const virtualStart = Math.max(0, Math.floor(framesScrollTop / FRAME_ROW_H) - FRAME_OVERSCAN);
+  const virtualVisibleCount = Math.ceil(framesViewportH / FRAME_ROW_H) + FRAME_OVERSCAN * 2;
+  const virtualEnd = Math.min(filteredFrames.length, virtualStart + virtualVisibleCount);
+  const virtualTopPad = virtualStart * FRAME_ROW_H;
+  const virtualBottomPad = Math.max(0, (filteredFrames.length - virtualEnd) * FRAME_ROW_H);
+  const visibleFrames = useMemo(
+    () => filteredFrames.slice(virtualStart, virtualEnd),
+    [filteredFrames, virtualStart, virtualEnd]
   );
 
   // UART Terminal bytes
@@ -494,7 +541,11 @@ export function BottomWorkbench({
             </div>
 
             <div className="frames-split">
-              <div className="frames-table-wrap">
+              <div
+                ref={framesWrapRef}
+                className="frames-table-wrap"
+                onScroll={(e) => setFramesScrollTop(e.currentTarget.scrollTop)}
+              >
                 <table className="frames-table">
                   <thead>
                     <tr>
@@ -507,7 +558,12 @@ export function BottomWorkbench({
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredFrames.map((f) => {
+                    {virtualTopPad > 0 && (
+                      <tr aria-hidden="true" style={{ height: virtualTopPad, pointerEvents: "none" }}>
+                        <td colSpan={6} style={{ padding: 0, border: "none" }} />
+                      </tr>
+                    )}
+                    {visibleFrames.map((f) => {
                       const isSel = selectedFrame?.id === f.id;
                       const sevClass =
                         f.severity === "error"
@@ -519,6 +575,7 @@ export function BottomWorkbench({
                         <tr
                           key={f.id}
                           className={`${isSel ? "selected" : ""}${sevClass}`}
+                          style={{ height: FRAME_ROW_H }}
                           onClick={() => onSelectFrame(f)}
                         >
                           <td className="mono" style={{ color: "var(--text-secondary)" }}>
@@ -552,6 +609,11 @@ export function BottomWorkbench({
                         </tr>
                       );
                     })}
+                    {virtualBottomPad > 0 && (
+                      <tr aria-hidden="true" style={{ height: virtualBottomPad, pointerEvents: "none" }}>
+                        <td colSpan={6} style={{ padding: 0, border: "none" }} />
+                      </tr>
+                    )}
                     {filteredFrames.length === 0 && (
                       <tr>
                         <td colSpan={6} style={{ textAlign: "center", padding: 18, color: "var(--text-muted)" }}>

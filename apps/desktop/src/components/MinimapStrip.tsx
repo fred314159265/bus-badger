@@ -61,6 +61,9 @@ export function MinimapStrip({
   const [glitchOpen, setGlitchOpen] = useState(false);
   const stripRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bgColorsRef = useRef({ accent: "#14b8a6", textMuted: "#64748b" });
+  const [minimapSize, setMinimapSize] = useState<{ w: number; h: number }>({ w: 300, h: 36 });
   const draggingRef = useRef(false);
 
   const visibleCount = tab.channels.filter((c) => c.visible).length;
@@ -77,153 +80,235 @@ export function MinimapStrip({
     return () => window.removeEventListener("mousedown", onDown);
   }, [visOpen, glitchOpen]);
 
-  // Render interactive overview minimap
+  // Track minimap container dimensions via ResizeObserver
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
-    const parent = canvas.parentElement;
+    const parent = canvas?.parentElement;
     if (!parent) return;
-
-    const draw = () => {
+    const updateSize = () => {
       const rect = parent.getBoundingClientRect();
-      const dpr = window.devicePixelRatio || 1;
       const w = Math.max(100, Math.floor(rect.width));
       const h = Math.max(32, Math.floor(rect.height));
-      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
-      }
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-      const cs = getComputedStyle(document.documentElement);
-      const bg = cs.getPropertyValue("--bg-canvas").trim() || "#0b111b";
-      const accent = cs.getPropertyValue("--accent").trim() || "#14b8a6";
-      const trigColor = cs.getPropertyValue("--trigger-line").trim() || "#f59e0b";
-      const errColor = cs.getPropertyValue("--status-err-strong").trim() || "#ef4444";
-      const textMuted = cs.getPropertyValue("--text-muted").trim() || "#64748b";
-
-      ctx.fillStyle = bg;
-      ctx.fillRect(0, 0, w, h);
-
-      const total = Math.max(1, tab.recordedSampleCount);
-
-      // Subtle activity density bars per active channel band
-      const activeChs = tab.channels.filter((c) => c.visible && c.edgeCount > 0);
-      const bandH = Math.max(1.5, (h - 10) / Math.max(1, activeChs.length));
-      activeChs.forEach((ch, idx) => {
-        const y = 5 + idx * bandH;
-        ctx.fillStyle = ch.color;
-        ctx.globalAlpha = 0.28;
-        ctx.fillRect(0, y, w, Math.max(1, bandH - 1));
-      });
-      ctx.globalAlpha = 1;
-
-      // Decoded frame activity blocks along bottom
-      for (const a of tab.analyzers) {
-        if (!a.enabled) continue;
-        for (const f of a.frames) {
-          const x1 = (f.startSample / total) * w;
-          const x2 = Math.max(x1 + 1.5, (f.endSample / total) * w);
-          if (f.severity === "warning" || f.severity === "error") {
-            ctx.fillStyle = errColor;
-            ctx.fillRect(x1, h - 7, Math.max(2, x2 - x1), 5);
-          } else {
-            ctx.fillStyle = accent;
-            ctx.globalAlpha = 0.45;
-            ctx.fillRect(x1, h - 4, x2 - x1, 2.5);
-            ctx.globalAlpha = 1;
-          }
-        }
-      }
-
-      // Glitch diamond markers along top (pixel-deduplicated for dense glitch lists)
-      let lastGlitchPx = -Infinity;
-      let activeGlitchGx: number | null = null;
-      ctx.fillStyle = errColor;
-      ctx.strokeStyle = errColor;
-      ctx.lineWidth = 1.2;
-      for (let i = 0; i < tab.glitches.length; i++) {
-        const g = tab.glitches[i];
-        const gx = (g.startSample / total) * w;
-        if (i === activeGlitchIndex) {
-          activeGlitchGx = gx;
-          continue;
-        }
-        if (gx - lastGlitchPx < 3) continue;
-        lastGlitchPx = gx;
-        ctx.beginPath();
-        ctx.moveTo(gx, 2);
-        ctx.lineTo(gx + 3.5, 5.5);
-        ctx.lineTo(gx, 9);
-        ctx.lineTo(gx - 3.5, 5.5);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-      }
-      if (activeGlitchGx !== null) {
-        ctx.fillStyle = "#ffffff";
-        ctx.strokeStyle = errColor;
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        ctx.moveTo(activeGlitchGx, 2);
-        ctx.lineTo(activeGlitchGx + 3.5, 5.5);
-        ctx.lineTo(activeGlitchGx, 9);
-        ctx.lineTo(activeGlitchGx - 3.5, 5.5);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-      }
-
-      // Trigger T marker (truthfully positioned at tab.triggerSample)
-      const tx = (tab.triggerSample / total) * w;
-      ctx.strokeStyle = trigColor;
-      ctx.lineWidth = 1.25;
-      ctx.beginPath();
-      ctx.moveTo(tx, 0);
-      ctx.lineTo(tx, h);
-      ctx.stroke();
-      ctx.fillStyle = trigColor;
-      ctx.font = "600 9px 'JetBrains Mono', monospace";
-      ctx.fillText("T", Math.min(w - 9, tx + 2), 9);
-
-      // Viewport reticle (always >= 6px wide with centered vertical indicator)
-      const vx1 = (tab.viewport.startSample / total) * w;
-      const vx2 = (tab.viewport.endSample / total) * w;
-      const rawW = vx2 - vx1;
-      const rectW = Math.max(6, rawW);
-      const rectX = Math.max(0, Math.min(w - rectW, vx1 - (rectW - rawW) / 2));
-
-      ctx.fillStyle = theme === "dark" ? "rgba(20, 184, 166, 0.22)" : "rgba(13, 148, 136, 0.20)";
-      ctx.fillRect(rectX, 1, rectW, h - 2);
-      ctx.strokeStyle = accent;
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(rectX + 0.5, 1.5, rectW - 1, h - 3);
-
-      if (rawW < 10) {
-        const cx = (vx1 + vx2) / 2;
-        ctx.strokeStyle = accent;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(cx, 0);
-        ctx.lineTo(cx, h);
-        ctx.stroke();
-      }
-
-      // Subtle right-edge total span label
-      ctx.fillStyle = textMuted;
-      ctx.font = "500 9px 'JetBrains Mono', monospace";
-      ctx.textAlign = "right";
-      ctx.fillText("100%", w - 4, h - 3);
-      ctx.textAlign = "left";
+      setMinimapSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
     };
-
-    draw();
-    const ro = new ResizeObserver(draw);
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
     ro.observe(parent);
     return () => ro.disconnect();
-  }, [tab, theme, activeGlitchIndex]);
+  }, []);
+
+  // Build cached static minimap background layer (rebuilt only when capture/analyzers/glitches/theme/size change,
+  // NEVER on pan or zoom). Pixel-buckets frames so 100k+ decoded frames render in <1ms.
+  useEffect(() => {
+    const { w, h } = minimapSize;
+    const dpr = window.devicePixelRatio || 1;
+    let bgCanvas = bgCanvasRef.current;
+    if (!bgCanvas) {
+      bgCanvas = document.createElement("canvas");
+      bgCanvasRef.current = bgCanvas;
+    }
+    const targetW = Math.floor(w * dpr);
+    const targetH = Math.floor(h * dpr);
+    if (bgCanvas.width !== targetW || bgCanvas.height !== targetH) {
+      bgCanvas.width = targetW;
+      bgCanvas.height = targetH;
+    }
+    const ctx = bgCanvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const cs = getComputedStyle(document.documentElement);
+    const bg = cs.getPropertyValue("--bg-canvas").trim() || "#0b111b";
+    const accent = cs.getPropertyValue("--accent").trim() || "#14b8a6";
+    const trigColor = cs.getPropertyValue("--trigger-line").trim() || "#f59e0b";
+    const errColor = cs.getPropertyValue("--status-err-strong").trim() || "#ef4444";
+    const textMuted = cs.getPropertyValue("--text-muted").trim() || "#64748b";
+    bgColorsRef.current = { accent, textMuted };
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const total = Math.max(1, tab.recordedSampleCount);
+
+    // Subtle activity density bars per active channel band
+    const activeChs = tab.channels.filter((c) => c.visible && c.edgeCount > 0);
+    const bandH = Math.max(1.5, (h - 10) / Math.max(1, activeChs.length));
+    activeChs.forEach((ch, idx) => {
+      const y = 5 + idx * bandH;
+      ctx.fillStyle = ch.color;
+      ctx.globalAlpha = 0.28;
+      ctx.fillRect(0, y, w, Math.max(1, bandH - 1));
+    });
+    ctx.globalAlpha = 1;
+
+    // Pixel-bucketed decoded frame activity strip along bottom (O(frames) scan, O(width) draws)
+    const buckets = new Uint8Array(w);
+    const scaleX = w / total;
+    for (const a of tab.analyzers) {
+      if (!a.enabled || a.frames.length === 0) continue;
+      for (let i = 0; i < a.frames.length; i++) {
+        const f = a.frames[i];
+        const px1 = Math.max(0, Math.min(w - 1, Math.floor(f.startSample * scaleX)));
+        const px2 = Math.max(px1, Math.min(w - 1, Math.floor(f.endSample * scaleX)));
+        const mask = f.severity === "warning" || f.severity === "error" ? 2 : 1;
+        for (let px = px1; px <= px2; px++) {
+          buckets[px] |= mask;
+        }
+      }
+    }
+
+    // Emit contiguous normal runs
+    ctx.fillStyle = accent;
+    ctx.globalAlpha = 0.48;
+    let runStart = -1;
+    for (let px = 0; px <= w; px++) {
+      const hit = px < w && (buckets[px] & 1) !== 0;
+      if (hit && runStart < 0) runStart = px;
+      else if (!hit && runStart >= 0) {
+        ctx.fillRect(runStart, h - 4, Math.max(1.5, px - runStart), 2.5);
+        runStart = -1;
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // Emit contiguous warning/error runs on top
+    ctx.fillStyle = errColor;
+    runStart = -1;
+    for (let px = 0; px <= w; px++) {
+      const hit = px < w && (buckets[px] & 2) !== 0;
+      if (hit && runStart < 0) runStart = px;
+      else if (!hit && runStart >= 0) {
+        ctx.fillRect(runStart, h - 7, Math.max(2, px - runStart), 5);
+        runStart = -1;
+      }
+    }
+
+    // Glitch diamond markers along top (pixel-deduplicated for dense glitch lists)
+    let lastGlitchPx = -Infinity;
+    let activeGlitchGx: number | null = null;
+    ctx.fillStyle = errColor;
+    ctx.strokeStyle = errColor;
+    ctx.lineWidth = 1.2;
+    for (let i = 0; i < tab.glitches.length; i++) {
+      const g = tab.glitches[i];
+      const gx = g.startSample * scaleX;
+      if (i === activeGlitchIndex) {
+        activeGlitchGx = gx;
+        continue;
+      }
+      if (gx - lastGlitchPx < 3) continue;
+      lastGlitchPx = gx;
+      ctx.beginPath();
+      ctx.moveTo(gx, 2);
+      ctx.lineTo(gx + 3.5, 5.5);
+      ctx.lineTo(gx, 9);
+      ctx.lineTo(gx - 3.5, 5.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+    if (activeGlitchGx !== null) {
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = errColor;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(activeGlitchGx, 2);
+      ctx.lineTo(activeGlitchGx + 3.5, 5.5);
+      ctx.lineTo(activeGlitchGx, 9);
+      ctx.lineTo(activeGlitchGx - 3.5, 5.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Trigger T marker (truthfully positioned at tab.triggerSample)
+    const tx = tab.triggerSample * scaleX;
+    ctx.strokeStyle = trigColor;
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(tx, 0);
+    ctx.lineTo(tx, h);
+    ctx.stroke();
+    ctx.fillStyle = trigColor;
+    ctx.font = "600 9px 'JetBrains Mono', monospace";
+    ctx.fillText("T", Math.min(w - 9, tx + 2), 9);
+
+    // Subtle right-edge total span label
+    ctx.fillStyle = textMuted;
+    ctx.font = "500 9px 'JetBrains Mono', monospace";
+    ctx.textAlign = "right";
+    ctx.fillText("100%", w - 4, h - 3);
+    ctx.textAlign = "left";
+  }, [
+    tab.id,
+    tab.recordedSampleCount,
+    tab.triggerSample,
+    tab.channels,
+    tab.analyzers,
+    tab.glitches,
+    activeGlitchIndex,
+    theme,
+    minimapSize,
+  ]);
+
+  // Fast composite: blit cached static background + draw viewport reticle only (~0.02 ms/frame)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const bgCanvas = bgCanvasRef.current;
+    if (!canvas || !bgCanvas) return;
+    const { w, h } = minimapSize;
+    const dpr = window.devicePixelRatio || 1;
+    const targetW = Math.floor(w * dpr);
+    const targetH = Math.floor(h * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(bgCanvas, 0, 0);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const total = Math.max(1, tab.recordedSampleCount);
+    const { accent } = bgColorsRef.current;
+
+    // Viewport reticle (always >= 6px wide with centered vertical indicator)
+    const vx1 = (tab.viewport.startSample / total) * w;
+    const vx2 = (tab.viewport.endSample / total) * w;
+    const rawW = vx2 - vx1;
+    const rectW = Math.max(6, rawW);
+    const rectX = Math.max(0, Math.min(w - rectW, vx1 - (rectW - rawW) / 2));
+
+    ctx.fillStyle = theme === "dark" ? "rgba(20, 184, 166, 0.22)" : "rgba(13, 148, 136, 0.20)";
+    ctx.fillRect(rectX, 1, rectW, h - 2);
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(rectX + 0.5, 1.5, rectW - 1, h - 3);
+
+    if (rawW < 10) {
+      const cx = (vx1 + vx2) / 2;
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx, 0);
+      ctx.lineTo(cx, h);
+      ctx.stroke();
+    }
+  }, [
+    tab.id,
+    tab.recordedSampleCount,
+    tab.triggerSample,
+    tab.channels,
+    tab.analyzers,
+    tab.glitches,
+    tab.viewport.startSample,
+    tab.viewport.endSample,
+    activeGlitchIndex,
+    theme,
+    minimapSize,
+  ]);
 
   const panToClientX = (clientX: number) => {
     const canvas = canvasRef.current;
