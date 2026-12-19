@@ -1,3 +1,10 @@
+export interface SrLoadProgress {
+  phase: "opening" | "reading" | "decompressing" | "indexing" | "done";
+  chunksDone: number;
+  chunksTotal: number;
+  percent: number;
+}
+
 export interface ParsedSrArchive {
   sampleRate: number;
   sampleCount: number;
@@ -127,7 +134,10 @@ async function readZipEntryBytes(bytes: Uint8Array, ref: ZipEntryRef): Promise<U
  * extracts any embedded `bus-badger-session.json` sidecar, and streams chunks one at a time
  * with a constant-32-sample fast path to keep memory and CPU low on huge captures.
  */
-export async function parseSrArchiveBytes(bytes: Uint8Array): Promise<ParsedSrArchive> {
+export async function parseSrArchiveBytes(
+  bytes: Uint8Array,
+  onProgress?: (progress: SrLoadProgress) => void
+): Promise<ParsedSrArchive> {
   const index = indexZipCentralDirectory(bytes);
   const metaRef = index.get("metadata");
   if (!metaRef) {
@@ -201,6 +211,13 @@ export async function parseSrArchiveBytes(bytes: Uint8Array): Promise<ParsedSrAr
   }
   chunkRefs.sort((a, b) => a.order - b.order);
 
+  onProgress?.({
+    phase: "reading",
+    chunksDone: 0,
+    chunksTotal: chunkRefs.length,
+    percent: 2,
+  });
+
   let totalUncompBytes = 0;
   for (const c of chunkRefs) totalUncompBytes += c.ref.uncompSize;
   const estimatedSamples = Math.floor(totalUncompBytes / resolvedUnitsize);
@@ -223,6 +240,7 @@ export async function parseSrArchiveBytes(bytes: Uint8Array): Promise<ParsedSrAr
   };
 
   let sampleIdx = 0;
+  let lastPct = 2;
   for (let cIdx = 0; cIdx < chunkRefs.length; cIdx++) {
     const data = await readZipEntryBytes(bytes, chunkRefs[cIdx].ref);
     const chunkSamples = Math.floor(data.byteLength / resolvedUnitsize);
@@ -341,6 +359,18 @@ export async function parseSrArchiveBytes(bytes: Uint8Array): Promise<ParsedSrAr
         }
         sampleIdx++;
       }
+    }
+
+    const chunksDone = cIdx + 1;
+    const pct = Math.min(80, 2 + Math.floor((chunksDone * 78) / Math.max(1, chunkRefs.length)));
+    if (pct > lastPct || chunksDone === 1 || chunksDone === chunkRefs.length) {
+      lastPct = pct;
+      onProgress?.({
+        phase: "decompressing",
+        chunksDone,
+        chunksTotal: chunkRefs.length,
+        percent: pct,
+      });
     }
 
     // Yield periodically so the browser event loop stays responsive on huge captures

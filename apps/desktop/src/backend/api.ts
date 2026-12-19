@@ -270,9 +270,50 @@ export async function loadSrFile(
   };
 }
 
+export interface SrLoadProgressEvent {
+  sessionId: string;
+  phase: "opening" | "reading" | "decompressing" | "indexing" | "done";
+  chunksDone: number;
+  chunksTotal: number;
+  percent: number;
+}
+
+export async function onSrLoadProgress(
+  handler: (event: SrLoadProgressEvent) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisten = await listen<{
+    session_id: string;
+    phase: string;
+    chunks_done: number;
+    chunks_total: number;
+    percent: number;
+  }>("sr-load-progress", (ev) => {
+    const p = ev.payload;
+    const phase =
+      p.phase === "reading" ||
+      p.phase === "decompressing" ||
+      p.phase === "indexing" ||
+      p.phase === "done"
+        ? p.phase
+        : "opening";
+    handler({
+      sessionId: p.session_id,
+      phase,
+      chunksDone: p.chunks_done,
+      chunksTotal: p.chunks_total,
+      percent: p.percent,
+    });
+  });
+  return unlisten;
+}
+
 export async function loadSrBytes(
   sessionId: string,
-  bytes: Uint8Array
+  bytes: Uint8Array,
+  onProgress?: (event: SrLoadProgressEvent) => void
 ): Promise<CaptureSummaryResult & { sessionJson?: string | null }> {
   if (isTauriRuntime()) {
     const info = await invoke<{
@@ -309,7 +350,15 @@ export async function loadSrBytes(
     };
   }
 
-  const { capture, sessionJson } = await loadSyntheticSrBytes(sessionId, bytes);
+  const { capture, sessionJson } = await loadSyntheticSrBytes(sessionId, bytes, (p) => {
+    onProgress?.({
+      sessionId,
+      phase: p.phase,
+      chunksDone: p.chunksDone,
+      chunksTotal: p.chunksTotal,
+      percent: p.percent,
+    });
+  });
   return {
     sessionId: capture.sessionId,
     sampleRate: capture.sampleRate,

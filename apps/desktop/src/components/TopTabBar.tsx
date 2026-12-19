@@ -60,73 +60,80 @@ export function TopTabBar({
         <span className="brand-name">Bus Badger</span>
       </div>
 
-      <div className="tab-strip" role="tablist" aria-label="Capture sessions">
-        {tabs.map((tab) => {
-          const isActive = tab.id === activeTabId;
-          const SourceIcon =
-            tab.kind === "live" ? Usb : tab.kind === "file" ? FileText : Activity;
-          return (
-            <div
-              key={tab.id}
-              role="tab"
-              aria-selected={isActive}
-              tabIndex={0}
-              className={`doc-tab${isActive ? " active" : ""}${tab.dirty ? " dirty" : ""}`}
-              onClick={() => onSelectTab(tab.id)}
-              onMouseDown={(e) => {
-                if (e.button === 1) {
-                  // Prevent Windows/Chromium middle-click autoscroll icon
-                  e.preventDefault();
-                }
-              }}
-              onAuxClick={(e) => {
-                if (e.button === 1) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onCloseTab(tab.id);
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  onSelectTab(tab.id);
-                }
-              }}
-              title={
-                tab.kind === "file"
-                  ? `${tab.title}${tab.dirty ? " (unsaved annotations)" : ""} — middle-click to close`
-                  : `${tab.title} — Live hardware session — middle-click to close`
-              }
-            >
-              <span className={`tab-source-icon${tab.kind === "live" ? " live" : ""}`}>
-                <SourceIcon size={13} strokeWidth={2} />
-              </span>
-              <span>{tab.title}</span>
-              <button
-                type="button"
-                className="tab-close-slot"
-                aria-label={`Close ${tab.title}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onCloseTab(tab.id);
+      <div className="tab-strip-wrap">
+        <div className="tab-strip" role="tablist" aria-label="Capture sessions">
+          {tabs.map((tab) => {
+            const isActive = tab.id === activeTabId;
+            const SourceIcon =
+              tab.kind === "live" ? Usb : tab.kind === "file" ? FileText : Activity;
+            return (
+              <div
+                key={tab.id}
+                role="tab"
+                aria-selected={isActive}
+                tabIndex={0}
+                className={`doc-tab${isActive ? " active" : ""}${tab.dirty ? " dirty" : ""}`}
+                onClick={() => onSelectTab(tab.id)}
+                onMouseDown={(e) => {
+                  if (e.button === 1) {
+                    // Prevent Windows/Chromium middle-click autoscroll icon
+                    e.preventDefault();
+                  }
                 }}
+                onAuxClick={(e) => {
+                  if (e.button === 1) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onCloseTab(tab.id);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onSelectTab(tab.id);
+                  }
+                }}
+                title={
+                  tab.kind === "file"
+                    ? `${tab.title}${tab.dirty ? " (unsaved annotations)" : ""} — middle-click to close`
+                    : `${tab.title} — Live hardware session — middle-click to close`
+                }
               >
-                {tab.dirty && <span className="tab-dirty-dot" aria-label="Unsaved changes" />}
-                <span className={`tab-close-x${tab.dirty ? "" : " clean"}`}>
-                  <X size={12} />
+                <span className={`tab-source-icon${tab.kind === "live" ? " live" : ""}`}>
+                  <SourceIcon size={13} strokeWidth={2} />
                 </span>
-              </button>
-            </div>
-          );
-        })}
+                <span>{tab.title}</span>
+                <button
+                  type="button"
+                  className="tab-close-slot"
+                  aria-label={`Close ${tab.title}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCloseTab(tab.id);
+                  }}
+                >
+                  {tab.dirty && <span className="tab-dirty-dot" aria-label="Unsaved changes" />}
+                  <span className={`tab-close-x${tab.dirty ? "" : " clean"}`}>
+                    <X size={12} />
+                  </span>
+                </button>
+              </div>
+            );
+          })}
+        </div>
 
-        <div className="popover-anchor" ref={plusRef} style={{ alignItems: "center", marginLeft: 2 }}>
+        <div
+          className="popover-anchor"
+          ref={plusRef}
+          style={{ alignItems: "center", marginLeft: 2, flexShrink: 0 }}
+        >
           <button
             type="button"
             className="btn-chip ghost"
             style={{ height: 24, padding: "0 6px" }}
             aria-label="New tab or open capture"
             aria-expanded={plusOpen}
+            title="New capture session or open .sr file"
             onClick={() => setPlusOpen((v) => !v)}
           >
             <Plus size={13} />

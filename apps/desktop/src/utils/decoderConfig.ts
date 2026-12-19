@@ -1,0 +1,352 @@
+import type { AnalyzerInstance, ChannelConfig } from "../types/studio";
+
+export type NativeDecoderId = "i2c" | "uart" | "spi" | "can" | "onewire";
+
+export interface DecoderChannelSlot {
+  id: string;
+  label: string;
+  required: boolean;
+  nameHint: RegExp;
+}
+
+export interface DecoderOptionChoice {
+  label: string;
+  value: string | number | boolean;
+}
+
+export interface DecoderOptionField {
+  id: string;
+  label: string;
+  kind: "select" | "number" | "boolean";
+  defaultValue: string | number | boolean;
+  choices?: DecoderOptionChoice[];
+  min?: number;
+  max?: number;
+  step?: number;
+}
+
+export interface NativeDecoderSchema {
+  id: NativeDecoderId;
+  label: string;
+  channels: DecoderChannelSlot[];
+  options: DecoderOptionField[];
+  swappablePair?: [string, string];
+}
+
+export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema> = {
+  i2c: {
+    id: "i2c",
+    label: "I2C",
+    channels: [
+      { id: "scl", label: "SCL (Clock)", required: true, nameHint: /(?:^|[\s_\-.])scl(?:$|[\s_\-.0-9])|i2c.*clk/i },
+      { id: "sda", label: "SDA (Data)", required: true, nameHint: /(?:^|[\s_\-.])sda(?:$|[\s_\-.0-9])|i2c.*dat/i },
+    ],
+    options: [],
+    swappablePair: ["scl", "sda"],
+  },
+  uart: {
+    id: "uart",
+    label: "UART",
+    channels: [
+      { id: "rx", label: "RX / Data", required: true, nameHint: /uart|(?:^|[\s_\-.])(rx|tx)(?:$|[\s_\-.0-9])|serial/i },
+    ],
+    options: [
+      {
+        id: "baud",
+        label: "Baud Rate",
+        kind: "number",
+        defaultValue: 115200,
+        min: 300,
+        max: 12_000_000,
+        step: 100,
+        choices: [
+          { label: "9600", value: 9600 },
+          { label: "19200", value: 19200 },
+          { label: "38400", value: 38400 },
+          { label: "57600", value: 57600 },
+          { label: "115200", value: 115200 },
+          { label: "230400", value: 230400 },
+          { label: "460800", value: 460800 },
+          { label: "921600", value: 921600 },
+          { label: "1000000", value: 1_000_000 },
+        ],
+      },
+      {
+        id: "data_bits",
+        label: "Data Bits",
+        kind: "select",
+        defaultValue: 8,
+        choices: [
+          { label: "5", value: 5 },
+          { label: "6", value: 6 },
+          { label: "7", value: 7 },
+          { label: "8", value: 8 },
+          { label: "9", value: 9 },
+        ],
+      },
+      {
+        id: "parity",
+        label: "Parity",
+        kind: "select",
+        defaultValue: "none",
+        choices: [
+          { label: "None", value: "none" },
+          { label: "Even", value: "even" },
+          { label: "Odd", value: "odd" },
+        ],
+      },
+      {
+        id: "stop_bits",
+        label: "Stop Bits",
+        kind: "select",
+        defaultValue: 1,
+        choices: [
+          { label: "1", value: 1 },
+          { label: "2", value: 2 },
+        ],
+      },
+      {
+        id: "bit_order",
+        label: "Bit Order",
+        kind: "select",
+        defaultValue: "lsb",
+        choices: [
+          { label: "LSB first", value: "lsb" },
+          { label: "MSB first", value: "msb" },
+        ],
+      },
+      {
+        id: "invert",
+        label: "Invert Polarity",
+        kind: "boolean",
+        defaultValue: false,
+      },
+    ],
+  },
+  spi: {
+    id: "spi",
+    label: "SPI",
+    channels: [
+      { id: "clk", label: "CLK (Clock)", required: true, nameHint: /spi.*clk|(?:^|[\s_\-.])(sck|clk)(?:$|[\s_\-.0-9])/i },
+      { id: "mosi", label: "MOSI", required: false, nameHint: /mosi|sdo|copi/i },
+      { id: "miso", label: "MISO", required: false, nameHint: /miso|sdi|cipo/i },
+      { id: "cs", label: "CS (Chip Select)", required: false, nameHint: /(?:^|[\s_\-.])(cs|ss|nsel)(?:$|[\s_\-.0-9])|cs_?n/i },
+    ],
+    options: [
+      {
+        id: "cpol",
+        label: "CPOL",
+        kind: "select",
+        defaultValue: 0,
+        choices: [
+          { label: "0 (Idle Low)", value: 0 },
+          { label: "1 (Idle High)", value: 1 },
+        ],
+      },
+      {
+        id: "cpha",
+        label: "CPHA",
+        kind: "select",
+        defaultValue: 0,
+        choices: [
+          { label: "0 (Leading Edge)", value: 0 },
+          { label: "1 (Trailing Edge)", value: 1 },
+        ],
+      },
+      {
+        id: "word_size",
+        label: "Word Size",
+        kind: "select",
+        defaultValue: 8,
+        choices: [
+          { label: "8-bit", value: 8 },
+          { label: "16-bit", value: 16 },
+          { label: "24-bit", value: 24 },
+          { label: "32-bit", value: 32 },
+        ],
+      },
+      {
+        id: "bit_order",
+        label: "Bit Order",
+        kind: "select",
+        defaultValue: "msb",
+        choices: [
+          { label: "MSB first", value: "msb" },
+          { label: "LSB first", value: "lsb" },
+        ],
+      },
+      {
+        id: "cs_active_low",
+        label: "CS Active Low",
+        kind: "boolean",
+        defaultValue: true,
+      },
+    ],
+  },
+  can: {
+    id: "can",
+    label: "CAN",
+    channels: [
+      { id: "rx", label: "CAN RX", required: true, nameHint: /can|(?:^|[\s_\-.])rx(?:$|[\s_\-.0-9])/i },
+    ],
+    options: [
+      {
+        id: "bitrate",
+        label: "Bitrate (bps)",
+        kind: "number",
+        defaultValue: 500_000,
+        min: 10_000,
+        max: 2_000_000,
+        step: 1000,
+        choices: [
+          { label: "125 kbps", value: 125_000 },
+          { label: "250 kbps", value: 250_000 },
+          { label: "500 kbps", value: 500_000 },
+          { label: "1 Mbps", value: 1_000_000 },
+        ],
+      },
+      {
+        id: "sample_point",
+        label: "Sample Point",
+        kind: "select",
+        defaultValue: 75.0,
+        choices: [
+          { label: "62.5%", value: 62.5 },
+          { label: "75.0%", value: 75.0 },
+          { label: "80.0%", value: 80.0 },
+          { label: "87.5%", value: 87.5 },
+        ],
+      },
+      {
+        id: "invert",
+        label: "Invert Polarity",
+        kind: "boolean",
+        defaultValue: false,
+      },
+    ],
+  },
+  onewire: {
+    id: "onewire",
+    label: "1-Wire",
+    channels: [
+      { id: "owr", label: "DQ (Data)", required: true, nameHint: /1w|ow|onewire|(?:^|[\s_\-.])dq(?:$|[\s_\-.0-9])/i },
+    ],
+    options: [
+      {
+        id: "speed",
+        label: "Bus Speed",
+        kind: "select",
+        defaultValue: "standard",
+        choices: [
+          { label: "Standard", value: "standard" },
+          { label: "Overdrive", value: "overdrive" },
+        ],
+      },
+    ],
+  },
+};
+
+export function getNativeDecoderSchema(decoderId: string): NativeDecoderSchema | null {
+  if (decoderId in NATIVE_DECODER_SCHEMAS) {
+    return NATIVE_DECODER_SCHEMAS[decoderId as NativeDecoderId];
+  }
+  return null;
+}
+
+/**
+ * Pick smart default channel assignments when adding a native protocol decoder:
+ * 1. Match explicit channel names (`SCL`, `SDA`, `SPI_CLK`, `UART_RX`, ...).
+ * 2. Otherwise prefer active channels (`edgeCount > 0`) in ascending index order
+ *    (so adding I2C on an archive with only D0/D1 active immediately picks D0 & D1).
+ * 3. Fall back to remaining channels clamped to the capture's channel count.
+ */
+export function pickDefaultDecoderChannels(
+  decoderId: NativeDecoderId,
+  channels: ChannelConfig[]
+): Record<string, number> {
+  const schema = NATIVE_DECODER_SCHEMAS[decoderId];
+  if (channels.length === 0) return {};
+
+  const used = new Set<number>();
+  const result: Record<string, number> = {};
+
+  // Pass 1: name-hint matches
+  for (const slot of schema.channels) {
+    const match = channels.find(
+      (c) => !used.has(c.index) && slot.nameHint.test(c.name)
+    );
+    if (match) {
+      result[slot.id] = match.index;
+      used.add(match.index);
+    }
+  }
+
+  // Build fallback pool: active (toggling) channels first, then remaining channels
+  const activePool = channels
+    .filter((c) => !used.has(c.index) && c.edgeCount > 0)
+    .map((c) => c.index);
+  const idlePool = channels
+    .filter((c) => !used.has(c.index) && c.edgeCount === 0)
+    .map((c) => c.index);
+  const pool = [...activePool, ...idlePool];
+
+  for (const slot of schema.channels) {
+    if (result[slot.id] !== undefined) continue;
+    // For SPI, ensure at least MOSI is assigned if neither MOSI nor MISO matched
+    const mustAssign =
+      slot.required ||
+      (decoderId === "spi" &&
+        slot.id === "mosi" &&
+        result.mosi === undefined &&
+        result.miso === undefined);
+    if (!mustAssign && activePool.length === 0 && pool.length === 0) continue;
+    const next = pool.shift();
+    if (next !== undefined) {
+      result[slot.id] = next;
+      used.add(next);
+    } else if (mustAssign) {
+      result[slot.id] = channels[0].index;
+    }
+  }
+
+  return result;
+}
+
+export function getDefaultDecoderOptions(decoderId: NativeDecoderId): Record<string, unknown> {
+  const schema = NATIVE_DECODER_SCHEMAS[decoderId];
+  const opts: Record<string, unknown> = {};
+  for (const field of schema.options) {
+    opts[field.id] = field.defaultValue;
+  }
+  return opts;
+}
+
+export function formatAnalyzerChannelSummary(
+  analyzer: AnalyzerInstance,
+  channels: ChannelConfig[]
+): string {
+  const schema = getNativeDecoderSchema(analyzer.decoderId);
+  const entries = schema
+    ? schema.channels
+        .filter((slot) => analyzer.channels[slot.id] !== undefined)
+        .map((slot) => {
+          const idx = analyzer.channels[slot.id];
+          const ch = channels.find((c) => c.index === idx);
+          const chLabel = ch && ch.name !== `D${idx}` ? `D${idx}(${ch.name})` : `D${idx}`;
+          return `${slot.id.toUpperCase()}:${chLabel}`;
+        })
+    : Object.entries(analyzer.channels).map(([k, idx]) => `${k.toUpperCase()}:D${idx}`);
+  return entries.join(" · ");
+}
+
+export function normalizeNativeOptions(
+  decoderId: string,
+  options: Record<string, unknown>
+): Record<string, unknown> {
+  const out = { ...options };
+  if (decoderId === "uart" && out.baud === undefined && out.baud_rate !== undefined) {
+    out.baud = out.baud_rate;
+    delete out.baud_rate;
+  }
+  return out;
+}

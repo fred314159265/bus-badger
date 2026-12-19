@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
+  ArrowLeftRight,
   Bot,
   ChevronDown,
   Code2,
@@ -12,6 +13,7 @@ import {
   Ruler,
   Settings,
   ShieldAlert,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   X,
@@ -30,6 +32,10 @@ import {
   type McpActivityEntry,
   type ThemeMode,
 } from "../types/studio";
+import {
+  formatAnalyzerChannelSummary,
+  getNativeDecoderSchema,
+} from "../utils/decoderConfig";
 
 interface RightInspectorProps {
   tab: CaptureTab;
@@ -42,11 +48,17 @@ interface RightInspectorProps {
   availableDevices: BackendDeviceInfo[];
   compactRows: boolean;
   autoRunJs: boolean;
+  newlyAddedAnalyzerId?: string | null;
+  decodingAnalyzerId?: string | null;
   onSelectPanel: (panel: InspectorTab) => void;
   onSelectDevice: (device: BackendDeviceInfo) => void;
   onRescanDevices: () => void;
   onToggleAnalyzerEnabled: (id: string) => void;
-  onCycleAnalyzerOption: (id: string) => void;
+  onUpdateAnalyzerConfig: (
+    id: string,
+    channels: Record<string, number>,
+    options: Record<string, unknown>
+  ) => void;
   onAddAnalyzer: (kind: "uart" | "spi" | "i2c" | "can" | "onewire" | "js_hla" | "js_protocol") => void;
   onDeleteAnalyzer: (id: string) => void;
   onEditJsAnalyzer: (id: string) => void;
@@ -65,8 +77,11 @@ interface RightInspectorProps {
 
 function getInlineOptionSummary(a: AnalyzerInstance): string {
   if (a.decoderId === "uart") {
-    const baud = a.options.baud_rate ?? 115200;
-    return `${baud} 8N1`;
+    const baud = a.options.baud ?? a.options.baud_rate ?? 115200;
+    const db = a.options.data_bits ?? 8;
+    const par = String(a.options.parity ?? "none")[0]?.toUpperCase() ?? "N";
+    const sb = a.options.stop_bits ?? 1;
+    return `${baud} ${db}${par}${sb}`;
   }
   if (a.decoderId === "spi") {
     const cpol = Number(a.options.cpol ?? 0);
@@ -75,7 +90,7 @@ function getInlineOptionSummary(a: AnalyzerInstance): string {
     return `Mode ${mode}`;
   }
   if (a.decoderId === "i2c") {
-    return "7-bit Addr";
+    return "Pins";
   }
   if (a.decoderId === "can") {
     const bitrate = Number(a.options.bitrate ?? 500_000);
@@ -85,6 +100,13 @@ function getInlineOptionSummary(a: AnalyzerInstance): string {
     return a.options.speed === "overdrive" ? "Overdrive" : "Standard";
   }
   return a.kind === "js_hla" ? "JS HLA" : "JS Proto";
+}
+
+function formatEdgeBadge(edgeCount: number): string {
+  if (edgeCount === 0) return "idle";
+  if (edgeCount >= 1_000_000) return `${(edgeCount / 1_000_000).toFixed(1)}M edges`;
+  if (edgeCount >= 1_000) return `${(edgeCount / 1_000).toFixed(1)}k edges`;
+  return `${edgeCount} edges`;
 }
 
 export function RightInspector({
@@ -98,11 +120,13 @@ export function RightInspector({
   availableDevices,
   compactRows,
   autoRunJs,
+  newlyAddedAnalyzerId,
+  decodingAnalyzerId,
   onSelectPanel,
   onSelectDevice,
   onRescanDevices,
   onToggleAnalyzerEnabled,
-  onCycleAnalyzerOption,
+  onUpdateAnalyzerConfig,
   onAddAnalyzer,
   onDeleteAnalyzer,
   onEditJsAnalyzer,
@@ -119,6 +143,17 @@ export function RightInspector({
   onNotify,
 }: RightInspectorProps) {
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [expandedConfigs, setExpandedConfigs] = useState<Record<string, boolean>>({});
+
+  // Auto-expand the inline pin/option configuration drawer whenever the user adds an analyzer
+  useEffect(() => {
+    if (!newlyAddedAnalyzerId) return;
+    setExpandedConfigs((prev) => ({ ...prev, [newlyAddedAnalyzerId]: true }));
+  }, [newlyAddedAnalyzerId]);
+
+  const toggleConfigExpanded = (id: string) => {
+    setExpandedConfigs((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
 
   const hasAnalyzerError = tab.analyzers.some(
     (a) => a.diagnostic !== null && a.diagnostic !== undefined
@@ -298,14 +333,38 @@ export function RightInspector({
                   )}
                 </div>
 
+                {rootAnalyzers.length === 0 && (
+                  <div
+                    className="analyzer-item"
+                    style={{
+                      fontSize: 11.5,
+                      color: "var(--text-muted)",
+                      lineHeight: 1.5,
+                      textAlign: "center",
+                      padding: "12px 10px",
+                    }}
+                  >
+                    No protocol decoders active on this capture. Click{" "}
+                    <strong style={{ color: "var(--text-primary)" }}>Add Analyzer</strong> above to
+                    decode I2C, SPI, UART, CAN, 1-Wire, or a custom JS decoder.
+                  </div>
+                )}
+
                 {rootAnalyzers.map((a) => {
                   const children = tab.analyzers.filter((c) => c.parentId === a.id);
+                  const schema = a.kind === "native" ? getNativeDecoderSchema(a.decoderId) : null;
+                  const isExpanded = Boolean(expandedConfigs[a.id]);
+                  const isDecoding = decodingAnalyzerId === a.id;
+                  const pinSummary = formatAnalyzerChannelSummary(a, tab.channels);
+
                   return (
                     <div key={a.id} className="analyzer-item">
                       <div className="analyzer-row">
-                        <div style={{ minWidth: 0 }}>
+                        <div style={{ minWidth: 0, flex: 1 }}>
                           <div style={{ fontWeight: 600, fontSize: 12, display: "flex", alignItems: "center", gap: 5 }}>
-                            <span>{a.name}</span>
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {a.name}
+                            </span>
                             {a.kind !== "native" && (
                               <span
                                 className="mono"
@@ -322,19 +381,39 @@ export function RightInspector({
                             )}
                           </div>
                           <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                            {a.frames.length} frames · {a.elapsedMs ?? 0.4} ms
+                            {isDecoding
+                              ? "Decoding…"
+                              : `${a.frames.length.toLocaleString()} frames · ${a.elapsedMs ?? 0.4} ms`}
                           </div>
+                          {pinSummary && (
+                            <div
+                              className="mono"
+                              style={{
+                                fontSize: 10,
+                                color: "var(--text-secondary)",
+                                marginTop: 1,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                              title={pinSummary}
+                            >
+                              {pinSummary}
+                            </div>
+                          )}
                         </div>
 
-                        <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                          {a.kind === "native" ? (
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                          {a.kind === "native" && schema ? (
                             <button
                               type="button"
-                              className="config-inline-chip"
-                              onClick={() => onCycleAnalyzerOption(a.id)}
-                              title="Click to cycle decoder preset"
+                              className={`config-inline-chip${isExpanded ? " active" : ""}`}
+                              onClick={() => toggleConfigExpanded(a.id)}
+                              aria-expanded={isExpanded}
+                              title="Configure pins and decoder options"
                             >
-                              {getInlineOptionSummary(a)}
+                              <SlidersHorizontal size={10} />
+                              <span>{getInlineOptionSummary(a)}</span>
                             </button>
                           ) : (
                             <button
@@ -356,8 +435,210 @@ export function RightInspector({
                           >
                             <span className="toggle-thumb" />
                           </button>
+
+                          <button
+                            type="button"
+                            className="btn-icon ghost"
+                            style={{ width: 20, height: 20 }}
+                            onClick={() => onDeleteAnalyzer(a.id)}
+                            title={`Remove ${a.name}`}
+                            aria-label={`Remove ${a.name}`}
+                          >
+                            <Trash2 size={11} />
+                          </button>
                         </div>
                       </div>
+
+                      {/* Expandable Native Decoder Pin & Option Configuration */}
+                      {schema && isExpanded && (
+                        <div className="analyzer-config-panel">
+                          <div className="analyzer-config-header">
+                            <span>CHANNEL MAPPING</span>
+                            {schema.swappablePair && (
+                              <button
+                                type="button"
+                                className="config-inline-chip"
+                                style={{ height: 18, fontSize: 10 }}
+                                title={`Swap ${schema.swappablePair[0].toUpperCase()} and ${schema.swappablePair[1].toUpperCase()}`}
+                                onClick={() => {
+                                  const [kA, kB] = schema.swappablePair!;
+                                  const nextCh = { ...a.channels };
+                                  const tmp = nextCh[kA];
+                                  if (nextCh[kB] !== undefined) nextCh[kA] = nextCh[kB];
+                                  if (tmp !== undefined) nextCh[kB] = tmp;
+                                  onUpdateAnalyzerConfig(a.id, nextCh, a.options);
+                                }}
+                              >
+                                <ArrowLeftRight size={10} /> Swap
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="analyzer-config-grid">
+                            {schema.channels.map((slot) => {
+                              const currentVal = a.channels[slot.id];
+                              return (
+                                <label key={slot.id} className="analyzer-config-field">
+                                  <span className="analyzer-config-label">{slot.label}</span>
+                                  <select
+                                    className="analyzer-config-select mono"
+                                    value={currentVal === undefined ? "" : String(currentVal)}
+                                    onChange={(e) => {
+                                      const nextCh = { ...a.channels };
+                                      if (e.target.value === "") {
+                                        delete nextCh[slot.id];
+                                      } else {
+                                        nextCh[slot.id] = Number(e.target.value);
+                                      }
+                                      onUpdateAnalyzerConfig(a.id, nextCh, a.options);
+                                    }}
+                                  >
+                                    {!slot.required && <option value="">— None —</option>}
+                                    {tab.channels.map((c) => {
+                                      const displayName =
+                                        c.name === `D${c.index}`
+                                          ? `D${c.index}`
+                                          : `D${c.index} · ${c.name}`;
+                                      return (
+                                        <option key={c.index} value={String(c.index)}>
+                                          {displayName} ({formatEdgeBadge(c.edgeCount)})
+                                        </option>
+                                      );
+                                    })}
+                                  </select>
+                                </label>
+                              );
+                            })}
+                          </div>
+
+                          {schema.options.length > 0 && (
+                            <>
+                              <div className="analyzer-config-header" style={{ marginTop: 4 }}>
+                                <span>DECODER OPTIONS</span>
+                              </div>
+                              <div className="analyzer-config-grid">
+                                {schema.options.map((opt) => {
+                                  const rawVal =
+                                    opt.id === "baud"
+                                      ? (a.options.baud ?? a.options.baud_rate ?? opt.defaultValue)
+                                      : (a.options[opt.id] ?? opt.defaultValue);
+
+                                  if (opt.kind === "boolean") {
+                                    const checked = Boolean(rawVal);
+                                    return (
+                                      <label
+                                        key={opt.id}
+                                        className="analyzer-config-field analyzer-config-bool"
+                                      >
+                                        <span className="analyzer-config-label">{opt.label}</span>
+                                        <button
+                                          type="button"
+                                          role="switch"
+                                          aria-checked={checked}
+                                          className={`toggle-switch${checked ? " on" : ""}`}
+                                          onClick={() => {
+                                            const nextOpts = { ...a.options, [opt.id]: !checked };
+                                            onUpdateAnalyzerConfig(a.id, a.channels, nextOpts);
+                                          }}
+                                        >
+                                          <span className="toggle-thumb" />
+                                        </button>
+                                      </label>
+                                    );
+                                  }
+
+                                  if (opt.kind === "number" && opt.choices && opt.choices.length > 0) {
+                                    const numVal = Number(rawVal);
+                                    const isPreset = opt.choices.some((c) => Number(c.value) === numVal);
+                                    return (
+                                      <div key={opt.id} className="analyzer-config-field">
+                                        <span className="analyzer-config-label">{opt.label}</span>
+                                        <div style={{ display: "flex", gap: 4 }}>
+                                          <select
+                                            className="analyzer-config-select mono"
+                                            style={{ flex: 1, minWidth: 0 }}
+                                            value={isPreset ? String(numVal) : "__custom__"}
+                                            onChange={(e) => {
+                                              if (e.target.value === "__custom__") return;
+                                              const nextOpts = {
+                                                ...a.options,
+                                                [opt.id]: Number(e.target.value),
+                                              };
+                                              if (opt.id === "baud") delete nextOpts.baud_rate;
+                                              onUpdateAnalyzerConfig(a.id, a.channels, nextOpts);
+                                            }}
+                                          >
+                                            {opt.choices.map((c) => (
+                                              <option key={String(c.value)} value={String(c.value)}>
+                                                {c.label}
+                                              </option>
+                                            ))}
+                                            {!isPreset && (
+                                              <option value="__custom__">{numVal} (custom)</option>
+                                            )}
+                                          </select>
+                                          <input
+                                            type="number"
+                                            className="analyzer-config-input mono"
+                                            style={{ width: 72 }}
+                                            min={opt.min}
+                                            max={opt.max}
+                                            step={opt.step}
+                                            defaultValue={numVal}
+                                            key={`${a.id}-${opt.id}-${numVal}`}
+                                            aria-label={`${opt.label} custom value`}
+                                            onBlur={(e) => {
+                                              const parsed = Number(e.target.value);
+                                              if (
+                                                Number.isFinite(parsed) &&
+                                                parsed > 0 &&
+                                                parsed !== numVal
+                                              ) {
+                                                const nextOpts = { ...a.options, [opt.id]: parsed };
+                                                if (opt.id === "baud") delete nextOpts.baud_rate;
+                                                onUpdateAnalyzerConfig(a.id, a.channels, nextOpts);
+                                              }
+                                            }}
+                                            onKeyDown={(e) => {
+                                              if (e.key === "Enter") {
+                                                (e.currentTarget as HTMLInputElement).blur();
+                                              }
+                                            }}
+                                          />
+                                        </div>
+                                      </div>
+                                    );
+                                  }
+
+                                  return (
+                                    <label key={opt.id} className="analyzer-config-field">
+                                      <span className="analyzer-config-label">{opt.label}</span>
+                                      <select
+                                        className="analyzer-config-select mono"
+                                        value={String(rawVal)}
+                                        onChange={(e) => {
+                                          const choice = opt.choices?.find(
+                                            (c) => String(c.value) === e.target.value
+                                          );
+                                          const nextVal = choice ? choice.value : e.target.value;
+                                          const nextOpts = { ...a.options, [opt.id]: nextVal };
+                                          onUpdateAnalyzerConfig(a.id, a.channels, nextOpts);
+                                        }}
+                                      >
+                                        {(opt.choices ?? []).map((c) => (
+                                          <option key={String(c.value)} value={String(c.value)}>
+                                            {c.label}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      )}
 
                       {/* Nested Child HLAs */}
                       {children.map((child) => (

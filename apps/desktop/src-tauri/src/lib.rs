@@ -1,7 +1,7 @@
 use bus_badger_core::{
-    export_csv, export_vcd, load_sr_bytes_with_session, load_sr_with_session, pack_bins,
-    save_sr_with_session, CaptureStore, ChannelActivityBounds, ChannelStats, DecodedFrame, Edge,
-    GlitchMode, GlitchPulse, PulseMeasurement, TriggerSpec,
+    export_csv, export_vcd, load_sr_bytes_with_session_progress, load_sr_with_session_progress,
+    pack_bins, save_sr_with_session, CaptureStore, ChannelActivityBounds, ChannelStats,
+    DecodedFrame, Edge, GlitchMode, GlitchPulse, PulseMeasurement, SrLoadProgress, TriggerSpec,
 };
 use bus_badger_decoders::{DecodeRequest, DecoderMeta, DecoderRegistry};
 use bus_badger_driver_api::{CaptureConfig, CaptureMode, DeviceInfo, DriverRegistry};
@@ -222,17 +222,65 @@ async fn run_capture(
     Ok(info)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SrLoadProgressEvent {
+    pub session_id: String,
+    pub phase: String,
+    pub chunks_done: usize,
+    pub chunks_total: usize,
+    pub percent: u8,
+}
+
+fn emit_sr_progress(app: &AppHandle, session_id: &str, p: SrLoadProgress) {
+    let _ = app.emit(
+        "sr-load-progress",
+        SrLoadProgressEvent {
+            session_id: session_id.to_string(),
+            phase: p.phase.to_string(),
+            chunks_done: p.chunks_done,
+            chunks_total: p.chunks_total,
+            percent: p.percent,
+        },
+    );
+}
+
 #[tauri::command]
 async fn load_sr_file(
+    app: AppHandle,
     state: State<'_, DesktopState>,
     session_id: String,
     path: String,
 ) -> Result<CaptureSessionInfo, String> {
     let sid_clone = session_id.clone();
+    let app_clone = app.clone();
     let (store, info) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let (mut store, session_json) =
-            load_sr_with_session(&path).map_err(|e| e.to_string())?;
+        let mut last_chunks_total = 0usize;
+        let (mut store, session_json) = load_sr_with_session_progress(&path, |p| {
+            last_chunks_total = p.chunks_total;
+            emit_sr_progress(&app_clone, &sid_clone, p);
+        })
+        .map_err(|e| e.to_string())?;
+        let _ = app_clone.emit(
+            "sr-load-progress",
+            SrLoadProgressEvent {
+                session_id: sid_clone.clone(),
+                phase: "indexing".to_string(),
+                chunks_done: last_chunks_total,
+                chunks_total: last_chunks_total,
+                percent: 84,
+            },
+        );
         store.build_pyramids();
+        let _ = app_clone.emit(
+            "sr-load-progress",
+            SrLoadProgressEvent {
+                session_id: sid_clone.clone(),
+                phase: "done".to_string(),
+                chunks_done: last_chunks_total,
+                chunks_total: last_chunks_total,
+                percent: 100,
+            },
+        );
         let info = summarize_capture(sid_clone, &store, session_json);
         Ok((store, info))
     })
@@ -244,15 +292,41 @@ async fn load_sr_file(
 
 #[tauri::command]
 async fn load_sr_bytes(
+    app: AppHandle,
     state: State<'_, DesktopState>,
     session_id: String,
     bytes: Vec<u8>,
 ) -> Result<CaptureSessionInfo, String> {
     let sid_clone = session_id.clone();
+    let app_clone = app.clone();
     let (store, info) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let (mut store, session_json) =
-            load_sr_bytes_with_session(&bytes).map_err(|e| e.to_string())?;
+        let mut last_chunks_total = 0usize;
+        let (mut store, session_json) = load_sr_bytes_with_session_progress(&bytes, |p| {
+            last_chunks_total = p.chunks_total;
+            emit_sr_progress(&app_clone, &sid_clone, p);
+        })
+        .map_err(|e| e.to_string())?;
+        let _ = app_clone.emit(
+            "sr-load-progress",
+            SrLoadProgressEvent {
+                session_id: sid_clone.clone(),
+                phase: "indexing".to_string(),
+                chunks_done: last_chunks_total,
+                chunks_total: last_chunks_total,
+                percent: 84,
+            },
+        );
         store.build_pyramids();
+        let _ = app_clone.emit(
+            "sr-load-progress",
+            SrLoadProgressEvent {
+                session_id: sid_clone.clone(),
+                phase: "done".to_string(),
+                chunks_done: last_chunks_total,
+                chunks_total: last_chunks_total,
+                percent: 100,
+            },
+        );
         let info = summarize_capture(sid_clone, &store, session_json);
         Ok((store, info))
     })
@@ -789,6 +863,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bus_badger_core::load_sr_with_session;
 
     #[tokio::test]
     async fn desktop_state_initializes_with_default_drivers_and_decoders() {

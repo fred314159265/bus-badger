@@ -7,7 +7,7 @@ import type {
   PulseInspection,
   ScriptDiagnostic,
 } from "../types/studio";
-import { parseSrArchiveBytes } from "../utils/srParser";
+import { parseSrArchiveBytes, type SrLoadProgress } from "../utils/srParser";
 
 export interface RawEdge {
   sample: number;
@@ -588,25 +588,30 @@ export function runSyntheticNativeDecoder(
 
   if (decoderId === "uart") {
     const rx = channels.rx ?? 0;
-    const baud = Number(options.baud ?? 115200);
-    const bitSamples = cap.sampleRate / baud;
+    const baud = Number(options.baud ?? options.baud_rate ?? 115200);
+    const bitSamples = cap.sampleRate / Math.max(1, baud);
+    const invert = Boolean(options.invert ?? false);
     const plane = cap.planes[rx];
     const edges = cap.edges[rx] ?? [];
     if (plane) {
       let nextAllowed = 0;
       let idx = 0;
       for (const e of edges) {
-        if (e.level !== 0 || e.sample < nextAllowed) continue;
+        const startLevel = invert ? 1 : 0;
+        if (e.level !== startLevel || e.sample < nextAllowed) continue;
         const start = e.sample;
         let val = 0;
         for (let b = 0; b < 8; b++) {
           const samplePos = Math.round(start + (b + 1.5) * bitSamples);
-          if (samplePos < cap.sampleCount && getBit(plane, samplePos)) {
+          const rawBit = samplePos < cap.sampleCount ? getBit(plane, samplePos) : 1;
+          const bit = invert ? (rawBit ^ 1) : rawBit;
+          if (bit) {
             val |= 1 << b;
           }
         }
         const stopPos = Math.round(start + 9.5 * bitSamples);
-        const stopBit = stopPos < cap.sampleCount ? getBit(plane, stopPos) : 1;
+        const rawStop = stopPos < cap.sampleCount ? getBit(plane, stopPos) : 1;
+        const stopBit = invert ? (rawStop ^ 1) : rawStop;
         const end = Math.round(start + 10 * bitSamples);
         const hex = val.toString(16).toUpperCase().padStart(2, "0");
         const ascii = val >= 0x20 && val <= 0x7e ? String.fromCharCode(val) : `0x${hex}`;
@@ -628,22 +633,37 @@ export function runSyntheticNativeDecoder(
     }
   } else if (decoderId === "spi") {
     const clk = channels.clk ?? 1;
-    const mosiCh = channels.mosi ?? 2;
-    const misoCh = channels.miso ?? 3;
-    const csCh = channels.cs ?? 4;
+    const mosiCh = channels.mosi;
+    const misoCh = channels.miso;
+    const csCh = channels.cs;
     const cpol = Number(options.cpol ?? 0);
     const cpha = Number(options.cpha ?? 0);
     const sampleOnRising = cpol === cpha;
-    const csEdges = cap.edges[csCh] ?? [];
+    const csActiveLow = options.cs_active_low !== false;
     const clkEdges = cap.edges[clk] ?? [];
     let idx = 0;
 
-    for (let i = 0; i < csEdges.length; i++) {
-      if (csEdges[i].level !== 0) continue;
-      const txStart = csEdges[i].sample;
-      const txEnd = csEdges[i + 1]?.sample ?? cap.sampleCount;
+    const windows: { start: number; end: number }[] = [];
+    if (csCh !== undefined && cap.planes[csCh]) {
+      const csEdges = cap.edges[csCh] ?? [];
+      const activeLevel = csActiveLow ? 0 : 1;
+      for (let i = 0; i < csEdges.length; i++) {
+        if (csEdges[i].level !== activeLevel) continue;
+        windows.push({
+          start: csEdges[i].sample,
+          end: csEdges[i + 1]?.sample ?? cap.sampleCount,
+        });
+      }
+    } else {
+      windows.push({ start: 0, end: cap.sampleCount });
+    }
+
+    for (const win of windows) {
       const sampleEdges = clkEdges.filter(
-        (e) => e.sample >= txStart && e.sample <= txEnd && (sampleOnRising ? e.level === 1 : e.level === 0)
+        (e) =>
+          e.sample >= win.start &&
+          e.sample <= win.end &&
+          (sampleOnRising ? e.level === 1 : e.level === 0)
       );
       const mosiWords: number[] = [];
       const misoWords: number[] = [];
@@ -653,48 +673,56 @@ export function runSyntheticNativeDecoder(
         let mi = 0;
         for (let k = 0; k < 8; k++) {
           const s = sampleEdges[b + k].sample;
-          mo = (mo << 1) | getBit(cap.planes[mosiCh], s);
-          mi = (mi << 1) | getBit(cap.planes[misoCh], s);
+          if (mosiCh !== undefined && cap.planes[mosiCh]) {
+            mo = (mo << 1) | getBit(cap.planes[mosiCh], s);
+          }
+          if (misoCh !== undefined && cap.planes[misoCh]) {
+            mi = (mi << 1) | getBit(cap.planes[misoCh], s);
+          }
         }
-        const wStart = sampleEdges[b].sample - 3;
-        const wEnd = sampleEdges[b + 7].sample + 4;
-        mosiWords.push(mo);
-        misoWords.push(mi);
-        frames.push({
-          id: `${analyzerId}-mo-${idx++}`,
-          analyzerId,
-          protocol: "SPI",
-          layer: "ll",
-          startSample: wStart,
-          endSample: wEnd,
-          frameType: "mosi_word",
-          label: mo.toString(16).toUpperCase().padStart(2, "0"),
-          row: 0,
-          severity: "normal",
-          fields: { value: mo, dir: "MOSI" },
-        });
-        frames.push({
-          id: `${analyzerId}-mi-${idx++}`,
-          analyzerId,
-          protocol: "SPI",
-          layer: "ll",
-          startSample: wStart,
-          endSample: wEnd,
-          frameType: "miso_word",
-          label: mi.toString(16).toUpperCase().padStart(2, "0"),
-          row: 1,
-          severity: "normal",
-          fields: { value: mi, dir: "MISO" },
-        });
+        const wStart = Math.max(0, sampleEdges[b].sample - 3);
+        const wEnd = Math.min(cap.sampleCount, sampleEdges[b + 7].sample + 4);
+        if (mosiCh !== undefined) {
+          mosiWords.push(mo);
+          frames.push({
+            id: `${analyzerId}-mo-${idx++}`,
+            analyzerId,
+            protocol: "SPI",
+            layer: "ll",
+            startSample: wStart,
+            endSample: wEnd,
+            frameType: "mosi_word",
+            label: mo.toString(16).toUpperCase().padStart(2, "0"),
+            row: 0,
+            severity: "normal",
+            fields: { value: mo, dir: "MOSI" },
+          });
+        }
+        if (misoCh !== undefined) {
+          misoWords.push(mi);
+          frames.push({
+            id: `${analyzerId}-mi-${idx++}`,
+            analyzerId,
+            protocol: "SPI",
+            layer: "ll",
+            startSample: wStart,
+            endSample: wEnd,
+            frameType: "miso_word",
+            label: mi.toString(16).toUpperCase().padStart(2, "0"),
+            row: 1,
+            severity: "normal",
+            fields: { value: mi, dir: "MISO" },
+          });
+        }
       }
-      if (mosiWords.length > 0) {
+      if (mosiWords.length > 0 || misoWords.length > 0) {
         frames.push({
           id: `${analyzerId}-tx-${idx++}`,
           analyzerId,
           protocol: "SPI",
           layer: "ll",
-          startSample: txStart,
-          endSample: txEnd,
+          startSample: win.start,
+          endSample: win.end,
           frameType: "transaction",
           label: `MOSI ${mosiWords.map((v) => v.toString(16).toUpperCase().padStart(2, "0")).join(" ")}`,
           row: 2,
@@ -1003,10 +1031,27 @@ export function runSyntheticScriptDecoder(params: {
 
 export async function loadSyntheticSrBytes(
   sessionId: string,
-  bytes: Uint8Array
+  bytes: Uint8Array,
+  onProgress?: (progress: SrLoadProgress) => void
 ): Promise<{ capture: SyntheticCapture; sessionJson: string | null }> {
-  const parsed = await parseSrArchiveBytes(bytes);
+  let lastChunksTotal = 0;
+  const parsed = await parseSrArchiveBytes(bytes, (p) => {
+    lastChunksTotal = p.chunksTotal;
+    onProgress?.(p);
+  });
+  onProgress?.({
+    phase: "indexing",
+    chunksDone: lastChunksTotal,
+    chunksTotal: lastChunksTotal,
+    percent: 85,
+  });
   const edges = parsed.planes.map((plane) => computeEdges(plane, parsed.sampleCount));
+  onProgress?.({
+    phase: "done",
+    chunksDone: lastChunksTotal,
+    chunksTotal: lastChunksTotal,
+    percent: 100,
+  });
   const capture: SyntheticCapture = {
     sessionId,
     sampleRate: parsed.sampleRate,

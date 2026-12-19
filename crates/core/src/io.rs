@@ -82,6 +82,17 @@ pub fn save_sr_with_session(
     Ok(())
 }
 
+/// Progress snapshot emitted while loading a sigrok `.sr` archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct SrLoadProgress {
+    pub phase: &'static str,
+    pub chunks_done: usize,
+    pub chunks_total: usize,
+    pub bytes_processed: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+}
+
 /// Load a sigrok `.sr` ZIP v2 archive into a `CaptureStore`.
 pub fn load_sr(path: impl AsRef<Path>) -> Result<CaptureStore> {
     load_sr_with_session(path).map(|(store, _)| store)
@@ -89,13 +100,29 @@ pub fn load_sr(path: impl AsRef<Path>) -> Result<CaptureStore> {
 
 /// Load a sigrok `.sr` ZIP v2 archive along with any embedded `bus-badger-session.json` sidecar.
 pub fn load_sr_with_session(path: impl AsRef<Path>) -> Result<(CaptureStore, Option<String>)> {
+    load_sr_with_session_progress(path, |_| {})
+}
+
+/// Load a sigrok `.sr` ZIP v2 archive with chunk-level progress callbacks (0..=80% covers reading/decompression).
+pub fn load_sr_with_session_progress<F: FnMut(SrLoadProgress)>(
+    path: impl AsRef<Path>,
+    on_progress: F,
+) -> Result<(CaptureStore, Option<String>)> {
     let file = File::open(path)?;
-    load_sr_with_session_from_reader(file)
+    load_sr_with_session_from_reader_progress(file, on_progress)
 }
 
 /// Load a sigrok `.sr` ZIP v2 archive from in-memory bytes along with any embedded session sidecar.
 pub fn load_sr_bytes_with_session(bytes: &[u8]) -> Result<(CaptureStore, Option<String>)> {
-    load_sr_with_session_from_reader(std::io::Cursor::new(bytes))
+    load_sr_bytes_with_session_progress(bytes, |_| {})
+}
+
+/// Load a sigrok `.sr` ZIP v2 archive from in-memory bytes with chunk-level progress callbacks.
+pub fn load_sr_bytes_with_session_progress<F: FnMut(SrLoadProgress)>(
+    bytes: &[u8],
+    on_progress: F,
+) -> Result<(CaptureStore, Option<String>)> {
+    load_sr_with_session_from_reader_progress(std::io::Cursor::new(bytes), on_progress)
 }
 
 fn parse_probe_key_number(key_lower: &str) -> Option<usize> {
@@ -105,8 +132,9 @@ fn parse_probe_key_number(key_lower: &str) -> Option<usize> {
     rest.trim().parse::<usize>().ok()
 }
 
-fn load_sr_with_session_from_reader<R: Read + std::io::Seek>(
+fn load_sr_with_session_from_reader_progress<R: Read + std::io::Seek, F: FnMut(SrLoadProgress)>(
     reader: R,
+    mut on_progress: F,
 ) -> Result<(CaptureStore, Option<String>)> {
     let mut archive = ZipArchive::new(reader)?;
 
@@ -219,6 +247,15 @@ fn load_sr_with_session_from_reader<R: Read + std::io::Seek>(
     };
 
     let total_uncompressed_bytes: u64 = ordered_indices.iter().map(|(_, sz)| *sz).sum();
+    let chunks_total = ordered_indices.len();
+    on_progress(SrLoadProgress {
+        phase: "reading",
+        chunks_done: 0,
+        chunks_total,
+        bytes_processed: 0,
+        total_bytes: total_uncompressed_bytes,
+        percent: 2,
+    });
     store.reserve_samples(total_uncompressed_bytes / unit_bytes as u64);
 
     let max_chunk_bytes = ordered_indices
@@ -228,11 +265,32 @@ fn load_sr_with_session_from_reader<R: Read + std::io::Seek>(
         .unwrap_or(0)
         .min(16 * 1024 * 1024);
     let mut raw = Vec::with_capacity(max_chunk_bytes);
+    let mut bytes_processed = 0u64;
+    let mut last_reported_pct = 2u8;
 
-    for (entry_idx, _) in ordered_indices {
+    for (idx, (entry_idx, _)) in ordered_indices.into_iter().enumerate() {
         raw.clear();
         archive.by_index(entry_idx)?.read_to_end(&mut raw)?;
         store.push_interleaved_bytes(&raw, unit_bytes);
+        bytes_processed = bytes_processed.saturating_add(raw.len() as u64);
+        let chunks_done = idx + 1;
+        let pct = if total_uncompressed_bytes > 0 {
+            2 + (((bytes_processed.min(total_uncompressed_bytes) as u128) * 78)
+                / (total_uncompressed_bytes as u128)) as u8
+        } else {
+            2 + ((chunks_done * 78) / chunks_total.max(1)) as u8
+        };
+        if pct > last_reported_pct || chunks_done == 1 || chunks_done == chunks_total {
+            last_reported_pct = pct;
+            on_progress(SrLoadProgress {
+                phase: "decompressing",
+                chunks_done,
+                chunks_total,
+                bytes_processed,
+                total_bytes: total_uncompressed_bytes,
+                percent: pct.min(80),
+            });
+        }
     }
 
     let session_json = match archive.by_name(BUS_BADGER_SESSION_MEMBER) {

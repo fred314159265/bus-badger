@@ -36,11 +36,15 @@ export function planOverscanWindow(params: {
   const qEnd = Math.min(total, Math.max(qStart + 1, Math.ceil(params.endSample + pad)));
   const overscanSpan = Math.max(1, qEnd - qStart);
 
-  // Target ~1 bin per visible CSS pixel, scaled proportionally to the overscan span,
-  // capped at 4096 bins (and naturally capped at overscanSpan for 1:1 raw samples).
+  const pxPerSample = params.canvasWidth / visSpan;
+  // When zoomed in close enough that the 3x overscan window fits within 4096 samples,
+  // request exact 1:1 per-sample bins so transitions land on exact sample edges (0px drift).
+  const wantExactOneToOne = overscanSpan <= 4096 && pxPerSample >= 0.45;
   const visBins = Math.max(120, Math.min(1800, Math.round(params.canvasWidth)));
   const scaledBins = Math.ceil((visBins * overscanSpan) / visSpan);
-  const numBins = Math.max(1, Math.min(4096, overscanSpan, scaledBins));
+  const numBins = wantExactOneToOne
+    ? overscanSpan
+    : Math.max(1, Math.min(4096, overscanSpan, scaledBins));
   const binsPerSample = numBins / overscanSpan;
 
   return { qStart, qEnd, numBins, binsPerSample };
@@ -75,11 +79,21 @@ export function isOverscanCacheFresh(
   if (cache.qStart > needStart + 0.5) return false;
   if (cache.qEnd < needEnd - 0.5) return false;
 
-  // Check resolution match: if already at exact 1:1 per-sample resolution, any deeper zoom is still lossless!
-  const desiredBps = Math.min(1, Math.max(120, params.canvasWidth) / visSpan);
-  if (cache.binsPerSample >= 0.999 && desiredBps >= 0.5) {
-    return true;
+  const pxPerSample = params.canvasWidth / visSpan;
+  // If already at exact 1:1 per-sample resolution, any deeper zoom is lossless!
+  if (cache.binsPerSample >= 0.999) {
+    return pxPerSample >= 0.45;
   }
+
+  // Never allow a multi-sample bin to stretch wider than ~1.35 CSS pixels (prevents
+  // midpoint transition strokes from visibly drifting away from exact sample pulse edges).
+  const cachedBinWidthPx = pxPerSample / Math.max(1e-9, cache.binsPerSample);
+  if (cachedBinWidthPx > 1.35) {
+    return false;
+  }
+
+  // Also refresh if we zoomed way out so the cached bins are overly dense for the new span.
+  const desiredBps = Math.min(1, Math.max(120, params.canvasWidth) / visSpan);
   const ratio = cache.binsPerSample / Math.max(1e-9, desiredBps);
-  return ratio >= 0.65 && ratio <= 1.65;
+  return ratio >= 0.7 && ratio <= 1.65;
 }

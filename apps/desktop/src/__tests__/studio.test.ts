@@ -9,6 +9,7 @@ import {
   queryChannelActivity,
   runNativeDecoder,
   unpackBinsBatch,
+  type SrLoadProgressEvent,
 } from "../backend/api";
 import {
   computeSyntheticStats,
@@ -35,11 +36,16 @@ import {
   formatSampleRate,
   formatTimeUs,
   type CaptureTab,
+  type ChannelConfig,
 } from "../types/studio";
 import {
   computeActivityJumpViewport,
   computeChannelJumpButtons,
 } from "../utils/activityNav";
+import {
+  formatAnalyzerChannelSummary,
+  pickDefaultDecoderChannels,
+} from "../utils/decoderConfig";
 import { compileFrameFilter } from "../utils/frameFilter";
 import { parseSrArchiveBytes } from "../utils/srParser";
 import { computeWheelViewportAction } from "../utils/viewportWheel";
@@ -562,13 +568,13 @@ describe("edge-adjacent activity jump navigation (zoom-preserving)", () => {
     // Zoomed in to a 200-sample window on burst 1; burst 2 is 1,000,000 samples (1 s) away
     const nextVp = computeActivityJumpViewport("next", 1_000_500, 100, 300, 5_000_000);
     expect(nextVp.endSample - nextVp.startSample).toBeCloseTo(200, 6);
-    // Target lands ~18% from the left edge so the new packet unfolds across the viewport
-    expect(nextVp.startSample).toBeCloseTo(1_000_500 - 200 * 0.18, 6);
+    // Target lands 10% from the left edge so the new packet unfolds across the viewport
+    expect(nextVp.startSample).toBeCloseTo(1_000_500 - 200 * 0.1, 6);
 
-    // Jumping back preserves exact span and places target ~82% from the left edge
+    // Jumping back (left button) preserves exact span and places target 10% from the right edge (90% from left)
     const prevVp = computeActivityJumpViewport("prev", 250, nextVp.startSample, nextVp.endSample, 5_000_000);
     expect(prevVp.endSample - prevVp.startSample).toBeCloseTo(200, 6);
-    expect(prevVp.endSample).toBeCloseTo(250 + 200 * 0.18, 6);
+    expect(prevVp.endSample).toBeCloseTo(250 + 200 * 0.1, 6);
 
     // Clamping near capture start or end still preserves the exact zoom span
     const clampStart = computeActivityJumpViewport("prev", 10, 10_000, 10_500, 50_000);
@@ -869,7 +875,137 @@ describe("3x overscan waveform pan cache & binary batch unpacking", () => {
       { min: 0, max: 1, first: 0, last: 1, hasTransition: true, edgeCount: 2 },
     ]);
   });
+
+  it("invalidates coarse (<1 bin/sample) overscan caches when zooming in so waveform edges stay aligned with pulses", () => {
+    // Simulate a coarse cache built at ~0.667 bins/sample (1.5 samples per bin)
+    const coarseCache = {
+      sessionId: "tab-zoom",
+      channelsKey: "40000:100:0",
+      qStart: 9_000,
+      qEnd: 12_000,
+      binsPerSample: 2 / 3,
+      byChannel: {},
+    };
+
+    // When zoomed in to 100 samples across 1000 px (10 px/sample), a 0.667 bin/sample cache
+    // would stretch each bin to 15 CSS px — must invalidate immediately!
+    expect(
+      isOverscanCacheFresh(coarseCache, {
+        sessionId: "tab-zoom",
+        channelsKey: "40000:100:0",
+        startSample: 10_000,
+        endSample: 10_100,
+        recordedSampleCount: 40_000,
+        canvasWidth: 1000,
+      })
+    ).toBe(false);
+
+    // And the newly planned overscan window must upgrade to exact 1:1 per-sample bins
+    const upgraded = planOverscanWindow({
+      startSample: 10_000,
+      endSample: 10_100,
+      recordedSampleCount: 40_000,
+      canvasWidth: 1000,
+    });
+    expect(upgraded.binsPerSample).toBe(1);
+    expect(upgraded.numBins).toBe(upgraded.qEnd - upgraded.qStart);
+  });
 });
+
+describe("decoder channel auto-selection and .sr load progress reporting", () => {
+  const makeCh = (index: number, name: string, edgeCount: number): ChannelConfig => ({
+    index,
+    name,
+    color: "#38bdf8",
+    visible: true,
+    groupId: null,
+    initialLevel: 0,
+    finalLevel: 0,
+    edgeCount,
+    stuckLevel: edgeCount === 0 ? 0 : null,
+  });
+
+  it("prefers explicit pin names (SCL/SDA) and falls back to active toggling channels on generic captures", () => {
+    // Generic capture like run1.sr where only D0 and D1 toggle while D2..D7 are idle
+    const genericChannels = [
+      makeCh(0, "D0", 481_000),
+      makeCh(1, "D1", 215_000),
+      makeCh(2, "D2", 0),
+      makeCh(3, "D3", 0),
+      makeCh(4, "D4", 0),
+      makeCh(5, "D5", 0),
+    ];
+    const genericI2c = pickDefaultDecoderChannels("i2c", genericChannels);
+    expect(genericI2c).toEqual({ scl: 0, sda: 1 });
+
+    // Named capture where I2C lives on D5/D6 while D0..D4 are also active
+    const namedChannels = [
+      makeCh(0, "UART_RX", 1200),
+      makeCh(1, "SPI_CLK", 4000),
+      makeCh(5, "I2C_SCL", 800),
+      makeCh(6, "I2C_SDA", 650),
+    ];
+    const namedI2c = pickDefaultDecoderChannels("i2c", namedChannels);
+    expect(namedI2c).toEqual({ scl: 5, sda: 6 });
+
+    const summary = formatAnalyzerChannelSummary(
+      {
+        id: "an-i2c",
+        decoderId: "i2c",
+        name: "I2C0",
+        kind: "native",
+        enabled: true,
+        expanded: true,
+        radix: "hex",
+        channels: namedI2c,
+        options: {},
+        frames: [],
+        rowLabels: [],
+      },
+      namedChannels
+    );
+    expect(summary).toContain("SCL:D5");
+    expect(summary).toContain("SDA:D6");
+  });
+
+  it("emits monotonic progress updates when loading a .sr archive", async () => {
+    const enc = new TextEncoder();
+    const metadata = [
+      "[global]",
+      "sigrok version=0.5.2",
+      "",
+      "[device 1]",
+      "capturefile=logic-1",
+      "total probes=2",
+      "samplerate=1 MHz",
+      "unitsize=1",
+      "probe1=SCL",
+      "probe2=SDA",
+      "",
+    ].join("\n");
+
+    const zipBytes = buildStoredZip([
+      { name: "version", data: enc.encode("2") },
+      { name: "metadata", data: enc.encode(metadata) },
+      { name: "logic-1-1", data: new Uint8Array([0x03, 0x01, 0x00, 0x02]) },
+      { name: "logic-1-2", data: new Uint8Array([0x03, 0x01, 0x00, 0x03]) },
+    ]);
+
+    const events: SrLoadProgressEvent[] = [];
+    const summary = await loadSrBytes("vitest-sr-progress", zipBytes, (ev) => {
+      events.push(ev);
+    });
+
+    expect(summary.sampleCount).toBe(8);
+    expect(events.length).toBeGreaterThanOrEqual(3);
+    for (let i = 1; i < events.length; i++) {
+      expect(events[i].percent).toBeGreaterThanOrEqual(events[i - 1].percent);
+    }
+    expect(events[events.length - 1].phase).toBe("done");
+    expect(events[events.length - 1].percent).toBe(100);
+  });
+});
+
 
 
 

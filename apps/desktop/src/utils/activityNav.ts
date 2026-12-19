@@ -22,16 +22,16 @@ const EDGE_GAP_THRESHOLD_PX = 34;
 const EDGE_OFFSET_PX = 6;
 const BORDER_INSET_PX = 6;
 const APPROX_PILL_WIDTH_PX = 26;
-const ARRIVAL_MARGIN_RATIO = 0.18;
+const ARRIVAL_MARGIN_RATIO = 0.1;
 
 /**
  * Compute the new viewport `[startSample, endSample]` when jumping to an off-screen
  * edge on a channel while strictly preserving the current zoom level (`span`).
  *
- * - Jumping `"next"` places the arriving edge ~18% from the left so the new burst
- *   unfolds cleanly across the viewport.
- * - Jumping `"prev"` places the arriving edge ~82% from the left so the preceding
- *   burst is framed cleanly on screen.
+ * - Jumping `"next"` (right arrow) places the arriving edge 10% from the left edge
+ *   so the new burst unfolds across the right 90% of the screen.
+ * - Jumping `"prev"` (left arrow) places the arriving edge 10% from the right edge
+ *   (90% from the left) so the preceding burst is framed across the left 90%.
  */
 export function computeActivityJumpViewport(
   direction: ActivityDirection,

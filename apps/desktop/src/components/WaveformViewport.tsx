@@ -758,12 +758,16 @@ export function WaveformViewport({
     }
 
     // Draw rows
+    const visSampleSpan = Math.max(1, tab.viewport.endSample - tab.viewport.startSample);
     const numBins = Math.max(120, Math.min(2048, canvasWidth));
     const syncQStart = Math.max(0, Math.floor(tab.viewport.startSample));
     const syncQEnd = Math.min(
       Math.max(1, tab.recordedSampleCount),
       Math.max(syncQStart + 1, Math.ceil(tab.viewport.endSample))
     );
+    const syncSpan = Math.max(1, syncQEnd - syncQStart);
+    const syncNumBins =
+      syncSpan <= 4096 && canvasWidth / visSampleSpan >= 0.45 ? syncSpan : numBins;
 
     for (const row of rows) {
       // Row separator
@@ -797,7 +801,7 @@ export function WaveformViewport({
           : {
               qStart: syncQStart,
               qEnd: syncQEnd,
-              bins: queryBinsSync(tab.id, ch.index, syncQStart, syncQEnd, numBins),
+              bins: queryBinsSync(tab.id, ch.index, syncQStart, syncQEnd, syncNumBins),
             };
 
         if (binEntry && binEntry.bins.length > 0) {
@@ -817,15 +821,25 @@ export function WaveformViewport({
           );
 
           if (startIdx < endIdx) {
-            // Subtle filled high-level area tint
+            // Subtle filled high-level area tint aligned tightly with the waveform edges
             ctx.fillStyle = ch.color;
             ctx.globalAlpha = theme === "dark" ? 0.1 : 0.11;
             for (let i = startIdx; i < endIdx; i++) {
               const b = bins[i];
-              if (b.max === 1) {
-                const x0 = binX(i);
-                const x1 = binX(i + 1);
-                if (x1 < 0 || x0 > canvasWidth) continue;
+              if (b.max !== 1) continue;
+              const x0 = binX(i);
+              const x1 = binX(i + 1);
+              if (x1 < 0 || x0 > canvasWidth) continue;
+              if (b.hasTransition && b.edgeCount < 4) {
+                const xm = (x0 + x1) * 0.5;
+                if (b.first === 0 && b.last === 1) {
+                  ctx.fillRect(xm, yHigh, Math.max(0.75, x1 - xm), yLow - yHigh);
+                } else if (b.first === 1 && b.last === 0) {
+                  ctx.fillRect(x0, yHigh, Math.max(0.75, xm - x0), yLow - yHigh);
+                } else {
+                  ctx.fillRect(x0, yHigh, Math.max(0.75, x1 - x0), yLow - yHigh);
+                }
+              } else {
                 ctx.fillRect(x0, yHigh, Math.max(0.75, x1 - x0), yLow - yHigh);
               }
             }

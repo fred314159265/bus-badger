@@ -10,6 +10,7 @@ import {
   onJsFileChanged,
   onMcpActivity,
   onNativeFileDrop,
+  onSrLoadProgress,
   pickOpenJsPath,
   pickOpenSrPath,
   pickSavePath,
@@ -23,6 +24,7 @@ import {
   writeTextFile,
   type BackendDeviceInfo,
   type CaptureSummaryResult,
+  type SrLoadProgressEvent,
 } from "./backend/api";
 import { BottomWorkbench } from "./components/BottomWorkbench";
 import { ContextualBar } from "./components/ContextualBar";
@@ -43,6 +45,11 @@ import {
   TMP102_HLA_SOURCE,
   W25Q_FLASH_HLA_SOURCE,
 } from "./templates/jsTemplates";
+import {
+  getDefaultDecoderOptions,
+  normalizeNativeOptions,
+  pickDefaultDecoderChannels,
+} from "./utils/decoderConfig";
 import type {
   AnalyzerInstance,
   BusGroup,
@@ -163,7 +170,7 @@ async function hydrateCaptureTab(params: {
   });
 
   // Run native decoders (UART=D0, SPI=D1..D4, I2C=D5..D6) matching demo generator
-  const uartRes = await runNativeDecoder(params.id, "an-uart", "uart", { rx: 0 }, { baud_rate: 115200 });
+  const uartRes = await runNativeDecoder(params.id, "an-uart", "uart", { rx: 0 }, { baud: 115200 });
   const spiRes = await runNativeDecoder(
     params.id,
     "an-spi",
@@ -206,7 +213,7 @@ async function hydrateCaptureTab(params: {
       expanded: true,
       radix: "ascii",
       channels: { rx: 0 },
-      options: { baud_rate: 115200 },
+      options: { baud: 115200 },
       elapsedMs: uartRes.elapsedMs,
       frames: uartRes.frames,
       rowLabels: ["UART0 Bytes"],
@@ -553,10 +560,20 @@ async function hydrateLoadedSrTab(
 async function hydrateLoadedSrBytes(
   id: string,
   fileName: string,
-  bytes: Uint8Array
+  bytes: Uint8Array,
+  onProgress?: (ev: SrLoadProgressEvent) => void
 ): Promise<{ tab: CaptureTab; restoredSession: boolean }> {
-  const cap = await loadSrBytes(id, bytes);
+  const cap = await loadSrBytes(id, bytes, onProgress);
   return hydrateLoadedSrFromSummary(id, fileName, undefined, cap);
+}
+
+interface SrLoadingState {
+  sessionId: string;
+  fileName: string;
+  phase: SrLoadProgressEvent["phase"];
+  chunksDone: number;
+  chunksTotal: number;
+  percent: number;
 }
 
 export function App() {
@@ -597,6 +614,9 @@ export function App() {
   const [dragOverFile, setDragOverFile] = useState<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
   const [availableDevices, setAvailableDevices] = useState<BackendDeviceInfo[]>([]);
+  const [loadingSr, setLoadingSr] = useState<SrLoadingState | null>(null);
+  const [newlyAddedAnalyzerId, setNewlyAddedAnalyzerId] = useState<string | null>(null);
+  const [decodingAnalyzerId, setDecodingAnalyzerId] = useState<string | null>(null);
 
   const [mcpTargetTabId, setMcpTargetTabId] = useState<string>("tab-live-1");
   const [mcpAllowLiveCapture, setMcpAllowLiveCapture] = useState<boolean>(false);
@@ -891,11 +911,48 @@ export function App() {
       });
   }, []);
 
+  // Subscribe to Tauri .sr archive decompression & pyramid indexing progress events
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    onSrLoadProgress((ev) => {
+      if (disposed) return;
+      setLoadingSr((prev) => {
+        if (!prev || prev.sessionId !== ev.sessionId) return prev;
+        return {
+          ...prev,
+          phase: ev.phase,
+          chunksDone: ev.chunksDone,
+          chunksTotal: ev.chunksTotal,
+          percent: Math.max(prev.percent, ev.percent),
+        };
+      });
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
   const openSrFromPath = useCallback(
     async (path: string) => {
+      const fileName = pathBasename(path);
+      const id = `tab-file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setLoadingSr({
+        sessionId: id,
+        fileName,
+        phase: "opening",
+        chunksDone: 0,
+        chunksTotal: 0,
+        percent: 2,
+      });
       try {
-        notify(`Loading ${pathBasename(path)}…`);
-        const id = `tab-file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const { tab, restoredSession } = await hydrateLoadedSrTab(id, path);
         setTabs((prev) => [...prev, tab]);
         setActiveTabId(tab.id);
@@ -907,6 +964,8 @@ export function App() {
         scheduleBackgroundGlitchScan(tab);
       } catch (err) {
         notify(`Open .sr failed: ${String(err)}`);
+      } finally {
+        setLoadingSr((prev) => (prev?.sessionId === id ? null : prev));
       }
     },
     [notify, scheduleBackgroundGlitchScan]
@@ -914,11 +973,30 @@ export function App() {
 
   const handleOpenSrFileObject = useCallback(
     async (file: File) => {
+      const id = `tab-file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setLoadingSr({
+        sessionId: id,
+        fileName: file.name,
+        phase: "opening",
+        chunksDone: 0,
+        chunksTotal: 0,
+        percent: 2,
+      });
       try {
-        notify(`Loading ${file.name}…`);
         const bytes = new Uint8Array(await file.arrayBuffer());
-        const id = `tab-file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        const { tab, restoredSession } = await hydrateLoadedSrBytes(id, file.name, bytes);
+        const { tab, restoredSession } = await hydrateLoadedSrBytes(id, file.name, bytes, (ev) => {
+          setLoadingSr((prev) =>
+            prev && prev.sessionId === id
+              ? {
+                  ...prev,
+                  phase: ev.phase,
+                  chunksDone: ev.chunksDone,
+                  chunksTotal: ev.chunksTotal,
+                  percent: Math.max(prev.percent, ev.percent),
+                }
+              : prev
+          );
+        });
         setTabs((prev) => [...prev, tab]);
         setActiveTabId(tab.id);
         notify(
@@ -929,6 +1007,8 @@ export function App() {
         scheduleBackgroundGlitchScan(tab);
       } catch (err) {
         notify(`Open ${file.name} failed: ${String(err)}`);
+      } finally {
+        setLoadingSr((prev) => (prev?.sessionId === id ? null : prev));
       }
     },
     [notify, scheduleBackgroundGlitchScan]
@@ -1562,26 +1642,8 @@ export function App() {
     }
 
     const newId = `an-${kind}-${Date.now()}`;
-    const channels: Record<string, number> =
-      kind === "uart"
-        ? { rx: 0 }
-        : kind === "spi"
-          ? { clk: 1, mosi: 2, miso: 3, cs: 4 }
-          : kind === "i2c"
-            ? { scl: 5, sda: 6 }
-            : kind === "can"
-              ? { rx: 0 }
-              : { owr: 0 };
-    const options: Record<string, unknown> =
-      kind === "uart"
-        ? { baud_rate: 115200 }
-        : kind === "spi"
-          ? { cpol: 0, cpha: 0 }
-          : kind === "can"
-            ? { bitrate: 500_000, sample_point: 75.0 }
-            : kind === "onewire"
-              ? { speed: "standard" }
-              : {};
+    const channels = pickDefaultDecoderChannels(kind, activeTab.channels);
+    const options = getDefaultDecoderOptions(kind);
     const labelMap: Record<"uart" | "spi" | "i2c" | "can" | "onewire", string> = {
       uart: "UART",
       spi: "SPI",
@@ -1589,7 +1651,7 @@ export function App() {
       can: "CAN",
       onewire: "1-Wire",
     };
-    const res = await runNativeDecoder(activeTab.id, newId, kind, channels, options);
+    const tabId = activeTab.id;
     const newAn: AnalyzerInstance = {
       id: newId,
       decoderId: kind,
@@ -1600,58 +1662,147 @@ export function App() {
       radix: kind === "uart" ? "ascii" : "hex",
       channels,
       options,
-      elapsedMs: res.elapsedMs,
-      frames: res.frames,
+      elapsedMs: 0,
+      frames: [],
       rowLabels:
         kind === "spi"
           ? ["SPI MOSI", "SPI MISO"]
           : [labelMap[kind]],
     };
-    updateActiveTab((t) => ({
-      ...t,
-      dirty: true,
-      analyzers: [...t.analyzers, newAn],
-    }));
-    notify(`Added native ${labelMap[kind]} decoder (${res.frames.length} frames)`);
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === tabId
+          ? { ...t, dirty: true, analyzers: [...t.analyzers, newAn] }
+          : t
+      )
+    );
+    setInspectorPanel("analyzers");
+    setNewlyAddedAnalyzerId(newId);
+    setDecodingAnalyzerId(newId);
+
+    try {
+      const res = await runNativeDecoder(tabId, newId, kind, channels, options);
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                analyzers: t.analyzers.map((a) =>
+                  a.id === newId
+                    ? { ...a, frames: res.frames, elapsedMs: res.elapsedMs }
+                    : a
+                ),
+              }
+            : t
+        )
+      );
+      notify(
+        `Added ${labelMap[kind]} decoder (${res.frames.length.toLocaleString()} frames) — adjust pins in right panel`
+      );
+    } catch (err) {
+      notify(`${labelMap[kind]} decode error: ${String(err)}`);
+    } finally {
+      setDecodingAnalyzerId((cur) => (cur === newId ? null : cur));
+    }
   };
 
-  const handleCycleAnalyzerOption = async (id: string) => {
+  const handleUpdateAnalyzerConfig = async (
+    id: string,
+    nextChannels: Record<string, number>,
+    rawNextOptions: Record<string, unknown>
+  ) => {
     if (!activeTab) return;
     const target = activeTab.analyzers.find((a) => a.id === id);
     if (!target || target.kind !== "native") return;
 
-    let nextOptions = { ...target.options };
-    if (target.decoderId === "uart") {
-      const bauds = [9600, 115200, 921600];
-      const cur = Number(target.options.baud_rate ?? 115200);
-      nextOptions.baud_rate = bauds[(bauds.indexOf(cur) + 1) % bauds.length];
-    } else if (target.decoderId === "spi") {
-      const curMode = (Number(target.options.cpol ?? 0) << 1) | Number(target.options.cpha ?? 0);
-      const nextMode = (curMode + 1) % 4;
-      nextOptions.cpol = (nextMode >> 1) & 1;
-      nextOptions.cpha = nextMode & 1;
-    } else if (target.decoderId === "can") {
-      const bitrates = [125_000, 250_000, 500_000, 1_000_000];
-      const cur = Number(target.options.bitrate ?? 500_000);
-      nextOptions.bitrate = bitrates[(bitrates.indexOf(cur) + 1) % bitrates.length];
-    } else if (target.decoderId === "onewire") {
-      nextOptions.speed = target.options.speed === "overdrive" ? "standard" : "overdrive";
-    }
+    const tabId = activeTab.id;
+    const nextOptions = normalizeNativeOptions(target.decoderId, rawNextOptions);
+    const childHlas = activeTab.analyzers.filter((c) => c.parentId === id && c.kind !== "native");
 
-    const res = await runNativeDecoder(
-      activeTab.id,
-      target.id,
-      target.decoderId,
-      target.channels,
-      nextOptions
+    // Optimistically reflect pin & option changes immediately in the config UI
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === tabId
+          ? {
+              ...t,
+              dirty: true,
+              analyzers: t.analyzers.map((a) =>
+                a.id === id ? { ...a, channels: nextChannels, options: nextOptions } : a
+              ),
+            }
+          : t
+      )
     );
-    updateActiveTab((t) => ({
-      ...t,
-      dirty: true,
-      analyzers: t.analyzers.map((a) =>
-        a.id === id ? { ...a, options: nextOptions, frames: res.frames, elapsedMs: res.elapsedMs } : a
-      ),
-    }));
+    setDecodingAnalyzerId(id);
+
+    try {
+      const res = await runNativeDecoder(
+        tabId,
+        target.id,
+        target.decoderId,
+        nextChannels,
+        nextOptions
+      );
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === tabId
+            ? {
+                ...t,
+                analyzers: t.analyzers.map((a) =>
+                  a.id === id
+                    ? {
+                        ...a,
+                        channels: nextChannels,
+                        options: nextOptions,
+                        frames: res.frames,
+                        elapsedMs: res.elapsedMs,
+                      }
+                    : a
+                ),
+              }
+            : t
+        )
+      );
+
+      // Re-run any stacked child JS HLAs with the updated upstream frames
+      for (const child of childHlas) {
+        const hlaRes = await runScriptDecoder({
+          sessionId: tabId,
+          analyzerId: child.id,
+          source: child.source ?? "",
+          channels: child.channels,
+          options: child.options,
+          inputChannels: nextChannels,
+          inputOptions: nextOptions,
+          upstreamFrames: res.frames,
+        });
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.id === tabId
+              ? {
+                  ...t,
+                  analyzers: t.analyzers.map((a) =>
+                    a.id === child.id
+                      ? {
+                          ...a,
+                          elapsedMs: hlaRes.elapsedMs,
+                          logs: hlaRes.logs,
+                          diagnostic: hlaRes.diagnostic,
+                          frames: hlaRes.ok ? hlaRes.frames : a.lastGoodFrames ?? a.frames,
+                          lastGoodFrames: hlaRes.ok ? hlaRes.frames : a.lastGoodFrames,
+                        }
+                      : a
+                  ),
+                }
+              : t
+          )
+        );
+      }
+    } catch (err) {
+      notify(`Decoder config error: ${String(err)}`);
+    } finally {
+      setDecodingAnalyzerId((cur) => (cur === id ? null : cur));
+    }
   };
 
   if (!activeTab) {
@@ -1751,6 +1902,53 @@ export function App() {
           })
         }
       />
+
+      {/* .sr Archive Load Progress Bar + Floating Status Card */}
+      {loadingSr && (
+        <>
+          <div
+            className="sr-load-bar"
+            role="progressbar"
+            aria-label={`Loading ${loadingSr.fileName}`}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(loadingSr.percent)}
+          >
+            <div
+              className="sr-load-bar-fill"
+              style={{ width: `${Math.max(2, Math.min(100, loadingSr.percent))}%` }}
+            />
+          </div>
+          <div className="sr-load-card" role="status" aria-live="polite">
+            <span className="sr-load-spinner" aria-hidden="true" />
+            <div className="sr-load-card-body">
+              <div className="sr-load-card-title">
+                <span>Loading {loadingSr.fileName}</span>
+                <span className="mono">{Math.round(loadingSr.percent)}%</span>
+              </div>
+              <div className="sr-load-card-sub">
+                {loadingSr.phase === "opening"
+                  ? "Opening capture archive…"
+                  : loadingSr.phase === "reading"
+                    ? "Reading archive metadata…"
+                    : loadingSr.phase === "decompressing"
+                      ? loadingSr.chunksTotal > 0
+                        ? `Decompressing chunks (${loadingSr.chunksDone} / ${loadingSr.chunksTotal})…`
+                        : "Decompressing capture chunks…"
+                      : loadingSr.phase === "indexing"
+                        ? "Building waveform index…"
+                        : "Finalizing capture…"}
+              </div>
+              <div className="sr-load-card-track">
+                <div
+                  className="sr-load-card-fill"
+                  style={{ width: `${Math.max(2, Math.min(100, loadingSr.percent))}%` }}
+                />
+              </div>
+            </div>
+          </div>
+        </>
+      )}
 
       {/* ROW 2: Tab-Scoped Contextual Hardware / Offline Archive Bar */}
       <ContextualBar
@@ -2085,6 +2283,8 @@ export function App() {
           availableDevices={availableDevices}
           compactRows={compactRows}
           autoRunJs={autoRunJs}
+          newlyAddedAnalyzerId={newlyAddedAnalyzerId}
+          decodingAnalyzerId={decodingAnalyzerId}
           onSelectPanel={setInspectorPanel}
           onSelectDevice={handleSelectDevice}
           onRescanDevices={handleRescanDevices}
@@ -2097,7 +2297,7 @@ export function App() {
               ),
             }))
           }
-          onCycleAnalyzerOption={handleCycleAnalyzerOption}
+          onUpdateAnalyzerConfig={handleUpdateAnalyzerConfig}
           onAddAnalyzer={handleAddAnalyzer}
           onDeleteAnalyzer={(id) => {
             void unwatchJsFile(id);

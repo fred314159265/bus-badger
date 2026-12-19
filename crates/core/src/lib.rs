@@ -8,7 +8,8 @@ pub use capture::CaptureStore;
 pub use error::{CoreError, Result};
 pub use io::{
     export_csv, export_vcd, format_sr_samplerate, load_sr, load_sr_bytes_with_session,
-    load_sr_with_session, parse_sr_samplerate, save_sr, save_sr_with_session,
+    load_sr_bytes_with_session_progress, load_sr_with_session, load_sr_with_session_progress,
+    parse_sr_samplerate, save_sr, save_sr_with_session, SrLoadProgress,
 };
 pub use pyramid::{pack_bins, ChannelPyramid, SummaryBin, PYRAMID_FANOUT};
 pub use types::{
@@ -443,13 +444,24 @@ mod tests {
             zip.write_all(&[0x01, 0x03, 0x05, 0x00]).unwrap();
             zip.finish().unwrap();
         }
-        let (store, session) = load_sr_bytes_with_session(buf.get_ref()).unwrap();
+        let mut events: Vec<SrLoadProgress> = Vec::new();
+        let (store, session) =
+            load_sr_bytes_with_session_progress(buf.get_ref(), |p| events.push(p)).unwrap();
         assert!(session.is_none());
         assert_eq!(store.sample_rate(), 2_000_000);
         assert_eq!(store.sample_count(), 4);
         assert_eq!(store.num_channels(), 5);
         let names: Vec<&str> = store.channels().iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["CLK", "MOSI", "CS_N", "D3", "D4"]);
+        assert!(events.len() >= 2);
+        assert_eq!(events.first().unwrap().phase, "reading");
+        assert_eq!(events.last().unwrap().phase, "decompressing");
+        assert_eq!(events.last().unwrap().chunks_done, 1);
+        assert_eq!(events.last().unwrap().chunks_total, 1);
+        assert_eq!(events.last().unwrap().percent, 80);
+        for w in events.windows(2) {
+            assert!(w[1].percent >= w[0].percent);
+        }
     }
 
     #[test]
