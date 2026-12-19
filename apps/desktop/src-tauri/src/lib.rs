@@ -4,7 +4,9 @@ use bus_badger_core::{
     DecodedFrame, Edge, GlitchMode, GlitchPulse, PulseMeasurement, SrLoadProgress, TriggerSpec,
 };
 use bus_badger_decoders::{DecodeRequest, DecoderMeta, DecoderRegistry};
-use bus_badger_driver_api::{CaptureConfig, CaptureMode, DeviceInfo, DriverRegistry};
+use bus_badger_driver_api::{
+    CaptureConfig, CaptureMode, CaptureProgress, DeviceInfo, DriverRegistry,
+};
 use bus_badger_script_runtime::{ScriptDecoder, ScriptDecoderKind, ScriptDiagnostic};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,6 +14,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, State};
@@ -23,6 +26,7 @@ pub struct DesktopState {
     sessions: RwLock<HashMap<String, Arc<RwLock<CaptureStore>>>>,
     scripts: Arc<Mutex<HashMap<String, ScriptDecoder>>>,
     watchers: Mutex<HashMap<String, JoinHandle<()>>>,
+    active_captures: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 impl Default for DesktopState {
@@ -39,6 +43,7 @@ impl DesktopState {
             sessions: RwLock::new(HashMap::new()),
             scripts: Arc::new(Mutex::new(HashMap::new())),
             watchers: Mutex::new(HashMap::new()),
+            active_captures: Mutex::new(HashMap::new()),
         }
     }
 
@@ -185,8 +190,40 @@ fn list_native_decoders(state: State<'_, DesktopState>) -> Vec<DecoderMeta> {
     state.decoders.list()
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CaptureProgressEvent {
+    pub session_id: String,
+    pub phase: String,
+    pub sample_rate: u64,
+    pub samples_captured: u64,
+    pub target_samples: u64,
+    pub percent: u8,
+}
+
+#[tauri::command]
+fn stop_capture(state: State<'_, DesktopState>, session_id: String) -> bool {
+    let Ok(map) = state.active_captures.lock() else {
+        return false;
+    };
+    if session_id.is_empty() {
+        let mut any = false;
+        for flag in map.values() {
+            flag.store(true, Ordering::Relaxed);
+            any = true;
+        }
+        return any;
+    }
+    if let Some(flag) = map.get(&session_id) {
+        flag.store(true, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
 #[tauri::command]
 async fn run_capture(
+    app: AppHandle,
     state: State<'_, DesktopState>,
     request: RunCaptureRequest,
 ) -> Result<CaptureSessionInfo, String> {
@@ -208,17 +245,74 @@ async fn run_capture(
     if cfg.sample_rate == 0 {
         cfg.sample_rate = 1_000_000;
     }
-    let store = dev.capture(&cfg).await.map_err(|e| e.to_string())?;
+
     let session_id = request.session_id.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = state.active_captures.lock() {
+        map.insert(session_id.clone(), cancel.clone());
+    }
+
+    // Create and publish a shared live CaptureStore immediately so the desktop viewport
+    // can query and display incoming waveforms in real time during USB streaming.
+    let initial_ch_count = if cfg.enabled_channels.is_empty() {
+        dev.info().capabilities.max_channels.max(1)
+    } else {
+        cfg.enabled_channels.len()
+    };
+    let live_store = Arc::new(RwLock::new(
+        CaptureStore::with_default_channels(cfg.sample_rate, initial_ch_count)
+            .map_err(|e| e.to_string())?,
+    ));
+    if let Ok(mut sessions) = state.sessions.write() {
+        sessions.insert(session_id.clone(), live_store.clone());
+    }
+
+    let app_for_cb = app.clone();
+    let sid_for_cb = session_id.clone();
+    let progress_cb = Arc::new(move |p: CaptureProgress| {
+        let _ = app_for_cb.emit(
+            "capture-progress",
+            CaptureProgressEvent {
+                session_id: sid_for_cb.clone(),
+                phase: p.phase,
+                sample_rate: p.sample_rate,
+                samples_captured: p.samples_captured,
+                target_samples: p.target_samples,
+                percent: p.percent,
+            },
+        );
+    });
+
+    let capture_res = dev
+        .capture_streaming(&cfg, Some(live_store), cancel, Some(progress_cb))
+        .await;
+
+    if let Ok(mut map) = state.active_captures.lock() {
+        map.remove(&session_id);
+    }
+
+    let store = capture_res.map_err(|e| e.to_string())?;
+    let sid_for_summary = session_id.clone();
     let (store, info) = tokio::task::spawn_blocking(move || {
         let mut store = store;
         store.build_pyramids();
-        let info = summarize_capture(session_id, &store, None);
+        let info = summarize_capture(sid_for_summary, &store, None);
         (store, info)
     })
     .await
     .map_err(|e| format!("capture worker failed: {e}"))?;
-    state.insert_session(request.session_id, store)?;
+    state.insert_session(session_id.clone(), store)?;
+    let _ = app.emit(
+        "capture-progress",
+        CaptureProgressEvent {
+            session_id,
+            phase: "done".into(),
+            sample_rate: info.sample_rate,
+            samples_captured: info.sample_count,
+            target_samples: info.sample_count,
+            percent: 100,
+        },
+    );
     Ok(info)
 }
 
@@ -836,6 +930,7 @@ pub fn run() {
             list_devices,
             list_native_decoders,
             run_capture,
+            stop_capture,
             load_sr_file,
             load_sr_bytes,
             rename_channel,

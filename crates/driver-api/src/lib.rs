@@ -3,7 +3,8 @@ use bus_badger_core::{CaptureStore, TriggerSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -134,6 +135,19 @@ impl Default for CaptureConfig {
     }
 }
 
+/// Real-time acquisition progress reported by streaming-capable hardware drivers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureProgress {
+    pub phase: String,
+    pub sample_rate: u64,
+    pub samples_captured: u64,
+    pub target_samples: u64,
+    pub percent: u8,
+}
+
+/// Callback invoked periodically while a capture is in flight.
+pub type CaptureProgressCallback = Arc<dyn Fn(CaptureProgress) + Send + Sync>;
+
 /// Open logic analyzer device handle.
 #[async_trait]
 pub trait LogicDevice: Send + Sync {
@@ -141,6 +155,19 @@ pub trait LogicDevice: Send + Sync {
 
     /// Perform a finite capture according to `config` and return a populated `CaptureStore`.
     async fn capture(&mut self, config: &CaptureConfig) -> Result<CaptureStore>;
+
+    /// Perform a capture with optional live shared `CaptureStore` streaming, cooperative
+    /// cancellation (`cancel`), and progress callbacks. Drivers that do not implement live
+    /// streaming inherit this default fallback to `capture(config)`.
+    async fn capture_streaming(
+        &mut self,
+        config: &CaptureConfig,
+        _live_store: Option<Arc<RwLock<CaptureStore>>>,
+        _cancel: Arc<AtomicBool>,
+        _on_progress: Option<CaptureProgressCallback>,
+    ) -> Result<CaptureStore> {
+        self.capture(config).await
+    }
 }
 
 /// Pluggable hardware driver factory (one per device family: `demo`, `dslogic`, `fx2lafw`, etc.).

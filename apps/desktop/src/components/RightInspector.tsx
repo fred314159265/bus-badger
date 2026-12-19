@@ -1119,6 +1119,7 @@ export function RightInspector({
                 <div className="analyzer-item">
                   <div style={{ fontWeight: 600, fontSize: 12 }}>Keyboard &amp; Wheel Shortcuts</div>
                   <div className="mono" style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.8 }}>
+                    <div>Space / F5 — Start / Stop Capture</div>
                     <div>Wheel (Canvas) — Zoom at Cursor</div>
                     <div>Shift+Wheel / Drag — Pan Horizontally</div>
                     <div>Wheel (Gutter) / Alt+Wheel — Scroll Tracks</div>

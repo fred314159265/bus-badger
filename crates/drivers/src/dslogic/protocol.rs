@@ -703,15 +703,9 @@ impl TriggerPosHeader {
     }
 }
 
-/// Zero-transpose streaming unpacker for DSLogic `LA_CROSS_DATA` bulk IN payloads.
-///
-/// On the wire, `LA_CROSS_DATA` consists of repeating groups of `enabled_channels` consecutive
-/// little-endian `u64` words (each `u64` holds 64 consecutive samples for one enabled channel,
-/// bit 0 = earliest sample). USB bulk packets may split arbitrarily across `u64` or group
-/// boundaries, so this unpacker buffers partial bytes cleanly and feeds full 64-sample planar
-/// blocks directly into `CaptureStore::push_planar_block`.
-pub struct CrossDataUnpacker {
-    store: CaptureStore,
+/// Stateful zero-transpose framing decoder for DSLogic `LA_CROSS_DATA` bulk IN payloads
+/// that feeds unpacked 64-sample planar blocks into any target `&mut CaptureStore`.
+pub struct CrossDataStreamDecoder {
     enabled_channels: usize,
     target_bytes: u64,
     received_bytes: u64,
@@ -720,29 +714,17 @@ pub struct CrossDataUnpacker {
     scratch_words: Vec<u64>,
 }
 
-impl CrossDataUnpacker {
-    pub fn new(
-        sample_rate: u64,
-        enabled_channels: &[usize],
-        target_bytes: u64,
-    ) -> Result<Self> {
-        let channels: Vec<ChannelInfo> = enabled_channels
-            .iter()
-            .enumerate()
-            .map(|(logical_idx, &hw_ch)| ChannelInfo::new(logical_idx, format!("D{hw_ch}")))
-            .collect();
-        let store = CaptureStore::new(sample_rate, channels)?;
-        let n = enabled_channels.len();
-        let group_bytes = n * 8;
-        Ok(Self {
-            store,
-            enabled_channels: n,
+impl CrossDataStreamDecoder {
+    pub fn new(enabled_channels: usize, target_bytes: u64) -> Self {
+        let group_bytes = enabled_channels * 8;
+        Self {
+            enabled_channels,
             target_bytes,
             received_bytes: 0,
             group_bytes,
             pending: Vec::with_capacity(group_bytes),
-            scratch_words: vec![0u64; n],
-        })
+            scratch_words: vec![0u64; enabled_channels],
+        }
     }
 
     pub fn received_bytes(&self) -> u64 {
@@ -753,13 +735,8 @@ impl CrossDataUnpacker {
         self.received_bytes >= self.target_bytes
     }
 
-    pub fn set_trigger_sample(&mut self, sample: Option<u64>) {
-        self.store.set_trigger_sample(sample);
-    }
-
-    /// Feed the next raw Bulk IN payload slice. Excess bytes past `target_bytes` are ignored.
-    pub fn push_bytes(&mut self, data: &[u8]) -> Result<()> {
-        if self.received_bytes >= self.target_bytes || data.is_empty() {
+    pub fn push_bytes_into(&mut self, store: &mut CaptureStore, data: &[u8]) -> Result<()> {
+        if self.received_bytes >= self.target_bytes || data.is_empty() || self.group_bytes == 0 {
             return Ok(());
         }
         let remain = (self.target_bytes - self.received_bytes) as usize;
@@ -779,7 +756,7 @@ impl CrossDataUnpacker {
                     let b = &self.pending[ch * 8..(ch + 1) * 8];
                     self.scratch_words[ch] = u64::from_le_bytes(b.try_into().unwrap());
                 }
-                self.store.push_planar_block(&self.scratch_words, 64)?;
+                store.push_planar_block(&self.scratch_words, 64)?;
                 self.pending.clear();
             }
         }
@@ -791,7 +768,7 @@ impl CrossDataUnpacker {
                 let b = &slice[start..start + 8];
                 self.scratch_words[ch] = u64::from_le_bytes(b.try_into().unwrap());
             }
-            self.store.push_planar_block(&self.scratch_words, 64)?;
+            store.push_planar_block(&self.scratch_words, 64)?;
             offset += self.group_bytes;
         }
 
@@ -801,6 +778,47 @@ impl CrossDataUnpacker {
         }
 
         Ok(())
+    }
+}
+
+/// Zero-transpose streaming unpacker owning its `CaptureStore` (convenience wrapper over
+/// [`CrossDataStreamDecoder`]).
+pub struct CrossDataUnpacker {
+    store: CaptureStore,
+    decoder: CrossDataStreamDecoder,
+}
+
+impl CrossDataUnpacker {
+    pub fn new(
+        sample_rate: u64,
+        enabled_channels: &[usize],
+        target_bytes: u64,
+    ) -> Result<Self> {
+        let channels: Vec<ChannelInfo> = enabled_channels
+            .iter()
+            .enumerate()
+            .map(|(logical_idx, &hw_ch)| ChannelInfo::new(logical_idx, format!("D{hw_ch}")))
+            .collect();
+        let store = CaptureStore::new(sample_rate, channels)?;
+        let decoder = CrossDataStreamDecoder::new(enabled_channels.len(), target_bytes);
+        Ok(Self { store, decoder })
+    }
+
+    pub fn received_bytes(&self) -> u64 {
+        self.decoder.received_bytes()
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.decoder.is_complete()
+    }
+
+    pub fn set_trigger_sample(&mut self, sample: Option<u64>) {
+        self.store.set_trigger_sample(sample);
+    }
+
+    /// Feed the next raw Bulk IN payload slice. Excess bytes past `target_bytes` are ignored.
+    pub fn push_bytes(&mut self, data: &[u8]) -> Result<()> {
+        self.decoder.push_bytes_into(&mut self.store, data)
     }
 
     /// Finalize the capture, build summary pyramids, and return the populated `CaptureStore`.

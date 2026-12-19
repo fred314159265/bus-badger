@@ -918,4 +918,44 @@ export async function onMcpActivity(
   return unlisten;
 }
 
+export interface CaptureProgressEvent {
+  sessionId: string;
+  phase: "arming" | "waiting_trigger" | "streaming" | "downloading" | "finalizing" | "done";
+  sampleRate: number;
+  samplesCaptured: number;
+  targetSamples: number;
+  percent: number;
+}
+
+export async function stopCapture(sessionId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("stop_capture", { sessionId });
+}
+
+export async function onCaptureProgress(
+  handler: (ev: CaptureProgressEvent) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const unlisten = await listen<{
+    session_id: string;
+    phase: CaptureProgressEvent["phase"];
+    sample_rate: number;
+    samples_captured: number;
+    target_samples: number;
+    percent: number;
+  }>("capture-progress", (ev) => {
+    handler({
+      sessionId: ev.payload.session_id,
+      phase: ev.payload.phase,
+      sampleRate: ev.payload.sample_rate,
+      samplesCaptured: ev.payload.samples_captured,
+      targetSamples: ev.payload.target_samples,
+      percent: ev.payload.percent,
+    });
+  });
+  return unlisten;
+}
+
 

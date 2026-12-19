@@ -12,8 +12,12 @@ mod sim_tests;
 
 use async_trait::async_trait;
 use bus_badger_core::CaptureStore;
-use bus_badger_driver_api::{CaptureConfig, DeviceInfo, LogicDevice, LogicDriver, Result};
+use bus_badger_driver_api::{
+    CaptureConfig, CaptureProgressCallback, DeviceInfo, LogicDevice, LogicDriver, Result,
+};
 use protocol::DsLogicCapturePlan;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 use usb::{scan_dslogic_devices, DsLogicUsbHandle};
 
@@ -63,6 +67,20 @@ impl LogicDevice for DsLogicDevice {
         let mut handle = self.handle.lock().await;
         let plan = DsLogicCapturePlan::build(handle.profile(), config)?;
         handle.run_capture(&plan).await
+    }
+
+    async fn capture_streaming(
+        &mut self,
+        config: &CaptureConfig,
+        live_store: Option<Arc<RwLock<CaptureStore>>>,
+        cancel: Arc<AtomicBool>,
+        on_progress: Option<CaptureProgressCallback>,
+    ) -> Result<CaptureStore> {
+        let mut handle = self.handle.lock().await;
+        let plan = DsLogicCapturePlan::build(handle.profile(), config)?;
+        handle
+            .run_capture_with_control(&plan, live_store, Some(cancel), on_progress)
+            .await
     }
 }
 

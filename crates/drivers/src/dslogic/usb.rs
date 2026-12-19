@@ -8,7 +8,7 @@
 
 use crate::dslogic::profiles::{load_bitstream, lookup_profile, DsLogicProfile, DS_VENDOR_ID};
 use crate::dslogic::protocol::{
-    encode_ctl_rd_pre, encode_ctl_wr, CrossDataUnpacker, DsLogicCapturePlan, DslSetting,
+    encode_ctl_rd_pre, encode_ctl_wr, CrossDataStreamDecoder, DsLogicCapturePlan, DslSetting,
     TriggerPosHeader, BM_FORCE_RDY, BM_FPGA_DONE, BM_FPGA_INIT_B, BM_GPIF_DONE, BM_LED_GREEN,
     BM_LED_RED, BM_NONE, BM_SECU_PASS, BM_SECU_READY, BM_SYS_CLR, BM_SYS_OVERFLOW, BM_WR_INTRDY,
     BM_WR_PROG_B, BM_WR_WORDWIDE, CMD_CTL_RD, CMD_CTL_RD_PRE, CMD_CTL_WR, CTR0_ADDR,
@@ -19,10 +19,14 @@ use crate::dslogic::protocol::{
     SECU_TRY_CNT, SEC_CTRL_ADDR, SEC_DATA_ADDR, USB_INTERFACE, VTH_ADDR,
 };
 use async_trait::async_trait;
-use bus_badger_core::CaptureStore;
-use bus_badger_driver_api::{DeviceInfo, DriverError, Result};
+use bus_badger_core::{CaptureStore, ChannelInfo};
+use bus_badger_driver_api::{
+    CaptureProgress, CaptureProgressCallback, DeviceInfo, DriverError, Result,
+};
 use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient};
 use nusb::{Endpoint, Interface, Speed};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -636,6 +640,43 @@ impl<T: DslTransport> DsLogicController<T> {
 
     /// Execute a complete capture according to `plan`, returning a finalized `CaptureStore`.
     pub async fn run_capture(&mut self, plan: &DsLogicCapturePlan) -> Result<CaptureStore> {
+        self.run_capture_with_control(plan, None, None, None).await
+    }
+
+    /// Execute a capture with optional real-time `live_store` streaming, cooperative cancellation,
+    /// and periodic progress callbacks.
+    pub async fn run_capture_with_control(
+        &mut self,
+        plan: &DsLogicCapturePlan,
+        live_store: Option<Arc<RwLock<CaptureStore>>>,
+        cancel: Option<Arc<AtomicBool>>,
+        on_progress: Option<CaptureProgressCallback>,
+    ) -> Result<CaptureStore> {
+        let is_cancelled = || {
+            cancel
+                .as_ref()
+                .map(|c| c.load(Ordering::Relaxed))
+                .unwrap_or(false)
+        };
+        let emit_progress = |phase: &str, samples_captured: u64, target_samples: u64| {
+            if let Some(cb) = &on_progress {
+                let pct = if target_samples > 0 {
+                    ((samples_captured.min(target_samples) * 100) / target_samples).min(100) as u8
+                } else {
+                    0
+                };
+                cb(CaptureProgress {
+                    phase: phase.to_string(),
+                    sample_rate: plan.sample_rate,
+                    samples_captured,
+                    target_samples,
+                    percent: pct,
+                });
+            }
+        };
+
+        emit_progress("arming", 0, plan.actual_samples);
+
         // 1. Apply logic threshold voltage DAC code.
         self.wr_reg(VTH_ADDR, plan.vth_dac).await?;
 
@@ -659,22 +700,38 @@ impl<T: DslTransport> DsLogicController<T> {
             return Err(e);
         }
 
-        // 6. Wait for the 512-byte `ds_trigger_pos` header.
+        emit_progress("waiting_trigger", 0, plan.actual_samples);
+
+        // 6. Wait for the 512-byte `ds_trigger_pos` header (poll in 100ms slices when cancellable).
         let header_timeout = Duration::from_millis(plan.trigger_timeout_ms.max(1_000));
-        let hdr_bytes = match self.transport.next_bulk_in(header_timeout).await {
-            BulkInEvent::Data(buf) => buf,
-            BulkInEvent::Timeout => {
+        let hdr_start = Instant::now();
+        let hdr_bytes = loop {
+            if is_cancelled() {
                 self.abort_and_drain().await;
-                return Err(DriverError::Hardware(format!(
-                    "DSLogic timed out after {} ms waiting for trigger/capture header",
-                    plan.trigger_timeout_ms
-                )));
+                return Err(DriverError::Hardware("Capture stopped by user".into()));
             }
-            BulkInEvent::Error(e) => {
-                self.abort_and_drain().await;
-                return Err(DriverError::Hardware(format!(
-                    "DSLogic Bulk IN header transfer failed: {e}"
-                )));
+            let slice_timeout = if cancel.is_some() {
+                Duration::from_millis(100).min(header_timeout.saturating_sub(hdr_start.elapsed()))
+            } else {
+                header_timeout
+            };
+            match self.transport.next_bulk_in(slice_timeout.max(Duration::from_millis(1))).await {
+                BulkInEvent::Data(buf) => break buf,
+                BulkInEvent::Timeout => {
+                    if cancel.is_none() || hdr_start.elapsed() >= header_timeout {
+                        self.abort_and_drain().await;
+                        return Err(DriverError::Hardware(format!(
+                            "DSLogic timed out after {} ms waiting for trigger/capture header",
+                            plan.trigger_timeout_ms
+                        )));
+                    }
+                }
+                BulkInEvent::Error(e) => {
+                    self.abort_and_drain().await;
+                    return Err(DriverError::Hardware(format!(
+                        "DSLogic Bulk IN header transfer failed: {e}"
+                    )));
+                }
             }
         };
 
@@ -686,11 +743,11 @@ impl<T: DslTransport> DsLogicController<T> {
             }
         };
 
-        let target_bytes = if plan.stream {
-            plan.actual_bytes
+        let (target_samples, target_bytes) = if plan.stream {
+            (plan.actual_samples, plan.actual_bytes)
         } else {
             match header.adjusted_buffer_counts(plan.limit_samples, plan.enabled_channels.len()) {
-                Ok((_, bytes)) => bytes,
+                Ok((samples, bytes)) => (samples, bytes),
                 Err(e) => {
                     self.abort_and_drain().await;
                     return Err(e);
@@ -698,22 +755,66 @@ impl<T: DslTransport> DsLogicController<T> {
             }
         };
 
-        let mut unpacker =
-            CrossDataUnpacker::new(plan.sample_rate, &plan.enabled_channels, target_bytes)?;
+        let channels: Vec<ChannelInfo> = plan
+            .enabled_channels
+            .iter()
+            .enumerate()
+            .map(|(logical_idx, &hw_ch)| ChannelInfo::new(logical_idx, format!("D{hw_ch}")))
+            .collect();
+        let mut fresh_store = CaptureStore::new(plan.sample_rate, channels)?;
         if header.trigger_hit() {
-            unpacker.set_trigger_sample(Some(header.real_pos as u64));
+            fresh_store.set_trigger_sample(Some(header.real_pos as u64));
         }
+
+        // If a shared live_store was provided, publish the freshly initialized store into it
+        // so the desktop viewport can query live incoming waveforms during USB streaming.
+        let shared_store = if let Some(shared) = live_store {
+            if let Ok(mut guard) = shared.write() {
+                *guard = fresh_store;
+            }
+            shared
+        } else {
+            Arc::new(RwLock::new(fresh_store))
+        };
+
+        let mut decoder = CrossDataStreamDecoder::new(plan.enabled_channels.len(), target_bytes);
+        let phase_name = if plan.stream { "streaming" } else { "downloading" };
+        let mut last_emit = Instant::now();
+        emit_progress(phase_name, 0, target_samples);
 
         // 7. Stream `LA_CROSS_DATA` bulk IN payloads directly into planar `CaptureStore`.
         let data_timeout = Duration::from_secs(5);
-        while !unpacker.is_complete() {
+        let mut idle_start = Instant::now();
+        let mut stopped_early = false;
+
+        while !decoder.is_complete() {
+            if is_cancelled() {
+                stopped_early = true;
+                break;
+            }
             if self.transport.pending_bulk_in() == 0 {
                 self.transport.submit_bulk_in(plan.transfer_size);
             }
 
-            let buf = match self.transport.next_bulk_in(data_timeout).await {
-                BulkInEvent::Data(b) => b,
+            let slice_timeout = if cancel.is_some() {
+                Duration::from_millis(100)
+            } else {
+                data_timeout
+            };
+
+            let buf = match self.transport.next_bulk_in(slice_timeout).await {
+                BulkInEvent::Data(b) => {
+                    idle_start = Instant::now();
+                    b
+                }
                 BulkInEvent::Timeout => {
+                    if is_cancelled() {
+                        stopped_early = true;
+                        break;
+                    }
+                    if cancel.is_some() && idle_start.elapsed() < data_timeout {
+                        continue;
+                    }
                     let overflow = if plan.stream {
                         self.read_hw_status()
                             .await
@@ -730,7 +831,7 @@ impl<T: DslTransport> DsLogicController<T> {
                     }
                     return Err(DriverError::Hardware(format!(
                         "DSLogic data transfer timed out after receiving {}/{} bytes",
-                        unpacker.received_bytes(),
+                        decoder.received_bytes(),
                         target_bytes
                     )));
                 }
@@ -742,24 +843,51 @@ impl<T: DslTransport> DsLogicController<T> {
                 }
             };
 
-            if let Err(e) = unpacker.push_bytes(&buf) {
-                self.abort_and_drain().await;
-                return Err(e);
+            let push_res = {
+                let mut guard = shared_store.write().map_err(|_| {
+                    DriverError::Hardware("live capture store lock poisoned".into())
+                })?;
+                decoder.push_bytes_into(&mut guard, &buf).map(|()| guard.sample_count())
+            };
+            let samples_now = match push_res {
+                Ok(n) => n,
+                Err(e) => {
+                    self.abort_and_drain().await;
+                    return Err(e);
+                }
+            };
+
+            if last_emit.elapsed() >= Duration::from_millis(75) {
+                emit_progress(phase_name, samples_now, target_samples);
+                last_emit = Instant::now();
             }
 
             // Re-queue buffer if we still need more bytes beyond currently in-flight transfers.
             let in_flight_capacity =
                 (self.transport.pending_bulk_in() as u64) * (plan.transfer_size as u64);
-            let remaining = target_bytes.saturating_sub(unpacker.received_bytes());
+            let remaining = target_bytes.saturating_sub(decoder.received_bytes());
             if remaining > in_flight_capacity {
                 self.transport.submit_bulk_in(plan.transfer_size);
             }
         }
 
-        // 8. Clean shutdown: cancel leftover transfers, stop GPIF, read FPGA HW status.
-        self.finish_and_drain().await;
+        // 8. Clean shutdown: abort or finish GPIF, build pyramids, return finalized CaptureStore.
+        if stopped_early {
+            self.abort_and_drain().await;
+        } else {
+            self.finish_and_drain().await;
+        }
 
-        Ok(unpacker.finish())
+        let mut final_store = {
+            let mut guard = shared_store
+                .write()
+                .map_err(|_| DriverError::Hardware("live capture store lock poisoned".into()))?;
+            let empty = CaptureStore::with_default_channels(plan.sample_rate, 1)?;
+            std::mem::replace(&mut *guard, empty)
+        };
+        emit_progress("finalizing", final_store.sample_count(), target_samples);
+        final_store.build_pyramids();
+        Ok(final_store)
     }
 
     async fn finish_and_drain(&mut self) {

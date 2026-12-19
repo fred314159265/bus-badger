@@ -7,6 +7,7 @@ import {
   listDevices,
   loadSrBytes,
   loadSrFile,
+  onCaptureProgress,
   onJsFileChanged,
   onMcpActivity,
   onNativeFileDrop,
@@ -19,11 +20,13 @@ import {
   runNativeDecoder,
   runScriptDecoder,
   saveSrFile,
+  stopCapture,
   unwatchJsFile,
   watchJsFile,
   writeTextFile,
   type BackendDeviceInfo,
   type BackendTriggerSpec,
+  type CaptureProgressEvent,
   type CaptureSummaryResult,
   type SrLoadProgressEvent,
 } from "./backend/api";
@@ -165,21 +168,51 @@ function toBackendTriggerSpec(
   };
 }
 
+function syncChannelsToTier(
+  prevChannels: ChannelConfig[],
+  tier: 4 | 8 | 16,
+  resetDemoNames = false
+): ChannelConfig[] {
+  const byIdx = new Map(prevChannels.map((c) => [c.index, c]));
+  const total = Math.max(tier, prevChannels.length);
+  const out: ChannelConfig[] = [];
+  for (let idx = 0; idx < total; idx++) {
+    const prev = resetDemoNames ? undefined : byIdx.get(idx);
+    out.push({
+      index: idx,
+      name: prev?.name || `D${idx}`,
+      color: prev?.color ?? SIGNAL_PALETTE[idx % SIGNAL_PALETTE.length],
+      visible: idx < tier,
+      groupId: resetDemoNames ? null : (prev?.groupId ?? null),
+      initialLevel: prev?.initialLevel ?? 0,
+      finalLevel: prev?.finalLevel ?? 0,
+      edgeCount: prev?.edgeCount ?? 0,
+      stuckLevel: prev?.stuckLevel ?? null,
+    });
+  }
+  return out;
+}
+
 function createReadyHardwareTab(params: {
   id: string;
   device: BackendDeviceInfo;
 }): CaptureTab {
   const { id, device } = params;
   const maxCh = device.capabilities.max_channels >= 16 ? 16 : 8;
+  // Prefer USB Stream mode by default so real-time live display + multi-second captures work immediately
+  const streamPreset = device.capabilities.presets.find(
+    (p) => p.mode === "stream" && p.max_channels >= maxCh
+  );
   const defaultPreset =
+    streamPreset ??
     device.capabilities.presets.find((p) => p.mode === "buffer") ??
     device.capabilities.presets[0];
   const acqMode =
-    defaultPreset?.mode === "buffer"
-      ? device.capabilities.supports_rle
+    defaultPreset?.mode === "stream"
+      ? "stream"
+      : device.capabilities.supports_rle
         ? "buffer_rle"
-        : "buffer"
-      : "stream";
+        : "buffer";
   const sampleRateHz = defaultPreset?.supported_rates.includes(10_000_000)
     ? 10_000_000
     : defaultPreset?.supported_rates.includes(1_000_000)
@@ -187,17 +220,7 @@ function createReadyHardwareTab(params: {
       : (defaultPreset?.max_sample_rate ?? 1_000_000);
   const vthVolts = device.capabilities.voltage_threshold?.default_volts ?? 1.65;
 
-  const channels: ChannelConfig[] = Array.from({ length: maxCh }, (_, idx) => ({
-    index: idx,
-    name: `D${idx}`,
-    color: SIGNAL_PALETTE[idx % SIGNAL_PALETTE.length],
-    visible: idx < 8,
-    groupId: null,
-    initialLevel: 0,
-    finalLevel: 0,
-    edgeCount: 0,
-    stuckLevel: null,
-  }));
+  const channels = syncChannelsToTier([], maxCh, true);
 
   return {
     id,
@@ -213,7 +236,7 @@ function createReadyHardwareTab(params: {
       deviceName: device.model,
       channelTier: maxCh,
       sampleRateHz,
-      sampleCount: 200_000,
+      sampleCount: Math.min(20_000_000, Math.max(200_000, sampleRateHz)),
       vthVolts,
       vthLabel: vthVolts === 1.65 ? "3.3V CMOS" : `${vthVolts}V`,
       acqMode,
@@ -725,6 +748,7 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [availableDevices, setAvailableDevices] = useState<BackendDeviceInfo[]>([]);
   const [loadingSr, setLoadingSr] = useState<SrLoadingState | null>(null);
+  const [captureProgress, setCaptureProgress] = useState<CaptureProgressEvent | null>(null);
   const [newlyAddedAnalyzerId, setNewlyAddedAnalyzerId] = useState<string | null>(null);
   const [decodingAnalyzerId, setDecodingAnalyzerId] = useState<string | null>(null);
 
@@ -760,6 +784,17 @@ export function App() {
   const pendingJsAnalyzerIdRef = useRef<string | null>(null);
   const tabsRef = useRef<CaptureTab[]>(tabs);
   tabsRef.current = tabs;
+  const captureActionsRef = useRef<{
+    isCapturing: boolean;
+    canCapture: boolean;
+    start: () => void;
+    stop: () => void;
+  }>({
+    isCapturing: false,
+    canCapture: false,
+    start: () => {},
+    stop: () => {},
+  });
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -863,6 +898,24 @@ export function App() {
         return;
       }
       if (inInput) return;
+
+      // Space / F5 toggles Start / Stop capture on live & demo tabs
+      if (
+        (e.code === "Space" || e.key === " " || e.key === "F5") &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
+        if (captureActionsRef.current.canCapture) {
+          e.preventDefault();
+          if (captureActionsRef.current.isCapturing) {
+            captureActionsRef.current.stop();
+          } else {
+            captureActionsRef.current.start();
+          }
+          return;
+        }
+      }
 
       if (e.key === "]") {
         e.preventDefault();
@@ -1539,6 +1592,47 @@ export function App() {
     }
   }, [notify]);
 
+  // Subscribe to real-time hardware capture progress so waveforms stream onto the canvas live
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    onCaptureProgress((ev) => {
+      if (disposed) return;
+      if (ev.phase === "done") {
+        setCaptureProgress(null);
+        return;
+      }
+      setCaptureProgress(ev);
+      if (
+        (ev.phase === "streaming" || ev.phase === "downloading") &&
+        ev.samplesCaptured > 0
+      ) {
+        setTabs((prev) =>
+          prev.map((t) => {
+            if (t.id !== ev.sessionId) return t;
+            const chCount = Math.max(1, t.hardware.channelTier);
+            return {
+              ...t,
+              recordedSampleRate: ev.sampleRate || t.recordedSampleRate,
+              recordedSampleCount: ev.samplesCaptured,
+              memoryBytes: Math.ceil(ev.samplesCaptured / 8) * chCount,
+              viewport: { startSample: 0, endSample: Math.max(1, ev.samplesCaptured) },
+            };
+          })
+        );
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
   useEffect(() => {
     listDevices()
       .then((found) => {
@@ -1555,18 +1649,24 @@ export function App() {
     (dev: BackendDeviceInfo) => {
       updateActiveTab((t) => {
         const isReal = dev.driver_id !== "demo";
+        const maxCh = dev.capabilities.max_channels >= 16 ? 16 : 8;
+        const streamPreset = isReal
+          ? dev.capabilities.presets.find((p) => p.mode === "stream" && p.max_channels >= maxCh)
+          : null;
         const defaultPreset =
+          streamPreset ??
           (isReal ? dev.capabilities.presets.find((p) => p.mode === "buffer") : null) ??
           dev.capabilities.presets[0];
-        const maxCh = dev.capabilities.max_channels >= 16 ? 16 : 8;
         const nextVth =
           dev.capabilities.voltage_threshold?.default_volts ?? t.hardware.vthVolts;
         const nextAcqMode =
-          defaultPreset?.mode === "buffer"
-            ? dev.capabilities.supports_rle
-              ? "buffer_rle"
-              : "buffer"
-            : "stream";
+          defaultPreset?.mode === "stream"
+            ? "stream"
+            : defaultPreset?.mode === "buffer"
+              ? dev.capabilities.supports_rle
+                ? "buffer_rle"
+                : "buffer"
+              : "stream";
         const nextRate = defaultPreset?.supported_rates.includes(t.hardware.sampleRateHz)
           ? t.hardware.sampleRateHz
           : defaultPreset?.supported_rates.includes(10_000_000)
@@ -1574,10 +1674,14 @@ export function App() {
             : defaultPreset?.supported_rates.includes(1_000_000)
               ? 1_000_000
               : (defaultPreset?.max_sample_rate ?? 1_000_000);
+        const switchingFromDemo = isReal && isDemoDeviceId(t.hardware.deviceId);
         return {
           ...t,
           kind: isReal ? "live" : "demo",
           title: isReal ? `${dev.model} — Live` : "Demo — Mixed Bus",
+          channels: isReal ? syncChannelsToTier(t.channels, maxCh, switchingFromDemo) : t.channels,
+          groups: switchingFromDemo ? [] : t.groups,
+          analyzers: switchingFromDemo ? [] : t.analyzers,
           hardware: {
             ...t.hardware,
             deviceId: dev.id,
@@ -1585,10 +1689,13 @@ export function App() {
             channelTier: maxCh,
             acqMode: nextAcqMode,
             sampleRateHz: nextRate,
+            sampleCount: switchingFromDemo
+              ? Math.min(20_000_000, Math.max(200_000, nextRate))
+              : t.hardware.sampleCount,
             vthVolts: nextVth,
             vthLabel: nextVth === 1.65 ? "3.3V CMOS" : `${nextVth}V`,
             // Turn off demo's default SPI_CS# trigger when switching to real hardware so first capture succeeds immediately
-            trigger: isReal && isDemoDeviceId(t.hardware.deviceId)
+            trigger: switchingFromDemo
               ? {
                   ...t.hardware.trigger,
                   enabled: false,
@@ -1613,7 +1720,30 @@ export function App() {
     if (captureTimerRef.current) window.clearTimeout(captureTimerRef.current);
 
     if (isRealHw) {
-      // Real physical USB hardware capture — execute immediately against Rust nusb driver
+      // Real physical USB hardware capture — prepare channels to match selected tier & stream live
+      setCaptureProgress({
+        sessionId: targetTab.id,
+        phase: "arming",
+        sampleRate: targetTab.hardware.sampleRateHz,
+        samplesCaptured: 0,
+        targetSamples: targetTab.hardware.sampleCount,
+        percent: 0,
+      });
+      const wasDemoTab = targetTab.groups.length > 0 && targetTab.channels[0]?.name === "UART_RX";
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === targetTab.id
+            ? {
+                ...t,
+                channels: syncChannelsToTier(t.channels, t.hardware.channelTier, wasDemoTab),
+                groups: wasDemoTab ? [] : t.groups,
+                analyzers: wasDemoTab ? [] : t.analyzers,
+                glitches: [],
+              }
+            : t
+        )
+      );
+
       void (async () => {
         try {
           const hw = targetTab.hardware;
@@ -1632,9 +1762,7 @@ export function App() {
             trigger: triggerSpec,
           });
 
-          // Preserve user channel renames/colors/visibility when coming from an existing real capture;
-          // reset to clean D0..D15 when switching away from the demo tab.
-          const wasDemoTab = targetTab.groups.length > 0 && targetTab.channels[0]?.name === "UART_RX";
+          // Preserve user channel renames/colors; show all channels in the selected tier (e.g. all 16 when 16ch selected).
           const prevByIdx = new Map(targetTab.channels.map((c) => [c.index, c]));
           const channels: ChannelConfig[] = cap.channels.map((c) => {
             const prev = wasDemoTab ? undefined : prevByIdx.get(c.index);
@@ -1642,7 +1770,7 @@ export function App() {
               index: c.index,
               name: prev?.name || c.name || `D${c.index}`,
               color: prev?.color ?? SIGNAL_PALETTE[c.index % SIGNAL_PALETTE.length],
-              visible: prev ? prev.visible : c.edgeCount > 0 || c.index < 8,
+              visible: c.index < hw.channelTier,
               groupId: null,
               initialLevel: c.initialLevel,
               finalLevel: c.finalLevel,
@@ -1729,6 +1857,7 @@ export function App() {
         } catch (err) {
           notify(`Hardware capture failed: ${String(err)}`);
         } finally {
+          setCaptureProgress(null);
           setIsCapturing(false);
         }
       })();
@@ -1776,12 +1905,25 @@ export function App() {
 
   const handleStopCapture = () => {
     if (captureTimerRef.current) window.clearTimeout(captureTimerRef.current);
+    if (activeTab && !isDemoDeviceId(activeTab.hardware.deviceId)) {
+      void stopCapture(activeTab.id);
+      notify("Stopping hardware capture…");
+      return;
+    }
+    setCaptureProgress(null);
     setIsCapturing(false);
     notify("Capture stopped");
   };
 
   const handleForceTrigger = () => {
     handleStartCapture("immediate");
+  };
+
+  captureActionsRef.current = {
+    isCapturing,
+    canCapture: Boolean(activeTab && activeTab.kind !== "file"),
+    start: () => handleStartCapture(),
+    stop: handleStopCapture,
   };
 
   const handleNewTab = async (kind: "live" | "demo" | "file", customTitle?: string) => {
@@ -2236,15 +2378,24 @@ export function App() {
         tab={activeTab}
         availableDevices={availableDevices}
         isCapturing={isCapturing}
+        captureProgress={captureProgress}
         triggerDrawerOpen={triggerDrawerOpen}
         onToggleTriggerDrawer={() => setTriggerDrawerOpen((v) => !v)}
         onSelectDevice={handleSelectDevice}
         onRescanDevices={handleRescanDevices}
         onUpdateHardware={(patch: Partial<HardwareAcquisitionSettings>) =>
-          updateActiveTab((t) => ({
-            ...t,
-            hardware: { ...t.hardware, ...patch },
-          }))
+          updateActiveTab((t) => {
+            const nextHw = { ...t.hardware, ...patch };
+            const nextChannels =
+              patch.channelTier !== undefined
+                ? syncChannelsToTier(t.channels, patch.channelTier, false)
+                : t.channels;
+            return {
+              ...t,
+              hardware: nextHw,
+              channels: nextChannels,
+            };
+          })
         }
         onToggleTriggerEnabled={() =>
           updateActiveTab((t) => ({

@@ -12,7 +12,7 @@ import {
   Square,
   Zap,
 } from "lucide-react";
-import type { BackendDeviceInfo } from "../backend/api";
+import type { BackendDeviceInfo, CaptureProgressEvent } from "../backend/api";
 import {
   formatDuration,
   formatSampleCount,
@@ -27,6 +27,7 @@ interface ContextualBarProps {
   tab: CaptureTab;
   availableDevices: BackendDeviceInfo[];
   isCapturing: boolean;
+  captureProgress?: CaptureProgressEvent | null;
   triggerDrawerOpen: boolean;
   onToggleTriggerDrawer: () => void;
   onSelectDevice: (device: BackendDeviceInfo) => void;
@@ -55,7 +56,24 @@ const DEFAULT_SAMPLE_RATES = [
   100_000_000,
 ];
 
-const SAMPLE_COUNTS = [16_384, 65_536, 100_000, 200_000, 500_000, 1_000_000, 2_000_000, 4_000_000, 10_000_000];
+const DURATION_PRESETS_SEC = [
+  0.001,
+  0.005,
+  0.01,
+  0.02,
+  0.05,
+  0.1,
+  0.25,
+  0.5,
+  1,
+  2,
+  5,
+  10,
+  30,
+  60,
+];
+
+const MAX_HOST_SAMPLES = 250_000_000;
 
 const VTH_PRESETS = [
   { label: "1.2V CMOS", volts: 0.6 },
@@ -94,6 +112,7 @@ export function ContextualBar({
   tab,
   availableDevices,
   isCapturing,
+  captureProgress,
   triggerDrawerOpen,
   onToggleTriggerDrawer,
   onSelectDevice,
@@ -169,6 +188,41 @@ export function ContextualBar({
     if (maxCh >= 4) tiers.push(4);
     return tiers;
   }, [activeDevice]);
+
+  // Build duration-based capture depth options (1 ms .. 60 s) scaled to the active sample rate,
+  // respecting hardware SDRAM limits in Buffer Raw mode while allowing multi-second captures in Stream/RLE.
+  const supportedSampleCounts = useMemo(() => {
+    const rate = Math.max(1_000, tab.hardware.sampleRateHz);
+    const chCount = Math.max(1, tab.hardware.channelTier);
+    const memBits = activeDevice?.capabilities.presets.find(
+      (p) => p.hardware_memory_bits
+    )?.hardware_memory_bits;
+    const maxRawBufferSamples =
+      tab.hardware.acqMode === "buffer" && memBits
+        ? Math.floor(memBits / chCount) & ~1023
+        : MAX_HOST_SAMPLES;
+    const ceiling = Math.min(MAX_HOST_SAMPLES, Math.max(16_384, maxRawBufferSamples));
+
+    const seen = new Set<number>();
+    const out: number[] = [];
+    for (const sec of DURATION_PRESETS_SEC) {
+      const raw = Math.round(sec * rate);
+      const aligned = Math.max(1024, (raw + 1023) & ~1023);
+      if (aligned > ceiling) continue;
+      if (!seen.has(aligned)) {
+        seen.add(aligned);
+        out.push(aligned);
+      }
+    }
+    if (tab.hardware.acqMode === "buffer" && memBits && !seen.has(ceiling)) {
+      out.push(ceiling);
+    }
+    if (!seen.has(tab.hardware.sampleCount) && tab.hardware.sampleCount <= ceiling) {
+      out.push(tab.hardware.sampleCount);
+      out.sort((a, b) => a - b);
+    }
+    return out.length > 0 ? out : [16_384, 65_536, 1_000_000];
+  }, [activeDevice, tab.hardware.sampleRateHz, tab.hardware.channelTier, tab.hardware.acqMode, tab.hardware.sampleCount]);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -284,9 +338,9 @@ export function ContextualBar({
                     onChange={(e) => onUpdateHardware({ sampleCount: Number(e.target.value) })}
                     className="config-inline-chip"
                   >
-                    {SAMPLE_COUNTS.map((c) => (
+                    {supportedSampleCounts.map((c) => (
                       <option key={c} value={c}>
-                        {formatSampleCount(c)}
+                        {formatDuration(c, hw.sampleRateHz)} ({formatSampleCount(c)})
                       </option>
                     ))}
                   </select>
@@ -459,9 +513,9 @@ export function ContextualBar({
               <ChevronDown size={11} style={{ color: "var(--text-muted)" }} />
             </button>
             {openMenu === "depth" && (
-              <div className="popover-menu" style={{ minWidth: 200 }}>
-                <div className="popover-section-label">Capture depth</div>
-                {SAMPLE_COUNTS.map((c) => (
+              <div className="popover-menu" style={{ minWidth: 210, maxHeight: 300, overflowY: "auto" }}>
+                <div className="popover-section-label">Capture range</div>
+                {supportedSampleCounts.map((c) => (
                   <button
                     key={c}
                     type="button"
@@ -614,12 +668,26 @@ export function ContextualBar({
         {isCapturing ? (
           <>
             <span className="armed-pill mono">
-              <span className="status-dot warn" /> Armed · Waiting
+              <span className="status-dot warn" />
+              {captureProgress && captureProgress.phase === "streaming"
+                ? `Streaming ${formatSampleCount(captureProgress.samplesCaptured)} / ${formatSampleCount(captureProgress.targetSamples)} (${captureProgress.percent}%)`
+                : captureProgress && captureProgress.phase === "downloading"
+                  ? `Downloading ${captureProgress.percent}%`
+                  : captureProgress && captureProgress.phase === "finalizing"
+                    ? "Indexing…"
+                    : captureProgress && captureProgress.phase === "arming"
+                      ? "Arming FPGA…"
+                      : "Waiting for trigger…"}
             </span>
             <button type="button" className="btn-chip" onClick={onForceTrigger}>
               <Zap size={12} /> Force
             </button>
-            <button type="button" className="btn-danger" onClick={onStopCapture}>
+            <button
+              type="button"
+              className="btn-danger"
+              onClick={onStopCapture}
+              title="Stop capture and keep captured samples (Space)"
+            >
               <Square size={11} fill="currentColor" /> Stop
             </button>
           </>
