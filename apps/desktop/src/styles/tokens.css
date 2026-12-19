@@ -1,62 +1,65 @@
-/* Bus Badger Design System Tokens — Paired Midnight Bench (Dark) & Daylight Lab (Light) */
+/* Bus Badger Instrument Design Tokens — Neutral Charcoal (Dark) & Lab Paper (Light) */
 
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
 
-  /* Core Surfaces */
-  --bg-canvas: #0b1220;
-  --bg-surface: #0f172a;
-  --bg-panel: #111b2e;
-  --bg-elevated: #17233a;
-  --bg-hover: #1c2a45;
-  --bg-active: #1f334f;
-  --bg-input: #0a101d;
+  /* 4 Clearly Distinguishable Neutral Charcoal Surface Levels (zero blue/navy tint) */
+  --bg-canvas: #141416;    /* L0: Deep waveform & editor well */
+  --bg-surface: #1b1b1e;   /* L1: Top bars, minimap, workbench, ruler */
+  --bg-panel: #222226;     /* L2: Channel gutter, inspector drawer, active tab, headers */
+  --bg-elevated: #2a2a2f;  /* L3: Popovers, menus, floating HUDs, active inputs */
+  --bg-hover: #303036;
+  --bg-active: #393941;
+  --bg-input: #161619;
 
-  /* Hairlines & Dividers */
-  --border-subtle: #1b2840;
-  --border-default: #253654;
-  --border-strong: #354c73;
+  /* Crisp Neutral Grey Hairlines & Dividers */
+  --border-subtle: #2b2b30;
+  --border-default: #37373e;
+  --border-strong: #4c4c56;
 
-  /* Foreground Typography (>= 4.5:1 contrast) */
-  --text-primary: #eef2f8;
-  --text-secondary: #a5b4cc;
-  --text-muted: #788aa6;
-  --text-inverse: #061312;
+  /* High-Contrast Neutral Foreground Typography (>= 4.5:1) */
+  --text-primary: #e8e8ec;
+  --text-secondary: #a2a2ac;
+  --text-muted: #767680;
+  --text-inverse: #0c1413;
 
-  /* Brand & Semantic Accents */
+  /* Disciplined Accent: Teal ONLY for primary actions & active selections */
   --accent: #14b8a6;
   --accent-hover: #2dd4bf;
-  --accent-soft: rgba(20, 184, 166, 0.16);
-  --accent-border: rgba(20, 184, 166, 0.45);
+  --accent-soft: rgba(20, 184, 166, 0.12);
+  --accent-border: rgba(20, 184, 166, 0.42);
 
+  /* Semantic Diagnostics (Errors, Warnings, Armed/OK states only) */
   --status-ok: #22c55e;
-  --status-ok-bg: rgba(34, 197, 94, 0.15);
-  --status-warn: #f59e0b;
-  --status-warn-bg: rgba(245, 158, 11, 0.16);
-  --status-err: #f87171;
-  --status-err-strong: #ef4444;
-  --status-err-bg: rgba(239, 68, 68, 0.18);
+  --status-ok-bg: rgba(34, 197, 94, 0.12);
+  --status-warn: #e5a00d;
+  --status-warn-bg: rgba(229, 160, 13, 0.14);
+  --status-err: #f06565;
+  --status-err-strong: #dc4a4a;
+  --status-err-bg: rgba(220, 74, 74, 0.14);
 
   /* Dual Non-Trace Cursor & Trigger Accents */
-  --cursor-a: #22d3ee;
+  --cursor-a: #38bdf8;
   --cursor-b: #f472b6;
-  --trigger-accent: #f59e0b;
+  --trigger-line: #e5a00d;
+  --trigger-accent: #e5a00d;
   --marker-accent: #a78bfa;
-  --correlation-band: rgba(56, 189, 248, 0.12);
+  --correlation-band: rgba(232, 232, 236, 0.06);
 
-  /* Grid & Waveform Surface */
-  --grid-major: rgba(148, 163, 184, 0.14);
-  --grid-minor: rgba(148, 163, 184, 0.06);
-  --grid-sample: rgba(148, 163, 184, 0.12);
-  --row-divider: rgba(148, 163, 184, 0.1);
+  /* Waveform Grid & Protocol Surface */
+  --grid-line: rgba(255, 255, 255, 0.055);
+  --grid-major: rgba(255, 255, 255, 0.09);
+  --grid-minor: rgba(255, 255, 255, 0.035);
+  --grid-sample: rgba(255, 255, 255, 0.08);
+  --row-divider: rgba(255, 255, 255, 0.065);
   --row-alt: rgba(255, 255, 255, 0.015);
-  --decoder-pill-bg: #16233a;
-  --decoder-pill-border: #334a70;
-  --decoder-hla-bg: rgba(20, 184, 166, 0.16);
-  --decoder-hla-border: rgba(45, 212, 191, 0.55);
+  --decoder-pill-bg: #232328;
+  --decoder-pill-border: #484852;
+  --decoder-hla-bg: #1e2324;
+  --decoder-hla-border: rgba(20, 184, 166, 0.5);
 
-  /* Deterministic Bus-Family Signal Colors (Dark) */
+  /* Preserved Functional Signal Channel Colors (high legibility on #141416) */
   --sig-uart: #fbbf24;
   --sig-spi-clk: #38bdf8;
   --sig-spi-mosi: #60a5fa;
@@ -64,75 +67,77 @@
   --sig-spi-cs: #2dd4bf;
   --sig-i2c-scl: #10b981;
   --sig-i2c-sda: #34d399;
-  --sig-glitch: #f87171;
+  --sig-glitch: #f06565;
   --sig-gpio-a: #a78bfa;
   --sig-gpio-b: #c084fc;
   --sig-gpio-c: #93c5fd;
   --sig-gpio-d: #67e8f9;
 
-  /* Elevation & Popovers */
-  --shadow-popover: 0 12px 28px rgba(2, 6, 16, 0.55);
-  --scrollbar-thumb: #2b3e60;
-  --scrollbar-thumb-hover: #3f5884;
-  --selection-bg: rgba(20, 184, 166, 0.3);
+  /* Grounded Elevation & Browser Chrome */
+  --shadow-popover: 0 4px 14px rgba(0, 0, 0, 0.48);
+  --scrollbar-thumb: #3b3b42;
+  --scrollbar-thumb-hover: #52525c;
+  --selection-bg: rgba(20, 184, 166, 0.28);
 }
 
 [data-theme="light"] {
   color-scheme: light;
 
-  /* Core Surfaces */
+  /* Neutral Lab Daylight Grey Surface Hierarchy */
   --bg-canvas: #ffffff;
-  --bg-surface: #f8fafc;
-  --bg-panel: #eef2f6;
+  --bg-surface: #f4f4f6;
+  --bg-panel: #eaecef;
   --bg-elevated: #ffffff;
-  --bg-hover: #e2e8f0;
-  --bg-active: #d7e3ee;
+  --bg-hover: #e1e3e8;
+  --bg-active: #d5d8df;
   --bg-input: #ffffff;
 
-  /* Hairlines & Dividers */
-  --border-subtle: #dde4ee;
-  --border-default: #cbd5e1;
-  --border-strong: #94a3b8;
+  /* Crisp Neutral Borders */
+  --border-subtle: #dcdde2;
+  --border-default: #c8cad1;
+  --border-strong: #9fa3ae;
 
-  /* Foreground Typography (>= 4.5:1 contrast) */
-  --text-primary: #0f172a;
-  --text-secondary: #334155;
-  --text-muted: #55647a;
+  /* Foreground Typography (>= 4.5:1) */
+  --text-primary: #18181b;
+  --text-secondary: #4a4a54;
+  --text-muted: #6c6c78;
   --text-inverse: #ffffff;
 
-  /* Brand & Semantic Accents */
+  /* Disciplined Teal Accent */
   --accent: #0d9488;
   --accent-hover: #0f766e;
-  --accent-soft: rgba(13, 148, 136, 0.12);
-  --accent-border: rgba(13, 148, 136, 0.45);
+  --accent-soft: rgba(13, 148, 136, 0.1);
+  --accent-border: rgba(13, 148, 136, 0.42);
 
   --status-ok: #15803d;
-  --status-ok-bg: rgba(21, 128, 61, 0.12);
+  --status-ok-bg: rgba(21, 128, 61, 0.1);
   --status-warn: #b45309;
-  --status-warn-bg: rgba(217, 119, 6, 0.14);
+  --status-warn-bg: rgba(180, 83, 9, 0.11);
   --status-err: #b91c1c;
   --status-err-strong: #dc2626;
-  --status-err-bg: rgba(220, 38, 38, 0.12);
+  --status-err-bg: rgba(220, 38, 38, 0.1);
 
-  /* Dual Non-Trace Cursor & Trigger Accents (never black!) */
-  --cursor-a: #2563eb;
+  /* Dual Non-Trace Cursor & Trigger Accents */
+  --cursor-a: #0284c7;
   --cursor-b: #db2777;
+  --trigger-line: #d97706;
   --trigger-accent: #d97706;
   --marker-accent: #7c3aed;
-  --correlation-band: rgba(37, 99, 235, 0.1);
+  --correlation-band: rgba(24, 24, 27, 0.05);
 
-  /* Grid & Waveform Surface */
-  --grid-major: rgba(15, 23, 42, 0.12);
-  --grid-minor: rgba(15, 23, 42, 0.05);
-  --grid-sample: rgba(15, 23, 42, 0.09);
-  --row-divider: #e2e8f0;
-  --row-alt: rgba(15, 23, 42, 0.018);
-  --decoder-pill-bg: #eef2f7;
-  --decoder-pill-border: #94a3b8;
-  --decoder-hla-bg: rgba(13, 148, 136, 0.12);
-  --decoder-hla-border: rgba(13, 148, 136, 0.55);
+  /* Waveform Grid & Protocol Surface */
+  --grid-line: rgba(24, 24, 27, 0.075);
+  --grid-major: rgba(24, 24, 27, 0.11);
+  --grid-minor: rgba(24, 24, 27, 0.045);
+  --grid-sample: rgba(24, 24, 27, 0.08);
+  --row-divider: #e2e3e8;
+  --row-alt: rgba(24, 24, 27, 0.015);
+  --decoder-pill-bg: #f1f2f5;
+  --decoder-pill-border: #a1a5b0;
+  --decoder-hla-bg: #ebf5f4;
+  --decoder-hla-border: rgba(13, 148, 136, 0.5);
 
-  /* Deterministic Bus-Family Signal Colors (Light: saturated 600-700 inks, never harsh #000) */
+  /* Functional Signal Colors (Light: high-contrast 600-700 inks) */
   --sig-uart: #b45309;
   --sig-spi-clk: #0369a1;
   --sig-spi-mosi: #1d4ed8;
@@ -146,16 +151,19 @@
   --sig-gpio-c: #2563eb;
   --sig-gpio-d: #0e7490;
 
-  /* Elevation & Popovers */
-  --shadow-popover: 0 10px 26px rgba(15, 23, 42, 0.16);
-  --scrollbar-thumb: #b7c4d6;
-  --scrollbar-thumb-hover: #8ca0bc;
-  --selection-bg: rgba(13, 148, 136, 0.22);
+  /* Elevation & Browser Chrome */
+  --shadow-popover: 0 4px 14px rgba(0, 0, 0, 0.12);
+  --scrollbar-thumb: #c0c2ca;
+  --scrollbar-thumb-hover: #9a9da8;
+  --selection-bg: rgba(13, 148, 136, 0.2);
 }
 
 :root {
-  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "IBM Plex Sans", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --radius-xs: 2px;
+  --radius-sm: 3px;
+  --radius-md: 4px;
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -176,7 +184,7 @@ body,
   background: var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.35;
   -webkit-font-smoothing: antialiased;
 }
@@ -187,8 +195,8 @@ body,
 }
 
 :focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
 }
 
 .mono {
@@ -200,7 +208,7 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-/* Custom Instrument Scrollbars */
+/* Precision Instrument Scrollbars */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
@@ -212,7 +220,7 @@ body,
 
 ::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb);
-  border-radius: 4px;
+  border-radius: 0;
   border: 2px solid transparent;
   background-clip: padding-box;
 }

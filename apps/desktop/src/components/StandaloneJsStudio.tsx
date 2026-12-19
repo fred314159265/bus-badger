@@ -7,7 +7,7 @@ import {
   ExternalLink,
   Moon,
   Play,
-  Sparkles,
+  Braces,
   Sun,
 } from "lucide-react";
 import { JS_TEMPLATES } from "../templates/jsTemplates";
@@ -153,7 +153,7 @@ export function StandaloneJsStudio() {
             notify("Requested LLM prompt copy from main window");
           }}
         >
-          <Sparkles size={12} /> Copy LLM Prompt (A–B)
+          <Braces size={12} /> Copy LLM Prompt (A–B)
         </button>
         <button
           type="button"

@@ -142,7 +142,7 @@ export function TopTabBar({
 
           {plusOpen && (
             <div className="popover-menu" role="menu">
-              <div className="popover-section-label">NEW SESSION</div>
+              <div className="popover-section-label">New session</div>
               <button
                 type="button"
                 className="popover-item"
@@ -207,10 +207,10 @@ export function TopTabBar({
           type="button"
           className="btn-icon"
           onClick={onToggleTheme}
-          title={theme === "dark" ? "Switch to Daylight Lab (Light)" : "Switch to Midnight Bench (Dark)"}
+          title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
           aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
         >
-          {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+          {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
         </button>
       </div>
     </header>

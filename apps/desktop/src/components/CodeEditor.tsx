@@ -66,11 +66,11 @@ export function CodeEditor({ value, theme, errorLine, onChange, onRun }: CodeEdi
         },
         ".cm-activeLine": {
           backgroundColor:
-            theme === "dark" ? "rgba(20, 184, 166, 0.08)" : "rgba(13, 148, 136, 0.08)",
+            theme === "dark" ? "rgba(255, 255, 255, 0.04)" : "rgba(0, 0, 0, 0.035)",
         },
         ".cm-activeLineGutter": {
           backgroundColor:
-            theme === "dark" ? "rgba(20, 184, 166, 0.14)" : "rgba(13, 148, 136, 0.12)",
+            theme === "dark" ? "rgba(255, 255, 255, 0.06)" : "rgba(0, 0, 0, 0.05)",
           color: "var(--text-primary)",
         },
         ".cm-cursor": {

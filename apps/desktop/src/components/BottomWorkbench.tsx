@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowUpRight,
+  Braces,
   Check,
   ChevronDown,
   Code2,
@@ -14,7 +15,6 @@ import {
   Play,
   Save,
   Search,
-  Sparkles,
   Table2,
   Terminal,
   X,
@@ -821,7 +821,7 @@ export function BottomWorkbench({
                   </button>
                   {templateMenuOpen && (
                     <div className="popover-menu align-right align-top" style={{ minWidth: 215 }}>
-                      <div className="popover-section-label">LOAD STARTER TEMPLATE</div>
+                      <div className="popover-section-label">Starter templates</div>
                       {JS_TEMPLATES.map((tpl) => (
                         <button
                           key={tpl.id}
@@ -850,7 +850,7 @@ export function BottomWorkbench({
                       onClick={() => copyPrompt("cursor_ab")}
                       title="Copy API contract + Cursor A–B upstream frames + script for your LLM"
                     >
-                      <Sparkles size={11} /> Copy LLM Prompt (A–B)
+                      <Braces size={11} /> Copy LLM Prompt (A–B)
                     </button>
                     <button
                       type="button"
@@ -867,7 +867,7 @@ export function BottomWorkbench({
                   </div>
                   {promptMenuOpen && (
                     <div className="popover-menu align-right align-top" style={{ minWidth: 245 }}>
-                      <div className="popover-section-label">LLM CONTEXT SCOPE</div>
+                      <div className="popover-section-label">LLM context scope</div>
                       <button
                         type="button"
                         className="popover-item"

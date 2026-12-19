@@ -82,14 +82,14 @@ export function ExportModal({
     const h = out.height / dpr;
 
     ctx.scale(dpr, dpr);
-    ctx.fillStyle = lightSnapshot ? "#f8fafc" : "#0b111b";
+    ctx.fillStyle = lightSnapshot ? "#f4f4f6" : "#141416";
     ctx.fillRect(0, 0, w, h);
 
     // Header metadata strip
-    ctx.fillStyle = lightSnapshot ? "#0f172a" : "#e6edf3";
+    ctx.fillStyle = lightSnapshot ? "#18181b" : "#e8e8ec";
     ctx.font = "600 13px 'IBM Plex Sans', sans-serif";
     ctx.fillText(`Bus Badger — ${tab.title}`, 14, 22);
-    ctx.fillStyle = lightSnapshot ? "#475569" : "#94a3b8";
+    ctx.fillStyle = lightSnapshot ? "#4a4a54" : "#a2a2ac";
     ctx.font = "500 11px 'JetBrains Mono', monospace";
     const span =
       range === "cursor_ab"
@@ -172,9 +172,9 @@ export function ExportModal({
           </button>
         </div>
 
-        <div style={{ padding: 14, display: "flex", flexDirection: "column", gap: 14 }}>
+        <div style={{ display: "flex", flexDirection: "column" }}>
           {/* Annotated Snapshot */}
-          <div className="analyzer-item" style={{ padding: 10 }}>
+          <div className="analyzer-item" style={{ padding: "12px 14px" }}>
             <div style={{ fontWeight: 600, fontSize: 12.5 }}>
               Annotated Waveform Snapshot (GitHub / Docs)
             </div>
@@ -210,26 +210,26 @@ export function ExportModal({
           </div>
 
           {/* Data / Archive Exports */}
-          <div className="analyzer-item" style={{ padding: 10 }}>
+          <div className="analyzer-item" style={{ padding: "12px 14px" }}>
             <div style={{ fontWeight: 600, fontSize: 12.5 }}>Capture & Session Files</div>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 6 }}>
-              <button type="button" className="btn-chip" onClick={() => void onSaveSr()}>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
+              <button type="button" className="btn-chip outlined" onClick={() => void onSaveSr()}>
                 <FileText size={12} /> Save .sr Archive
               </button>
-              <button type="button" className="btn-chip" onClick={() => void onExportCapture("vcd")}>
+              <button type="button" className="btn-chip outlined" onClick={() => void onExportCapture("vcd")}>
                 <Waves size={12} /> Export .vcd
               </button>
-              <button type="button" className="btn-chip" onClick={() => void onExportCapture("csv")}>
+              <button type="button" className="btn-chip outlined" onClick={() => void onExportCapture("csv")}>
                 <FileSpreadsheet size={12} /> Export .csv
               </button>
-              <button type="button" className="btn-chip" onClick={() => void exportSessionJson()}>
+              <button type="button" className="btn-chip outlined" onClick={() => void exportSessionJson()}>
                 <FileCode2 size={12} /> Save Session JSON
               </button>
             </div>
           </div>
 
           {/* Reproducible CLI Command */}
-          <div className="analyzer-item" style={{ padding: 10 }}>
+          <div className="analyzer-item" style={{ padding: "12px 14px", borderBottom: "none" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <span style={{ fontWeight: 600, fontSize: 12.5 }}>Reproducible CLI Automation</span>
               <button type="button" className="config-inline-chip" onClick={copyCli}>

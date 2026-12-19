@@ -118,11 +118,11 @@ export function MinimapStrip({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const cs = getComputedStyle(document.documentElement);
-    const bg = cs.getPropertyValue("--bg-canvas").trim() || "#0b111b";
+    const bg = cs.getPropertyValue("--bg-canvas").trim() || "#141416";
     const accent = cs.getPropertyValue("--accent").trim() || "#14b8a6";
-    const trigColor = cs.getPropertyValue("--trigger-line").trim() || "#f59e0b";
-    const errColor = cs.getPropertyValue("--status-err-strong").trim() || "#ef4444";
-    const textMuted = cs.getPropertyValue("--text-muted").trim() || "#64748b";
+    const trigColor = cs.getPropertyValue("--trigger-line").trim() || "#e5a00d";
+    const errColor = cs.getPropertyValue("--status-err-strong").trim() || "#dc4a4a";
+    const textMuted = cs.getPropertyValue("--text-muted").trim() || "#767680";
     bgColorsRef.current = { accent, textMuted };
 
     ctx.fillStyle = bg;
@@ -136,7 +136,7 @@ export function MinimapStrip({
     activeChs.forEach((ch, idx) => {
       const y = 5 + idx * bandH;
       ctx.fillStyle = ch.color;
-      ctx.globalAlpha = 0.28;
+      ctx.globalAlpha = 0.22;
       ctx.fillRect(0, y, w, Math.max(1, bandH - 1));
     });
     ctx.globalAlpha = 1;
@@ -281,10 +281,10 @@ export function MinimapStrip({
     const rectW = Math.max(6, rawW);
     const rectX = Math.max(0, Math.min(w - rectW, vx1 - (rectW - rawW) / 2));
 
-    ctx.fillStyle = theme === "dark" ? "rgba(20, 184, 166, 0.22)" : "rgba(13, 148, 136, 0.20)";
+    ctx.fillStyle = theme === "dark" ? "rgba(20, 184, 166, 0.14)" : "rgba(13, 148, 136, 0.14)";
     ctx.fillRect(rectX, 1, rectW, h - 2);
     ctx.strokeStyle = accent;
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 1.25;
     ctx.strokeRect(rectX + 0.5, 1.5, rectW - 1, h - 3);
 
     if (rawW < 10) {
@@ -499,8 +499,8 @@ export function MinimapStrip({
           </div>
 
           {glitchOpen && (
-            <div className="popover-menu align-right" style={{ minWidth: 250, padding: 8 }}>
-              <div className="popover-section-label">GLITCH CRITERIA</div>
+            <div className="popover-menu align-right" style={{ minWidth: 250, padding: 6 }}>
+              <div className="popover-section-label">Glitch criteria</div>
               <button
                 type="button"
                 className={`popover-item${tab.glitchRule.mode === "runt_ratio" ? " selected" : ""}`}
@@ -533,7 +533,7 @@ export function MinimapStrip({
               </button>
 
               <div className="popover-divider" />
-              <div className="popover-section-label">CHANNEL SCOPE</div>
+              <div className="popover-section-label">Channel scope</div>
               {(
                 [
                   ["non_clock", "Non-Clock Channels (Recommended)"],
@@ -554,10 +554,11 @@ export function MinimapStrip({
           )}
         </div>
 
+        <span className="toolbar-sep" aria-hidden="true" />
         <button
           type="button"
           className="btn-chip mono"
-          style={{ height: 24, padding: "0 6px", fontSize: 11 }}
+          style={{ height: 22, padding: "0 6px", fontSize: 11 }}
           onClick={onJumpToTrigger}
           title="Center viewport on Trigger T (Shortcut: T)"
         >
@@ -566,7 +567,7 @@ export function MinimapStrip({
         <button
           type="button"
           className="btn-chip"
-          style={{ height: 24, padding: "0 6px", fontSize: 11 }}
+          style={{ height: 22, padding: "0 6px", fontSize: 11 }}
           onClick={onZoomFit}
           title="Zoom to fit entire capture (Shortcut: F)"
         >
@@ -576,16 +577,17 @@ export function MinimapStrip({
         <button
           type="button"
           className="btn-chip mono"
-          style={{ height: 24, padding: "0 6px", fontSize: 11 }}
+          style={{ height: 22, padding: "0 6px", fontSize: 11 }}
           onClick={onZoomOneToOne}
           title="Zoom to 1:1 sample detail around center"
         >
           1:1
         </button>
+        <span className="toolbar-sep" aria-hidden="true" />
         <button
           type="button"
           className={`btn-chip${tab.cursorsEnabled ? " active" : ""}`}
-          style={{ height: 24, padding: "0 6px", fontSize: 11 }}
+          style={{ height: 22, padding: "0 6px", fontSize: 11 }}
           onClick={onToggleCursors}
           title="Toggle dual A/B measurement cursors"
         >
@@ -595,7 +597,7 @@ export function MinimapStrip({
         <button
           type="button"
           className={`btn-chip${tab.snapEnabled ? " active" : ""}`}
-          style={{ height: 24, padding: "0 6px", fontSize: 11 }}
+          style={{ height: 22, padding: "0 6px", fontSize: 11 }}
           onClick={onToggleSnap}
           title="Toggle magnetic edge snapping for cursors"
         >

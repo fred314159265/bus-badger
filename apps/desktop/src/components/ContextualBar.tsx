@@ -116,16 +116,25 @@ export function ContextualBar({
       <div className="contextual-bar" ref={barRef}>
         <div className="contextual-left">
           <span className="provenance-badge" title="Read-only provenance of loaded .sr archive">
-            <FileCheck2 size={13} style={{ color: "var(--accent)" }} />
+            <FileCheck2 size={13} style={{ color: "var(--text-secondary)" }} />
             <strong style={{ color: "var(--text-primary)", fontWeight: 600 }}>
               {tab.title}
             </strong>
           </span>
-          <span className="provenance-badge mono">
-            {formatSampleRate(tab.recordedSampleRate)} ·{" "}
-            {formatDuration(tab.recordedSampleCount, tab.recordedSampleRate)} (
-            {formatSampleCount(tab.recordedSampleCount)}) · {tab.channels.length}ch · Read-only
-            Archive
+          <span className="toolbar-sep" aria-hidden="true" />
+          <span className="provenance-badge tabular">
+            <span className="mono">{formatSampleRate(tab.recordedSampleRate)}</span>
+            <span>·</span>
+            <span className="mono">
+              {formatDuration(tab.recordedSampleCount, tab.recordedSampleRate)}
+            </span>
+            <span className="mono" style={{ color: "var(--text-muted)" }}>
+              ({formatSampleCount(tab.recordedSampleCount)})
+            </span>
+            <span>·</span>
+            <span className="mono">{tab.channels.length}ch</span>
+            <span>·</span>
+            <span style={{ color: "var(--text-muted)" }}>Read-only archive</span>
           </span>
         </div>
 
@@ -182,7 +191,7 @@ export function ContextualBar({
           </button>
           {openMenu === "compact" && (
             <div className="popover-menu" style={{ minWidth: 260, padding: 8 }}>
-              <div className="popover-section-label">ACQUISITION SETUP</div>
+              <div className="popover-section-label">Acquisition setup</div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "4px 6px" }}>
                 <label style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
                   <span>Sample Rate</span>
@@ -247,17 +256,16 @@ export function ContextualBar({
               onClick={() => setOpenMenu(openMenu === "device" ? null : "device")}
               title="Select hardware device and channel tier (controls max sample rate)"
             >
-              <span className="status-dot ok" />
-              <Cpu size={12} />
+              <Cpu size={12} style={{ color: "var(--text-secondary)" }} />
               <span>{hw.deviceName}</span>
-              <span className="mono" style={{ color: "var(--text-muted)" }}>
-                · {hw.channelTier}ch
+              <span className="mono" style={{ color: "var(--text-muted)", fontSize: 11 }}>
+                {hw.channelTier}ch
               </span>
-              <ChevronDown size={11} />
+              <ChevronDown size={11} style={{ color: "var(--text-muted)" }} />
             </button>
             {openMenu === "device" && (
               <div className="popover-menu">
-                <div className="popover-section-label">DEVICE</div>
+                <div className="popover-section-label">Device</div>
                 <button
                   type="button"
                   className={`popover-item${hw.deviceId === "dslogic-plus" ? " selected" : ""}`}
@@ -281,7 +289,7 @@ export function ContextualBar({
                   <span className="kbd-hint">Built-in</span>
                 </button>
                 <div className="popover-divider" />
-                <div className="popover-section-label">CHANNEL TIER (MAX RATE)</div>
+                <div className="popover-section-label">Channel tier (max rate)</div>
                 {([16, 8, 4] as const).map((tier) => (
                   <button
                     key={tier}
@@ -306,11 +314,13 @@ export function ContextualBar({
             )}
           </div>
 
+          <span className="toolbar-sep" aria-hidden="true" />
+
           {/* Sample Rate */}
           <div className="popover-anchor">
             <button
               type="button"
-              className={`btn-chip mono${ratePending ? " pending" : ""}`}
+              className={`btn-chip${ratePending ? " pending" : ""}`}
               onClick={() => setOpenMenu(openMenu === "rate" ? null : "rate")}
               title={
                 ratePending
@@ -318,13 +328,13 @@ export function ContextualBar({
                   : "Sample rate"
               }
             >
-              <span>{formatSampleRate(hw.sampleRateHz)}</span>
+              <span className="mono">{formatSampleRate(hw.sampleRateHz)}</span>
               {ratePending && <span style={{ color: "var(--status-warn)" }}>•</span>}
-              <ChevronDown size={11} />
+              <ChevronDown size={11} style={{ color: "var(--text-muted)" }} />
             </button>
             {openMenu === "rate" && (
               <div className="popover-menu" style={{ minWidth: 160 }}>
-                <div className="popover-section-label">SAMPLE RATE</div>
+                <div className="popover-section-label">Sample rate</div>
                 {SAMPLE_RATES.map((r) => (
                   <button
                     key={r}
@@ -347,7 +357,7 @@ export function ContextualBar({
           <div className="popover-anchor">
             <button
               type="button"
-              className={`btn-chip mono${depthPending ? " pending" : ""}`}
+              className={`btn-chip${depthPending ? " pending" : ""}`}
               onClick={() => setOpenMenu(openMenu === "depth" ? null : "depth")}
               title={
                 depthPending
@@ -355,15 +365,15 @@ export function ContextualBar({
                   : "Capture duration & sample depth"
               }
             >
-              <span>
+              <span className="mono">
                 {durationStr} ({formatSampleCount(hw.sampleCount)})
               </span>
               {depthPending && <span style={{ color: "var(--status-warn)" }}>•</span>}
-              <ChevronDown size={11} />
+              <ChevronDown size={11} style={{ color: "var(--text-muted)" }} />
             </button>
             {openMenu === "depth" && (
               <div className="popover-menu" style={{ minWidth: 200 }}>
-                <div className="popover-section-label">CAPTURE DEPTH</div>
+                <div className="popover-section-label">Capture depth</div>
                 {SAMPLE_COUNTS.map((c) => (
                   <button
                     key={c}
@@ -382,22 +392,26 @@ export function ContextualBar({
             )}
           </div>
 
+          <span className="toolbar-sep" aria-hidden="true" />
+
           {/* VTH Threshold */}
           <div className="popover-anchor">
             <button
               type="button"
-              className="btn-chip mono"
+              className="btn-chip"
               onClick={() => setOpenMenu(openMenu === "vth" ? null : "vth")}
               title="Adjustable DSLogic logic input threshold voltage (VTH)"
             >
-              <span>
-                VTH {hw.vthVolts}V ({hw.vthLabel.split(" ")[0]})
+              <span style={{ color: "var(--text-muted)" }}>VTH</span>
+              <span className="mono">{hw.vthVolts}V</span>
+              <span style={{ color: "var(--text-secondary)", fontSize: 11 }}>
+                {hw.vthLabel.split(" ")[0]}
               </span>
-              <ChevronDown size={11} />
+              <ChevronDown size={11} style={{ color: "var(--text-muted)" }} />
             </button>
             {openMenu === "vth" && (
               <div className="popover-menu" style={{ minWidth: 200 }}>
-                <div className="popover-section-label">LOGIC FAMILY VTH</div>
+                <div className="popover-section-label">Logic family VTH</div>
                 {VTH_PRESETS.map((p) => (
                   <button
                     key={p.label}
@@ -425,11 +439,11 @@ export function ContextualBar({
               title="Acquisition memory mode"
             >
               <span>{ACQ_MODES.find((m) => m.id === hw.acqMode)?.label ?? "Buffer+RLE"}</span>
-              <ChevronDown size={11} />
+              <ChevronDown size={11} style={{ color: "var(--text-muted)" }} />
             </button>
             {openMenu === "acq" && (
               <div className="popover-menu" style={{ minWidth: 250 }}>
-                <div className="popover-section-label">MEMORY MODE</div>
+                <div className="popover-section-label">Memory mode</div>
                 {ACQ_MODES.map((m) => (
                   <button
                     key={m.id}
@@ -450,7 +464,9 @@ export function ContextualBar({
           </div>
         </div>
 
-        {/* Trigger Summary Pill + ON/OFF + Clear */}
+        <span className="toolbar-sep" aria-hidden="true" />
+
+        {/* Trigger Summary + ON/OFF + Clear */}
         <div className="trigger-pill-group">
           <button
             type="button"
@@ -459,8 +475,8 @@ export function ContextualBar({
             title="Expand 16-stage hardware trigger matrix"
           >
             <Zap size={12} />
-            <span className="mono">{triggerText}</span>
-            <ChevronDown size={11} />
+            <span>{triggerText}</span>
+            <ChevronDown size={11} style={{ color: "var(--text-muted)" }} />
           </button>
           <button
             type="button"
@@ -540,7 +556,7 @@ export function ContextualBar({
             </div>
             {openMenu === "run" && (
               <div className="popover-menu align-right" style={{ minWidth: 195 }}>
-                <div className="popover-section-label">CAPTURE MODE</div>
+                <div className="popover-section-label">Capture mode</div>
                 {(
                   [
                     ["single", "Single (Wait for Trigger)", "F5"],

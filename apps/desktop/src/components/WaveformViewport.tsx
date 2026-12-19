@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Code2, Sparkles } from "lucide-react";
+import { Braces, ChevronDown, ChevronRight, Code2 } from "lucide-react";
 import {
   inspectPulseAt,
   inspectPulseAtSync,
@@ -211,21 +211,24 @@ export function WaveformViewport({
   const palette = useMemo(() => {
     const cs = getComputedStyle(document.documentElement);
     return {
-      bgCanvas: cs.getPropertyValue("--bg-canvas").trim() || "#0b111b",
-      bgSurface: cs.getPropertyValue("--bg-surface").trim() || "#111927",
-      bgPanel: cs.getPropertyValue("--bg-panel").trim() || "#0f1724",
-      rowDiv: cs.getPropertyValue("--row-divider").trim() || "rgba(148,163,184,0.08)",
-      gridCol: cs.getPropertyValue("--grid-line").trim() || "rgba(148,163,184,0.08)",
-      tickCol: cs.getPropertyValue("--border-strong").trim() || "#2c3d58",
-      textPrimary: cs.getPropertyValue("--text-primary").trim() || "#e6edf3",
-      textMuted: cs.getPropertyValue("--text-muted").trim() || "#64748b",
+      bgCanvas: cs.getPropertyValue("--bg-canvas").trim() || "#141416",
+      bgSurface: cs.getPropertyValue("--bg-surface").trim() || "#1b1b1e",
+      bgPanel: cs.getPropertyValue("--bg-panel").trim() || "#222226",
+      rowDiv: cs.getPropertyValue("--row-divider").trim() || "rgba(255,255,255,0.065)",
+      gridCol: cs.getPropertyValue("--grid-line").trim() || "rgba(255,255,255,0.055)",
+      tickCol: cs.getPropertyValue("--border-strong").trim() || "#4c4c56",
+      textPrimary: cs.getPropertyValue("--text-primary").trim() || "#e8e8ec",
+      textMuted: cs.getPropertyValue("--text-muted").trim() || "#767680",
       accent: cs.getPropertyValue("--accent").trim() || "#14b8a6",
-      accentSoft: cs.getPropertyValue("--accent-soft").trim() || "rgba(20,184,166,0.14)",
-      trigCol: cs.getPropertyValue("--trigger-line").trim() || "#f59e0b",
-      curACol: cs.getPropertyValue("--cursor-a").trim() || "#a855f7",
-      curBCol: cs.getPropertyValue("--cursor-b").trim() || "#fb7185",
-      errCol: cs.getPropertyValue("--status-err-strong").trim() || "#ef4444",
-      warnCol: cs.getPropertyValue("--status-warn").trim() || "#f59e0b",
+      accentSoft: cs.getPropertyValue("--accent-soft").trim() || "rgba(20,184,166,0.12)",
+      trigCol: cs.getPropertyValue("--trigger-line").trim() || "#e5a00d",
+      curACol: cs.getPropertyValue("--cursor-a").trim() || "#38bdf8",
+      curBCol: cs.getPropertyValue("--cursor-b").trim() || "#f472b6",
+      errCol: cs.getPropertyValue("--status-err-strong").trim() || "#dc4a4a",
+      warnCol: cs.getPropertyValue("--status-warn").trim() || "#e5a00d",
+      pillBg: cs.getPropertyValue("--decoder-pill-bg").trim() || "#232328",
+      pillBorder: cs.getPropertyValue("--decoder-pill-border").trim() || "#484852",
+      hlaBg: cs.getPropertyValue("--decoder-hla-bg").trim() || "#1e2324",
     };
   }, [theme]);
 
@@ -572,13 +575,13 @@ export function WaveformViewport({
     [tab, rows, canvasWidth]
   );
 
-  // Render Time Ruler Canvas (2-lane layout: top 0..24px markers/cursors/span, bottom 25..52px timebase axis)
+  // Render Time Ruler Canvas (2-lane layout: top 0..20px markers/cursors/span, bottom 21..44px timebase axis)
   useEffect(() => {
     const canvas = rulerCanvasRef.current;
     if (!canvas) return;
     const dpr = window.devicePixelRatio || 1;
-    const h = 52;
-    const laneSplitY = 24;
+    const h = 44;
+    const laneSplitY = 20;
     if (canvas.width !== Math.floor(canvasWidth * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(canvasWidth * dpr);
       canvas.height = Math.floor(h * dpr);
@@ -644,7 +647,7 @@ export function WaveformViewport({
       ctx.fillText(
         formatRulerTick(s, tab.recordedSampleRate, tab.triggerSample, stepSec),
         x + 4,
-        h - 12
+        h - 10
       );
     }
 
@@ -653,22 +656,22 @@ export function WaveformViewport({
     if (tx >= -10 && tx <= canvasWidth + 10) {
       ctx.save();
       ctx.strokeStyle = trigCol;
-      ctx.globalAlpha = 0.45;
+      ctx.globalAlpha = 0.5;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(Math.round(tx) + 0.5, 19);
+      ctx.moveTo(Math.round(tx) + 0.5, 16);
       ctx.lineTo(Math.round(tx) + 0.5, h);
       ctx.stroke();
       ctx.restore();
 
       ctx.fillStyle = trigCol;
       ctx.beginPath();
-      ctx.roundRect(tx - 8, 5, 16, 14, 3);
+      ctx.roundRect(tx - 7, 3, 14, 14, 2);
       ctx.fill();
-      ctx.fillStyle = "#0b111b";
+      ctx.fillStyle = "#141416";
       ctx.font = "700 9.5px 'JetBrains Mono', monospace";
       ctx.textAlign = "center";
-      ctx.fillText("T", tx, 15.5);
+      ctx.fillText("T", tx, 13.5);
       ctx.textAlign = "left";
     }
 
@@ -678,22 +681,22 @@ export function WaveformViewport({
       if (mx < -14 || mx > canvasWidth + 14) continue;
       ctx.save();
       ctx.strokeStyle = m.color;
-      ctx.globalAlpha = 0.4;
+      ctx.globalAlpha = 0.45;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(Math.round(mx) + 0.5, 19);
+      ctx.moveTo(Math.round(mx) + 0.5, 16);
       ctx.lineTo(Math.round(mx) + 0.5, h);
       ctx.stroke();
       ctx.restore();
 
       ctx.fillStyle = m.color;
       ctx.beginPath();
-      ctx.roundRect(mx - 12, 5, 24, 14, 3);
+      ctx.roundRect(mx - 11, 3, 22, 14, 2);
       ctx.fill();
       ctx.fillStyle = "#ffffff";
       ctx.font = "700 9px 'JetBrains Mono', monospace";
       ctx.textAlign = "center";
-      ctx.fillText(m.label, mx, 15);
+      ctx.fillText(m.label, mx, 13);
       ctx.textAlign = "left";
     }
 
@@ -707,19 +710,19 @@ export function WaveformViewport({
         ctx.globalAlpha = 0.65;
         ctx.lineWidth = 1.2;
         ctx.beginPath();
-        ctx.moveTo(Math.round(cx) + 0.5, 19);
+        ctx.moveTo(Math.round(cx) + 0.5, 16);
         ctx.lineTo(Math.round(cx) + 0.5, h);
         ctx.stroke();
         ctx.restore();
 
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.roundRect(cx - 8, 4, 16, 15, 3);
+        ctx.roundRect(cx - 7, 3, 14, 14, 2);
         ctx.fill();
-        ctx.fillStyle = "#ffffff";
-        ctx.font = "700 10px 'JetBrains Mono', monospace";
+        ctx.fillStyle = "#141416";
+        ctx.font = "700 9.5px 'JetBrains Mono', monospace";
         ctx.textAlign = "center";
-        ctx.fillText(label, cx, 15);
+        ctx.fillText(label, cx, 13.5);
         ctx.textAlign = "left";
       };
       drawTag(tab.cursorA.sample, "A", curACol);
@@ -763,12 +766,14 @@ export function WaveformViewport({
       textPrimary,
       textMuted,
       accent,
-      accentSoft,
       trigCol,
       curACol,
       curBCol,
       errCol,
       warnCol,
+      pillBg,
+      pillBorder,
+      hlaBg,
     } = palette;
 
     // Clear background
@@ -821,7 +826,7 @@ export function WaveformViewport({
       const bx = sampleToX(tab.cursorB.sample);
       const lo = Math.min(ax, bx);
       const hi = Math.max(ax, bx);
-      ctx.fillStyle = theme === "dark" ? "rgba(168, 85, 247, 0.07)" : "rgba(124, 58, 237, 0.07)";
+      ctx.fillStyle = theme === "dark" ? "rgba(255, 255, 255, 0.04)" : "rgba(24, 24, 27, 0.045)";
       ctx.fillRect(lo, 0, hi - lo, totalHeight);
     }
 
@@ -889,9 +894,9 @@ export function WaveformViewport({
           );
 
           if (startIdx < endIdx) {
-            // Subtle filled high-level area tint aligned tightly with the waveform edges
+            // Very subtle grounding tint under HIGH states (keeps waveforms razor-sharp, never hazy)
             ctx.fillStyle = ch.color;
-            ctx.globalAlpha = theme === "dark" ? 0.1 : 0.11;
+            ctx.globalAlpha = theme === "dark" ? 0.038 : 0.055;
             for (let i = startIdx; i < endIdx; i++) {
               const b = bins[i];
               if (b.max !== 1) continue;
@@ -915,7 +920,7 @@ export function WaveformViewport({
 
             // Crisp digital square-wave path + dense-activity solid/hatched bands
             ctx.strokeStyle = ch.color;
-            ctx.lineWidth = 1.6;
+            ctx.lineWidth = 1.5;
             ctx.beginPath();
             let prevY = bins[startIdx].first === 1 ? yHigh : yLow;
             ctx.moveTo(binX(startIdx), prevY);
@@ -1095,7 +1100,7 @@ export function WaveformViewport({
       if (row.kind === "decoder") {
         const { analyzer, rowIndex } = row;
         const isHla = analyzer.kind === "js_hla";
-        ctx.fillStyle = isHla ? accentSoft : bgSurface;
+        ctx.fillStyle = bgSurface;
         ctx.fillRect(0, row.y, canvasWidth, row.height - 1);
 
         const maxDur = analyzerMaxDurations.get(analyzer.id) ?? 0;
@@ -1162,19 +1167,19 @@ export function WaveformViewport({
 
           const isSelected = f.id === selectedFrameId;
           const isDataNack = f.frameType === "data" && f.fields.ack === false;
-          let fill = theme === "dark" ? "#16263d" : "#e2ecf9";
-          let stroke = row.groupColor ?? accent;
+          let fill = pillBg;
+          let stroke = row.groupColor ?? pillBorder;
           const textCol = textPrimary;
 
           if (isHla) {
-            fill = theme === "dark" ? "#11323b" : "#ccfbf1";
+            fill = hlaBg;
             stroke = accent;
           }
           if (f.severity === "warning" || isDataNack) {
-            fill = theme === "dark" ? "rgba(245, 158, 11, 0.22)" : "rgba(217, 119, 6, 0.16)";
+            fill = theme === "dark" ? "rgba(229, 160, 13, 0.16)" : "rgba(180, 83, 9, 0.12)";
             stroke = warnCol;
           } else if (f.severity === "error") {
-            fill = theme === "dark" ? "rgba(239, 68, 68, 0.25)" : "rgba(220, 38, 38, 0.16)";
+            fill = theme === "dark" ? "rgba(220, 74, 74, 0.2)" : "rgba(220, 38, 38, 0.12)";
             stroke = errCol;
           }
 
@@ -1281,10 +1286,10 @@ export function WaveformViewport({
                 ? theme === "dark" ? "#38bdf8" : "#0284c7"
                 : theme === "dark" ? "#34d399" : "#059669";
             const fillCol = isStop
-              ? theme === "dark" ? "#361522" : "#ffe4e6"
+              ? theme === "dark" ? "#2e1a1e" : "#ffe4e6"
               : isRepStart
-                ? theme === "dark" ? "#0e2b3d" : "#e0f2fe"
-                : theme === "dark" ? "#0d2f29" : "#d1fae5";
+                ? theme === "dark" ? "#192630" : "#e0f2fe"
+                : theme === "dark" ? "#172923" : "#d1fae5";
 
             if (layout.mode === "slim") {
               // Intermediate zoom: crisp slim color-coded rounded marker bar in the seam
@@ -1303,7 +1308,7 @@ export function WaveformViewport({
 
             // Zoomed in: full readable pill badge positioned strictly outside adjacent pills
             ctx.beginPath();
-            ctx.roundRect(layout.x1, pillTop, layout.width, pillH, 4);
+            ctx.roundRect(layout.x1, pillTop, layout.width, pillH, 2);
             ctx.fillStyle = fillCol;
             ctx.fill();
             ctx.strokeStyle = isSelected ? textPrimary : strokeCol;
@@ -1980,7 +1985,7 @@ export function WaveformViewport({
                 style={{ height: row.height }}
               >
                 {isHla ? (
-                  <Sparkles size={11} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                  <Braces size={11} style={{ color: "var(--accent)", flexShrink: 0 }} />
                 ) : (
                   <Code2 size={11} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
                 )}

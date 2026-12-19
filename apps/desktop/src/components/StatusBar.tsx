@@ -1,4 +1,4 @@
-import { Bot, Code2, Copy, Table2, Terminal } from "lucide-react";
+import { Code2, Copy, Plug, Table2, Terminal } from "lucide-react";
 import {
   formatBytes,
   formatDuration,
@@ -91,8 +91,7 @@ export function StatusBar({
           onClick={onOpenMcpPanel}
           title="Open MCP Control Center"
         >
-          <span className={`status-dot ${mcpConnected ? "ok" : "muted"}`} />
-          <Bot size={11} />
+          <Plug size={11} style={{ color: mcpConnected ? "var(--status-ok)" : "var(--text-muted)" }} />
           <span>MCP</span>
         </button>
       </div>

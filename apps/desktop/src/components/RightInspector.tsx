@@ -2,19 +2,19 @@ import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   ArrowLeftRight,
-  Bot,
+  Braces,
   ChevronDown,
   Code2,
   Copy,
   Cpu,
   Layers,
+  Plug,
   Plus,
   RefreshCw,
   Ruler,
   Settings,
   ShieldAlert,
   SlidersHorizontal,
-  Sparkles,
   Trash2,
   X,
   Zap,
@@ -232,20 +232,21 @@ export function RightInspector({
             {/* PANEL 1: ANALYZERS */}
             {activePanel === "analyzers" && (
               <>
-                <div className="popover-anchor" style={{ width: "100%" }}>
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    style={{ width: "100%", justifyContent: "center" }}
-                    onClick={() => setAddMenuOpen((v) => !v)}
-                  >
-                    <Plus size={13} />
-                    <span>Add Analyzer</span>
-                    <ChevronDown size={11} />
-                  </button>
-                  {addMenuOpen && (
-                    <div className="popover-menu" style={{ width: "100%" }}>
-                      <div className="popover-section-label">NATIVE RUST DECODERS</div>
+                <div className="inspector-toolbar">
+                  <div className="popover-anchor" style={{ width: "100%" }}>
+                    <button
+                      type="button"
+                      className="btn-chip outlined"
+                      style={{ width: "100%", justifyContent: "center", height: 26, fontWeight: 600 }}
+                      onClick={() => setAddMenuOpen((v) => !v)}
+                    >
+                      <Plus size={13} />
+                      <span>Add Analyzer</span>
+                      <ChevronDown size={11} style={{ color: "var(--text-muted)" }} />
+                    </button>
+                    {addMenuOpen && (
+                      <div className="popover-menu" style={{ width: "100%" }}>
+                        <div className="popover-section-label">Native decoders</div>
                       <button
                         type="button"
                         className="popover-item"
@@ -302,7 +303,7 @@ export function RightInspector({
                         <span className="kbd-hint">Rust</span>
                       </button>
                       <div className="popover-divider" />
-                      <div className="popover-section-label">HOT-RELOAD JAVASCRIPT</div>
+                      <div className="popover-section-label">JavaScript decoders</div>
                       <button
                         type="button"
                         className="popover-item"
@@ -312,7 +313,7 @@ export function RightInspector({
                         }}
                       >
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                          <Sparkles size={12} style={{ color: "var(--accent)" }} /> New JS HLA
+                          <Braces size={12} style={{ color: "var(--text-secondary)" }} /> New JS HLA
                         </span>
                         <span className="kbd-hint">Boa</span>
                       </button>
@@ -331,6 +332,7 @@ export function RightInspector({
                       </button>
                     </div>
                   )}
+                </div>
                 </div>
 
                 {rootAnalyzers.length === 0 && (
@@ -453,7 +455,7 @@ export function RightInspector({
                       {schema && isExpanded && (
                         <div className="analyzer-config-panel">
                           <div className="analyzer-config-header">
-                            <span>CHANNEL MAPPING</span>
+                            <span>Channel mapping</span>
                             {schema.swappablePair && (
                               <button
                                 type="button"
@@ -514,7 +516,7 @@ export function RightInspector({
                           {schema.options.length > 0 && (
                             <>
                               <div className="analyzer-config-header" style={{ marginTop: 4 }}>
-                                <span>DECODER OPTIONS</span>
+                                <span>Decoder options</span>
                               </div>
                               <div className="analyzer-config-grid">
                                 {schema.options.map((opt) => {
@@ -646,15 +648,15 @@ export function RightInspector({
                           <div style={{ minWidth: 0 }}>
                             <div
                               style={{
-                                fontSize: 11.5,
+                                fontSize: 12,
                                 fontWeight: 600,
-                                color: "var(--accent)",
+                                color: "var(--text-primary)",
                                 display: "flex",
                                 alignItems: "center",
-                                gap: 4,
+                                gap: 5,
                               }}
                             >
-                              <Sparkles size={11} />
+                              <Braces size={11} style={{ color: "var(--text-secondary)" }} />
                               <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                                 {child.name}
                               </span>
@@ -742,9 +744,9 @@ export function RightInspector({
                           style={{
                             textAlign: "left",
                             padding: "6px 8px",
-                            borderRadius: 6,
-                            border: `1px solid ${active ? "var(--accent)" : "var(--border-subtle)"}`,
-                            background: active ? "var(--accent-soft)" : "var(--bg-canvas)",
+                            borderRadius: 2,
+                            border: `1px solid ${active ? "var(--accent-border)" : "var(--border-subtle)"}`,
+                            background: active ? "var(--accent-soft)" : "var(--bg-surface)",
                             cursor: "pointer",
                           }}
                         >
@@ -788,20 +790,30 @@ export function RightInspector({
 
                 <div className="analyzer-item">
                   <div style={{ fontWeight: 600, fontSize: 12 }}>Hardware Acquisition</div>
-                  <div className="mono" style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.7 }}>
-                    <div>Device: {tab.hardware.deviceName}</div>
-                    <div>Channel Tier: {tab.hardware.channelTier}ch</div>
-                    <div>
-                      Configured Rate: {formatSampleRate(tab.hardware.sampleRateHz)}
+                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)", display: "flex", flexDirection: "column", gap: 3 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between" }}>
+                      <span>Device</span>
+                      <span style={{ color: "var(--text-primary)" }}>{tab.hardware.deviceName}</span>
                     </div>
-                    <div>
-                      Recorded Rate: {formatSampleRate(tab.recordedSampleRate)}
+                    <div style={{ display: "flex", justifyContent: "space-between" }}>
+                      <span>Channel tier</span>
+                      <span className="mono">{tab.hardware.channelTier}ch</span>
                     </div>
-                    <div>
-                      Depth: {formatSampleCount(tab.hardware.sampleCount)} Sa
+                    <div style={{ display: "flex", justifyContent: "space-between" }}>
+                      <span>Configured rate</span>
+                      <span className="mono">{formatSampleRate(tab.hardware.sampleRateHz)}</span>
                     </div>
-                    <div>
-                      Threshold VTH: {tab.hardware.vthVolts}V ({tab.hardware.vthLabel})
+                    <div style={{ display: "flex", justifyContent: "space-between" }}>
+                      <span>Recorded rate</span>
+                      <span className="mono">{formatSampleRate(tab.recordedSampleRate)}</span>
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "space-between" }}>
+                      <span>Depth</span>
+                      <span className="mono">{formatSampleCount(tab.hardware.sampleCount)} Sa</span>
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "space-between" }}>
+                      <span>Threshold VTH</span>
+                      <span className="mono">{tab.hardware.vthVolts}V ({tab.hardware.vthLabel})</span>
                     </div>
                   </div>
                 </div>
@@ -1020,11 +1032,9 @@ export function RightInspector({
                       <div
                         key={entry.id}
                         style={{
-                          padding: "5px 6px",
-                          borderRadius: 5,
-                          background: "var(--bg-surface)",
-                          border: "1px solid var(--border-subtle)",
-                          fontSize: 11,
+                          padding: "5px 0",
+                          borderBottom: "1px solid var(--row-divider)",
+                          fontSize: 11.5,
                         }}
                       >
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -1077,7 +1087,7 @@ export function RightInspector({
                   <div className="analyzer-row" style={{ fontSize: 12 }}>
                     <span>Theme</span>
                     <button type="button" className="config-inline-chip" onClick={onToggleTheme}>
-                      {theme === "dark" ? "Midnight Bench (Dark)" : "Daylight Lab (Light)"}
+                      {theme === "dark" ? "Charcoal (Dark)" : "Lab Paper (Light)"}
                     </button>
                   </div>
                   <div className="analyzer-row" style={{ fontSize: 12 }}>
@@ -1168,7 +1178,7 @@ export function RightInspector({
             title="MCP Control Center & Agent Log"
             aria-label="MCP Activity"
           >
-            <Bot size={16} />
+            <Plug size={15} />
           </button>
         </div>
 
