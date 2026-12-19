@@ -860,8 +860,8 @@ export function WaveformViewport({
       if (row.kind === "channel") {
         const ch = row.channel;
         const pad = compactRows ? 4 : 7;
-        const yHigh = row.y + pad;
-        const yLow = row.y + row.height - pad;
+        const yHigh = Math.floor(row.y + pad) + 0.5;
+        const yLow = Math.floor(row.y + row.height - pad) + 0.5;
         const activeCache = binsCache && binsCache.sessionId === tab.id ? binsCache : null;
         const binEntry = isTauriRuntime()
           ? activeCache && activeCache.byChannel[ch.index]
@@ -894,36 +894,71 @@ export function WaveformViewport({
           );
 
           if (startIdx < endIdx) {
-            // Very subtle grounding tint under HIGH states (keeps waveforms razor-sharp, never hazy)
+            // Very subtle grounding tint under HIGH states (coalesced per contiguous HIGH run
+            // to avoid sub-pixel overlap seams and reduce draw calls).
             ctx.fillStyle = ch.color;
             ctx.globalAlpha = theme === "dark" ? 0.038 : 0.055;
+            let fillRunX0: number | null = null;
+            let fillRunX1 = 0;
+            const flushFillRun = () => {
+              if (fillRunX0 !== null) {
+                const clampedX0 = Math.max(0, fillRunX0);
+                const clampedX1 = Math.min(canvasWidth, fillRunX1);
+                if (clampedX1 > clampedX0) {
+                  ctx.fillRect(clampedX0, yHigh, Math.max(0.75, clampedX1 - clampedX0), yLow - yHigh);
+                }
+                fillRunX0 = null;
+              }
+            };
             for (let i = startIdx; i < endIdx; i++) {
               const b = bins[i];
-              if (b.max !== 1) continue;
+              if (b.max !== 1) {
+                flushFillRun();
+                continue;
+              }
               const x0 = binX(i);
               const x1 = binX(i + 1);
-              if (x1 < 0 || x0 > canvasWidth) continue;
+              if (x1 < 0 || x0 > canvasWidth) {
+                flushFillRun();
+                continue;
+              }
               if (b.hasTransition && b.edgeCount < 4) {
                 const xm = (x0 + x1) * 0.5;
                 if (b.first === 0 && b.last === 1) {
-                  ctx.fillRect(xm, yHigh, Math.max(0.75, x1 - xm), yLow - yHigh);
+                  flushFillRun();
+                  fillRunX0 = xm;
+                  fillRunX1 = x1;
                 } else if (b.first === 1 && b.last === 0) {
-                  ctx.fillRect(x0, yHigh, Math.max(0.75, xm - x0), yLow - yHigh);
+                  if (fillRunX0 === null) fillRunX0 = x0;
+                  fillRunX1 = xm;
+                  flushFillRun();
                 } else {
-                  ctx.fillRect(x0, yHigh, Math.max(0.75, x1 - x0), yLow - yHigh);
+                  if (fillRunX0 === null) fillRunX0 = x0;
+                  fillRunX1 = x1;
                 }
               } else {
-                ctx.fillRect(x0, yHigh, Math.max(0.75, x1 - x0), yLow - yHigh);
+                if (fillRunX0 === null) fillRunX0 = x0;
+                fillRunX1 = x1;
               }
             }
+            flushFillRun();
             ctx.globalAlpha = 1;
 
-            // Crisp digital square-wave path + dense-activity solid/hatched bands
+            // Crisp digital square-wave path (collapses consecutive flat bins into a single
+            // horizontal segment so GPU path tessellation never creates uneven thickness artifacts).
             ctx.strokeStyle = ch.color;
             ctx.lineWidth = 1.5;
             ctx.beginPath();
             let prevY = bins[startIdx].first === 1 ? yHigh : yLow;
+            let flatEndX: number | null = null;
             ctx.moveTo(binX(startIdx), prevY);
+
+            const flushFlat = () => {
+              if (flatEndX !== null) {
+                ctx.lineTo(flatEndX, prevY);
+                flatEndX = null;
+              }
+            };
 
             for (let i = startIdx; i < endIdx; i++) {
               const b = bins[i];
@@ -933,6 +968,7 @@ export function WaveformViewport({
               const yEnd = b.last === 1 ? yHigh : yLow;
 
               if (b.hasTransition) {
+                flushFlat();
                 if (b.edgeCount >= 4) {
                   // High-density toggling band
                   ctx.stroke();
@@ -951,12 +987,16 @@ export function WaveformViewport({
                   ctx.lineTo(x1, yEnd);
                   prevY = yEnd;
                 }
+              } else if (yStart === prevY && yEnd === prevY) {
+                flatEndX = x1;
               } else {
+                flushFlat();
                 if (yStart !== prevY) ctx.lineTo(x0, yStart);
                 ctx.lineTo(x1, yEnd);
                 prevY = yEnd;
               }
             }
+            flushFlat();
             ctx.stroke();
           }
         }
