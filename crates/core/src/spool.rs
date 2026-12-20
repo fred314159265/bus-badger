@@ -114,8 +114,8 @@ pub fn words_to_le_bytes(words: &[u64]) -> Vec<u8> {
 /// Convert canonical little-endian bytes back into `u64` planar words.
 pub fn le_bytes_to_words(bytes: &[u8]) -> Vec<u64> {
     let mut out = Vec::with_capacity(bytes.len() / 8);
-    for chunk in bytes.chunks_exact(8) {
-        out.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+    for &chunk in bytes.as_chunks::<8>().0 {
+        out.push(u64::from_le_bytes(chunk));
     }
     out
 }

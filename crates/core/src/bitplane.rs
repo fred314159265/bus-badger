@@ -802,19 +802,15 @@ impl BitPlane {
     /// completely outside any lock.
     pub fn seal_next_raw_chunk(&mut self, max_sealed_chunks: usize) -> Option<(usize, Arc<Vec<u64>>)> {
         let len = self.chunks.len().min(max_sealed_chunks);
-        for idx in 0..len {
-            let is_sealed_raw = match &self.chunks[idx] {
-                BitChunk::Raw(v) => v.len() == BITPLANE_CHUNK_WORDS,
-                _ => false,
-            };
+        for (idx, slot) in self.chunks.iter_mut().enumerate().take(len) {
+            let is_sealed_raw = matches!(slot, BitChunk::Raw(v) if v.len() == BITPLANE_CHUNK_WORDS);
             if is_sealed_raw {
-                let raw_vec = match std::mem::replace(&mut self.chunks[idx], BitChunk::ConstLow(0))
-                {
+                let raw_vec = match std::mem::replace(slot, BitChunk::ConstLow(0)) {
                     BitChunk::Raw(v) => v,
                     _ => unreachable!(),
                 };
                 let arc = Arc::new(raw_vec);
-                self.chunks[idx] = BitChunk::SealedRaw(Arc::clone(&arc));
+                *slot = BitChunk::SealedRaw(Arc::clone(&arc));
                 return Some((idx, arc));
             }
         }
@@ -852,8 +848,8 @@ impl BitPlane {
         keep_recent_chunks: usize,
     ) -> Option<(usize, SpillPayload)> {
         let limit = self.chunks.len().saturating_sub(keep_recent_chunks);
-        for idx in 0..limit {
-            match &self.chunks[idx] {
+        for (idx, chunk) in self.chunks.iter().enumerate().take(limit) {
+            match chunk {
                 BitChunk::Lz4 { words, compressed } => {
                     return Some((
                         idx,

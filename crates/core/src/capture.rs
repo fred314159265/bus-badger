@@ -686,15 +686,14 @@ impl CaptureStore {
         if max_sealed == 0 {
             return None;
         }
-        let n_ch = self.planes.len();
         for chunk_idx in 0..max_sealed {
-            for ch in 0..n_ch {
+            for (ch, plane) in self.planes.iter_mut().enumerate() {
                 let is_raw = matches!(
-                    self.planes[ch].chunk(chunk_idx),
+                    plane.chunk(chunk_idx),
                     Some(BitChunk::Raw(v)) if v.len() == BITPLANE_CHUNK_WORDS
                 );
                 if is_raw {
-                    if let Some((idx, arc)) = self.planes[ch].seal_next_raw_chunk(chunk_idx + 1) {
+                    if let Some((idx, arc)) = plane.seal_next_raw_chunk(chunk_idx + 1) {
                         return Some((ch, idx, arc));
                     }
                 }
