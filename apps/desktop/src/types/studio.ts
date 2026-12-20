@@ -21,7 +21,7 @@ export type AcquisitionMode = "buffer_rle" | "buffer" | "stream";
 export interface HardwareAcquisitionSettings {
   deviceId: string;
   deviceName: string;
-  channelTier: 4 | 8 | 16;
+  channelTier: number;
   sampleRateHz: number;
   sampleCount: number;
   vthVolts: number;

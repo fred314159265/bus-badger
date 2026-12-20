@@ -565,7 +565,8 @@ impl CaptureStore {
     }
 
     /// Read-only `query_bins` usable under a shared `&CaptureStore` lock once `build_pyramids()`
-    /// has run (falls back to direct raw-window reduction if a channel pyramid is missing).
+    /// has run (falls back to a fast O(num_bins) strided preview when pyramids are not yet built
+    /// during live USB streaming so UI queries never stall hardware acquisition).
     pub fn query_bins_readonly(
         &self,
         channel: usize,
@@ -585,14 +586,64 @@ impl CaptureStore {
                 num_bins,
             ));
         }
-        let empty = ChannelPyramid::default();
-        Ok(empty.query(
-            &self.words[channel],
-            self.sample_count,
-            start_sample,
-            end_sample,
-            num_bins,
-        ))
+
+        let words = &self.words[channel];
+        let start = start_sample.min(self.sample_count);
+        let end = end_sample.min(self.sample_count);
+        if self.sample_count == 0 || num_bins == 0 || start >= end {
+            return Ok(Vec::new());
+        }
+        let span = end - start;
+        let actual_bins = (num_bins as u64).min(span) as usize;
+        // Exact raw reduction when zoomed in (< ~512 samples/bin), bounded O(num_bins) strided
+        // sampling when zoomed far out on a live unindexed stream.
+        if span / (actual_bins as u64).max(1) <= 512 {
+            let empty = ChannelPyramid::default();
+            return Ok(empty.query(words, self.sample_count, start, end, num_bins));
+        }
+
+        let mut out = Vec::with_capacity(actual_bins);
+        for i in 0..actual_bins {
+            let bin_start = start + ((span as u128 * i as u128) / actual_bins as u128) as u64;
+            let bin_end = start + ((span as u128 * (i as u128 + 1)) / actual_bins as u128) as u64;
+            let bin_end = bin_end.max(bin_start + 1).min(end);
+
+            let first = bit_at(words, bin_start);
+            let last = bit_at(words, bin_end - 1);
+            let w_start = (bin_start / 64) as usize;
+            let w_end = ((bin_end - 1) / 64) as usize;
+            let w_count = w_end.saturating_sub(w_start) + 1;
+            let stride = (w_count / 6).max(1);
+
+            let mut min_val = first.min(last);
+            let mut max_val = first.max(last);
+            let mut transitions = u16::from(first != last);
+            let mut w_idx = w_start;
+            while w_idx <= w_end {
+                let w = words[w_idx];
+                if w != 0 {
+                    max_val = 1;
+                }
+                if w != u64::MAX {
+                    min_val = 0;
+                }
+                if w != 0 && w != u64::MAX {
+                    transitions = transitions.max(1);
+                }
+                if min_val == 0 && max_val == 1 && transitions > 0 {
+                    break;
+                }
+                w_idx = w_idx.saturating_add(stride);
+            }
+            out.push(SummaryBin {
+                min: min_val,
+                max: max_val,
+                first,
+                last,
+                edge_count: transitions,
+            });
+        }
+        Ok(out)
     }
 
     /// Fast bit-parallel scan returning all edges on `channel` within `[start, end)`.

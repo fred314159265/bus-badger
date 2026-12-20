@@ -41,7 +41,14 @@ import {
   type ChannelConfig,
   type DecodedFrame,
   type GlitchPulse,
+  type HardwareAcquisitionSettings,
 } from "../types/studio";
+import {
+  getSupportedChannelTiers,
+  getSupportedSampleCounts,
+  getSupportedSampleRates,
+  sanitizeHardwareSettings,
+} from "../utils/hardwareLimits";
 import {
   computeActivityJumpViewport,
   computeChannelJumpButtons,
@@ -1168,6 +1175,139 @@ describe("I2C point-event badges, ACK/NACK formatting, ruler precision, and O(lo
     expect(t0).toBe("+54.2890 s");
     expect(t1).toBe("+54.2891 s");
     expect(t0).not.toBe(t1);
+  });
+});
+
+describe("hardwareLimits — DSLogic operating envelope constraints", () => {
+  const u2Basic = {
+    id: "dslogic:2a0e:0029:usb-addr12",
+    driver_id: "dslogic",
+    vendor: "DreamSourceLab",
+    model: "DSLogic U2Basic (Rev 1 (Spartan-6))",
+    capabilities: {
+      max_channels: 16,
+      presets: [
+        {
+          id: "stream_20m_16ch",
+          label: "Stream 16ch (Max 20 MHz)",
+          mode: "stream" as const,
+          max_channels: 16,
+          max_sample_rate: 20_000_000,
+          supported_rates: [50_000, 100_000, 1_000_000, 10_000_000, 20_000_000],
+        },
+        {
+          id: "stream_25m_12ch",
+          label: "Stream 12ch (Max 25 MHz)",
+          mode: "stream" as const,
+          max_channels: 12,
+          max_sample_rate: 25_000_000,
+          supported_rates: [50_000, 100_000, 1_000_000, 10_000_000, 20_000_000, 25_000_000],
+        },
+        {
+          id: "stream_50m_6ch",
+          label: "Stream 6ch (Max 50 MHz)",
+          mode: "stream" as const,
+          max_channels: 6,
+          max_sample_rate: 50_000_000,
+          supported_rates: [50_000, 100_000, 1_000_000, 10_000_000, 20_000_000, 25_000_000, 50_000_000],
+        },
+        {
+          id: "stream_100m_3ch",
+          label: "Stream 3ch (Max 100 MHz)",
+          mode: "stream" as const,
+          max_channels: 3,
+          max_sample_rate: 100_000_000,
+          supported_rates: [50_000, 100_000, 1_000_000, 10_000_000, 20_000_000, 25_000_000, 50_000_000, 100_000_000],
+        },
+        {
+          id: "buffer_100m_16ch",
+          label: "Buffer 16ch (Max 100 MHz)",
+          mode: "buffer" as const,
+          max_channels: 16,
+          max_sample_rate: 100_000_000,
+          supported_rates: [50_000, 100_000, 1_000_000, 10_000_000, 20_000_000, 25_000_000, 50_000_000, 100_000_000],
+          hardware_memory_bits: 67_108_864,
+        },
+      ],
+      voltage_threshold: { min_volts: 0, max_volts: 5, step_volts: 0.1, default_volts: 1.0 },
+      supports_rle: true,
+      supports_external_clock: true,
+      supports_glitch_filter: true,
+      triggers: { hardware_triggers: true, max_stages: 16, supports_pre_trigger_ratio: true },
+    },
+  };
+
+  const baseHw: HardwareAcquisitionSettings = {
+    deviceId: u2Basic.id,
+    deviceName: u2Basic.model,
+    channelTier: 16,
+    sampleRateHz: 10_000_000,
+    sampleCount: 10_000_384,
+    vthVolts: 1.65,
+    vthLabel: "3.3V CMOS",
+    acqMode: "stream",
+    runMode: "single",
+    trigger: {
+      enabled: false,
+      preTriggerPercent: 10,
+      stages: [{ id: "S1", logic: "AND", repeatCount: 1, conditions: {} }],
+    },
+  };
+
+  it("exposes mode-specific channel tiers and rate ceilings for DSLogic U2Basic", () => {
+    const streamTiers = getSupportedChannelTiers(u2Basic, "stream");
+    expect(streamTiers.map((t) => [t.tier, t.maxSampleRate])).toEqual([
+      [16, 20_000_000],
+      [12, 25_000_000],
+      [8, 25_000_000],
+      [6, 50_000_000],
+      [4, 50_000_000],
+      [3, 100_000_000],
+    ]);
+
+    const bufTiers = getSupportedChannelTiers(u2Basic, "buffer");
+    expect(bufTiers.map((t) => [t.tier, t.maxSampleRate, t.maxRawBufferSamples])).toEqual([
+      [16, 100_000_000, 4_194_304],
+      [8, 100_000_000, 8_388_608],
+      [4, 100_000_000, 16_777_216],
+    ]);
+  });
+
+  it("clamps rate and SDRAM sample depth automatically on tier/mode/rate changes", () => {
+    // Switching 4ch@50MHz Stream -> 16ch Stream must clamp rate to 20 MHz
+    const s1 = sanitizeHardwareSettings(
+      { ...baseHw, acqMode: "stream", channelTier: 16, sampleRateHz: 50_000_000 },
+      u2Basic
+    );
+    expect(s1.sampleRateHz).toBe(20_000_000);
+
+    // Switching 16ch@10MHz Stream (10M Sa) -> Buffer Raw must clamp sampleCount to 64Mbit/16 = 4,194,304
+    const s2 = sanitizeHardwareSettings(
+      { ...baseHw, acqMode: "buffer", channelTier: 16, sampleRateHz: 10_000_000, sampleCount: 10_000_384 },
+      u2Basic
+    );
+    expect(s2.sampleCount).toBe(4_194_304);
+
+    // Switching 4ch Buffer Raw (16M Sa) -> 16ch Buffer Raw clamps to 4,194,304
+    const s3 = sanitizeHardwareSettings(
+      { ...baseHw, acqMode: "buffer", channelTier: 16, sampleRateHz: 100_000_000, sampleCount: 16_777_216 },
+      u2Basic
+    );
+    expect(s3.sampleCount).toBe(4_194_304);
+
+    // Changing sample rate from 10 MHz (1s = 10M Sa) down to 50 kHz preserves 1s duration (~50k Sa)
+    const s4 = sanitizeHardwareSettings(
+      { ...baseHw, acqMode: "stream", channelTier: 16, sampleRateHz: 50_000, sampleCount: 10_000_384 },
+      u2Basic,
+      { prevRateHz: 10_000_000 }
+    );
+    expect(s4.sampleCount).toBe(50_176);
+
+    // Every advertised rate and sampleCount for Buffer Raw stays within hardware SDRAM
+    const rates = getSupportedSampleRates(u2Basic, "buffer", 16);
+    expect(rates[rates.length - 1]).toBe(100_000_000);
+    const counts = getSupportedSampleCounts(u2Basic, "buffer", 16, 100_000_000);
+    expect(counts[counts.length - 1]).toBe(4_194_304);
   });
 });
 

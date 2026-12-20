@@ -156,7 +156,7 @@ export interface BackendTriggerSpec {
 export async function runBackendCapture(params: {
   sessionId: string;
   device: string;
-  channelCount: 4 | 8 | 16;
+  channelCount: number;
   sampleRate: number;
   sampleCount: number;
   mode?: "stream" | "buffer";
@@ -920,7 +920,14 @@ export async function onMcpActivity(
 
 export interface CaptureProgressEvent {
   sessionId: string;
-  phase: "arming" | "waiting_trigger" | "streaming" | "downloading" | "finalizing" | "done";
+  phase:
+    | "arming"
+    | "waiting_trigger"
+    | "acquiring"
+    | "streaming"
+    | "downloading"
+    | "finalizing"
+    | "done";
   sampleRate: number;
   samplesCaptured: number;
   targetSamples: number;

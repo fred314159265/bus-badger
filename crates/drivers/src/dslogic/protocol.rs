@@ -266,9 +266,11 @@ impl DsLogicCapturePlan {
         };
         let transfer_size = ((raw_buf_size + 511) & !511).min(1024 * 1024);
         let num_transfers = if channel_mode.stream {
-            let total_bytes = 100.0 * (bytes_per_ms_nonzero as f64);
+            // Pre-queue ~250 ms of USB Bulk IN transfers (up to 64) so host OS scheduling hiccups
+            // never starve the DSLogic hardware FIFO at 35-40 MB/s sustained streaming.
+            let total_bytes = 250.0 * (bytes_per_ms_nonzero as f64);
             let n = (total_bytes / (transfer_size as f64)).ceil() as usize;
-            n.clamp(4, NUM_SIMUL_TRANSFERS)
+            n.clamp(6, NUM_SIMUL_TRANSFERS)
         } else {
             4
         };
@@ -683,21 +685,27 @@ impl TriggerPosHeader {
     }
 
     /// Compute adjusted `(actual_samples, actual_bytes)` for Buffer Mode captures,
-    /// matching `dsl.c:2473-2477`.
+    /// matching `dsl.c:2473-2477` using the FPGA's programmed `actual_samples` (aligned to 1024).
     pub fn adjusted_buffer_counts(
         &self,
-        limit_samples: u64,
+        programmed_samples: u64,
         enabled_channels: usize,
     ) -> Result<(u64, u64)> {
         let remain = self.remain_cnt();
-        if remain >= limit_samples {
+        if remain >= programmed_samples {
             return Err(DriverError::Hardware(format!(
-                "DSLogic reported remain_cnt ({remain}) >= limit_samples ({limit_samples}); no valid samples captured"
+                "DSLogic reported remain_cnt ({remain}) >= programmed_samples ({programmed_samples}); no valid samples captured"
             )));
         }
-        let aligned_samples = (limit_samples - remain) & !SAMPLES_ALIGN;
-        let bytes =
-            (aligned_samples / DSLOGIC_ATOMIC_SAMPLES) * (enabled_channels as u64) * DSLOGIC_ATOMIC_SIZE;
+        let aligned_samples = (programmed_samples - remain) & !SAMPLES_ALIGN;
+        if aligned_samples == 0 {
+            return Err(DriverError::Hardware(
+                "DSLogic Buffer Mode captured fewer than 1024 aligned samples".into(),
+            ));
+        }
+        let bytes = (aligned_samples / DSLOGIC_ATOMIC_SAMPLES)
+            * (enabled_channels as u64)
+            * DSLOGIC_ATOMIC_SIZE;
         let samples = (bytes / (enabled_channels as u64)) * 8;
         Ok((samples, bytes))
     }

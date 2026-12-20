@@ -91,6 +91,7 @@ pub struct DesktopState {
     scripts: Arc<Mutex<HashMap<String, ScriptDecoder>>>,
     watchers: Mutex<HashMap<String, JoinHandle<()>>>,
     active_captures: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    hardware_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for DesktopState {
@@ -108,6 +109,7 @@ impl DesktopState {
             scripts: Arc::new(Mutex::new(HashMap::new())),
             watchers: Mutex::new(HashMap::new()),
             active_captures: Mutex::new(HashMap::new()),
+            hardware_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -306,6 +308,20 @@ async fn run_capture(
             request.trigger.is_some()
         ),
     );
+    let is_demo = request.device == "demo" || request.device == "demo:default";
+    // For physical USB devices, cancel any lingering capture and serialize access via
+    // `hardware_lock` so rapid Space / Force-Trigger actions never collide on WinUSB.
+    let _hw_guard = if !is_demo {
+        if let Ok(map) = state.active_captures.lock() {
+            for flag in map.values() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        Some(state.hardware_lock.lock().await)
+    } else {
+        None
+    };
+
     let mut dev = state
         .drivers
         .open_device(&request.device)
@@ -376,9 +392,15 @@ async fn run_capture(
 
     let store = capture_res.map_err(|e| {
         let msg = e.to_string();
-        append_desktop_log("ERROR", "backend:run_capture", &msg);
+        if msg.contains("Capture cancelled by user") {
+            append_desktop_log("INFO", "backend:run_capture", &msg);
+        } else {
+            append_desktop_log("ERROR", "backend:run_capture", &msg);
+        }
         msg
     })?;
+    drop(dev);
+    drop(_hw_guard);
     let sid_for_summary = session_id.clone();
     let (store, info) = tokio::task::spawn_blocking(move || {
         let mut store = store;

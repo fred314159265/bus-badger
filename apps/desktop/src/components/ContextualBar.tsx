@@ -22,6 +22,15 @@ import {
   type CaptureTab,
   type HardwareAcquisitionSettings,
 } from "../types/studio";
+import {
+  getHardwareMemoryBits,
+  getSupportedAcqModes,
+  getSupportedChannelTiers,
+  getSupportedSampleCounts,
+  getSupportedSampleRates,
+  getSupportedVthPresets,
+  VTH_PRESETS,
+} from "../utils/hardwareLimits";
 
 interface ContextualBarProps {
   tab: CaptureTab;
@@ -43,50 +52,10 @@ interface ContextualBarProps {
   onReCaptureLive: () => void;
 }
 
-const DEFAULT_SAMPLE_RATES = [
-  100_000,
-  500_000,
-  1_000_000,
-  2_000_000,
-  5_000_000,
-  10_000_000,
-  20_000_000,
-  25_000_000,
-  50_000_000,
-  100_000_000,
-];
-
-const DURATION_PRESETS_SEC = [
-  0.001,
-  0.005,
-  0.01,
-  0.02,
-  0.05,
-  0.1,
-  0.25,
-  0.5,
-  1,
-  2,
-  5,
-  10,
-  30,
-  60,
-];
-
-const MAX_HOST_SAMPLES = 250_000_000;
-
-const VTH_PRESETS = [
-  { label: "1.2V CMOS", volts: 0.6 },
-  { label: "1.8V CMOS", volts: 0.9 },
-  { label: "2.5V CMOS", volts: 1.25 },
-  { label: "3.3V CMOS", volts: 1.65 },
-  { label: "5V TTL", volts: 2.0 },
-];
-
 const ACQ_MODES: { id: AcquisitionMode; label: string; desc: string }[] = [
+  { id: "stream", label: "USB Stream", desc: "Continuous live USB streaming (host RAM)" },
   { id: "buffer_rle", label: "Buffer+RLE", desc: "On-board hardware SDRAM + RLE compression" },
   { id: "buffer", label: "Buffer Raw", desc: "On-board hardware SDRAM, uncompressed" },
-  { id: "stream", label: "USB Stream", desc: "Continuous host USB streaming" },
 ];
 
 function summarizeTrigger(tab: CaptureTab): string {
@@ -138,91 +107,49 @@ export function ContextualBar({
     [availableDevices, tab.hardware.deviceId]
   );
 
-  // Derive valid sample rates for the selected device & mode (buffer vs stream)
-  const supportedSampleRates = useMemo(() => {
-    if (!activeDevice || activeDevice.capabilities.presets.length === 0) {
-      return DEFAULT_SAMPLE_RATES;
-    }
-    const wantMode = tab.hardware.acqMode === "stream" ? "stream" : "buffer";
-    const matchingPresets = activeDevice.capabilities.presets.filter(
-      (p) => p.mode === wantMode && p.max_channels >= tab.hardware.channelTier
-    );
-    const pool = matchingPresets.length > 0 ? matchingPresets : activeDevice.capabilities.presets;
-    const rateSet = new Set<number>();
-    for (const p of pool) {
-      for (const r of p.supported_rates) {
-        if (r >= 50_000 && r <= p.max_sample_rate) rateSet.add(r);
-      }
-    }
-    const sorted = Array.from(rateSet).sort((a, b) => a - b);
-    return sorted.length > 0 ? sorted : DEFAULT_SAMPLE_RATES;
-  }, [activeDevice, tab.hardware.acqMode, tab.hardware.channelTier]);
+  // Derive strictly valid sample rates, modes, channel tiers, VTH, and capture depths
+  // from the active device's hardware capabilities so no invalid combination is offered.
+  const supportedSampleRates = useMemo(
+    () => getSupportedSampleRates(activeDevice, tab.hardware.acqMode, tab.hardware.channelTier),
+    [activeDevice, tab.hardware.acqMode, tab.hardware.channelTier]
+  );
 
   const supportedAcqModes = useMemo(() => {
-    if (!activeDevice) return ACQ_MODES;
-    const hasBuffer = activeDevice.capabilities.presets.some((p) => p.mode === "buffer");
-    const hasStream = activeDevice.capabilities.presets.some((p) => p.mode === "stream");
-    const memMbit = activeDevice.capabilities.presets.find((p) => p.hardware_memory_bits)?.hardware_memory_bits;
+    const allowed = new Set(getSupportedAcqModes(activeDevice));
+    const memMbit = getHardwareMemoryBits(activeDevice);
     const memLabel = memMbit ? `${Math.round(memMbit / (1024 * 1024))} Mbit` : "Hardware";
-    return ACQ_MODES.filter((m) => {
-      if (m.id === "buffer_rle") return hasBuffer && activeDevice.capabilities.supports_rle;
-      if (m.id === "buffer") return hasBuffer;
-      return hasStream;
-    }).map((m) => {
-      if (m.id === "buffer_rle") return { ...m, desc: `${memLabel} hardware RAM + RLE compression` };
-      if (m.id === "buffer") return { ...m, desc: `${memLabel} hardware RAM, uncompressed` };
+    return ACQ_MODES.filter((m) => allowed.has(m.id)).map((m) => {
+      if (m.id === "buffer_rle") return { ...m, desc: `${memLabel} SDRAM + RLE (full sample rate)` };
+      if (m.id === "buffer") return { ...m, desc: `${memLabel} SDRAM, raw uncompressed` };
       return m;
     });
   }, [activeDevice]);
 
-  const supportedVthPresets = useMemo(() => {
-    const maxV = activeDevice?.capabilities.voltage_threshold?.max_volts ?? 5.0;
-    return VTH_PRESETS.filter((p) => p.volts <= maxV + 1e-6);
-  }, [activeDevice]);
+  const supportedVthPresets = useMemo(
+    () => getSupportedVthPresets(activeDevice),
+    [activeDevice]
+  );
 
-  const supportedTiers = useMemo(() => {
-    const maxCh = activeDevice?.capabilities.max_channels ?? 16;
-    const tiers: (4 | 8 | 16)[] = [];
-    if (maxCh >= 16) tiers.push(16);
-    if (maxCh >= 8) tiers.push(8);
-    if (maxCh >= 4) tiers.push(4);
-    return tiers;
-  }, [activeDevice]);
+  const supportedTiers = useMemo(
+    () => getSupportedChannelTiers(activeDevice, tab.hardware.acqMode),
+    [activeDevice, tab.hardware.acqMode]
+  );
 
-  // Build duration-based capture depth options (1 ms .. 60 s) scaled to the active sample rate,
-  // respecting hardware SDRAM limits in Buffer Raw mode while allowing multi-second captures in Stream/RLE.
-  const supportedSampleCounts = useMemo(() => {
-    const rate = Math.max(1_000, tab.hardware.sampleRateHz);
-    const chCount = Math.max(1, tab.hardware.channelTier);
-    const memBits = activeDevice?.capabilities.presets.find(
-      (p) => p.hardware_memory_bits
-    )?.hardware_memory_bits;
-    const maxRawBufferSamples =
-      tab.hardware.acqMode === "buffer" && memBits
-        ? Math.floor(memBits / chCount) & ~1023
-        : MAX_HOST_SAMPLES;
-    const ceiling = Math.min(MAX_HOST_SAMPLES, Math.max(16_384, maxRawBufferSamples));
-
-    const seen = new Set<number>();
-    const out: number[] = [];
-    for (const sec of DURATION_PRESETS_SEC) {
-      const raw = Math.round(sec * rate);
-      const aligned = Math.max(1024, (raw + 1023) & ~1023);
-      if (aligned > ceiling) continue;
-      if (!seen.has(aligned)) {
-        seen.add(aligned);
-        out.push(aligned);
-      }
-    }
-    if (tab.hardware.acqMode === "buffer" && memBits && !seen.has(ceiling)) {
-      out.push(ceiling);
-    }
-    if (!seen.has(tab.hardware.sampleCount) && tab.hardware.sampleCount <= ceiling) {
-      out.push(tab.hardware.sampleCount);
-      out.sort((a, b) => a - b);
-    }
-    return out.length > 0 ? out : [16_384, 65_536, 1_000_000];
-  }, [activeDevice, tab.hardware.sampleRateHz, tab.hardware.channelTier, tab.hardware.acqMode, tab.hardware.sampleCount]);
+  const supportedSampleCounts = useMemo(
+    () =>
+      getSupportedSampleCounts(
+        activeDevice,
+        tab.hardware.acqMode,
+        tab.hardware.channelTier,
+        tab.hardware.sampleRateHz
+      ),
+    [
+      activeDevice,
+      tab.hardware.acqMode,
+      tab.hardware.channelTier,
+      tab.hardware.sampleRateHz,
+    ]
+  );
 
   useEffect(() => {
     if (!openMenu) return;
@@ -427,30 +354,23 @@ export function ContextualBar({
                   </span>
                 </button>
                 <div className="popover-divider" />
-                <div className="popover-section-label">Channel tier</div>
-                {supportedTiers.map((tier) => {
-                  const matchingRate = activeDevice?.capabilities.presets
-                    .filter((p) => p.max_channels >= tier)
-                    .reduce((acc, p) => Math.max(acc, p.max_sample_rate), 0);
-                  const maxRate = matchingRate || (tier === 16 ? 100_000_000 : tier === 8 ? 200_000_000 : 400_000_000);
-                  return (
-                    <button
-                      key={tier}
-                      type="button"
-                      className={`popover-item${hw.channelTier === tier ? " selected" : ""}`}
-                      onClick={() => {
-                        onUpdateHardware({
-                          channelTier: tier,
-                          sampleRateHz: Math.min(hw.sampleRateHz, maxRate),
-                        });
-                        setOpenMenu(null);
-                      }}
-                    >
-                      <span>{tier} Channels</span>
-                      <span className="kbd-hint">≤ {formatSampleRate(maxRate)}</span>
-                    </button>
-                  );
-                })}
+                <div className="popover-section-label">
+                  Channel tier ({hw.acqMode === "stream" ? "USB Stream" : "Buffer"})
+                </div>
+                {supportedTiers.map((opt) => (
+                  <button
+                    key={opt.tier}
+                    type="button"
+                    className={`popover-item${hw.channelTier === opt.tier ? " selected" : ""}`}
+                    onClick={() => {
+                      onUpdateHardware({ channelTier: opt.tier });
+                      setOpenMenu(null);
+                    }}
+                  >
+                    <span>{opt.tier} Channels</span>
+                    <span className="kbd-hint">≤ {formatSampleRate(opt.maxSampleRate)}</span>
+                  </button>
+                ))}
               </div>
             )}
           </div>
@@ -591,16 +511,7 @@ export function ContextualBar({
                     type="button"
                     className={`popover-item${hw.acqMode === m.id ? " selected" : ""}`}
                     onClick={() => {
-                      // Clamp sample rate to max supported by chosen mode so hardware arm never fails unexpectedly
-                      const wantMode = m.id === "stream" ? "stream" : "buffer";
-                      const maxForMode = activeDevice?.capabilities.presets
-                        .filter((p) => p.mode === wantMode && p.max_channels >= hw.channelTier)
-                        .reduce((acc, p) => Math.max(acc, p.max_sample_rate), 0);
-                      onUpdateHardware({
-                        acqMode: m.id,
-                        sampleRateHz:
-                          maxForMode && hw.sampleRateHz > maxForMode ? maxForMode : hw.sampleRateHz,
-                      });
+                      onUpdateHardware({ acqMode: m.id });
                       setOpenMenu(null);
                     }}
                     style={{ flexDirection: "column", alignItems: "flex-start", gap: 2 }}
@@ -671,13 +582,15 @@ export function ContextualBar({
               <span className="status-dot warn" />
               {captureProgress && captureProgress.phase === "streaming"
                 ? `Streaming ${formatSampleCount(captureProgress.samplesCaptured)} / ${formatSampleCount(captureProgress.targetSamples)} (${captureProgress.percent}%)`
-                : captureProgress && captureProgress.phase === "downloading"
-                  ? `Downloading ${captureProgress.percent}%`
-                  : captureProgress && captureProgress.phase === "finalizing"
-                    ? "Indexing…"
-                    : captureProgress && captureProgress.phase === "arming"
-                      ? "Arming FPGA…"
-                      : "Waiting for trigger…"}
+                : captureProgress && captureProgress.phase === "acquiring"
+                  ? `Acquiring ${captureProgress.percent}%`
+                  : captureProgress && captureProgress.phase === "downloading"
+                    ? `Downloading ${captureProgress.percent}%`
+                    : captureProgress && captureProgress.phase === "finalizing"
+                      ? "Indexing…"
+                      : captureProgress && captureProgress.phase === "arming"
+                        ? "Arming FPGA…"
+                        : "Waiting for trigger…"}
             </span>
             <button type="button" className="btn-chip" onClick={onForceTrigger}>
               <Zap size={12} /> Force

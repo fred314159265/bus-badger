@@ -16,7 +16,7 @@ use crate::dslogic::protocol::{
     DSL_CTL_LED, DSL_CTL_NVM, DSL_CTL_PROG_B, DSL_CTL_START, DSL_CTL_STOP, DSL_CTL_WORDWIDE,
     DSL_HDL_VERSION, DSL_SETTING_WORD_LEN, EP_BULK_IN, EP_BULK_OUT, HDL_VERSION_ADDR,
     HEADER_SIZE_USB2, HW_STATUS_ADDR, SECU_CHECK, SECU_EEP_ADDR, SECU_START, SECU_STEPS,
-    SECU_TRY_CNT, SEC_CTRL_ADDR, SEC_DATA_ADDR, USB_INTERFACE, VTH_ADDR,
+    SECU_TRY_CNT, SEC_CTRL_ADDR, SEC_DATA_ADDR, TRIG_EN_BIT, USB_INTERFACE, VTH_ADDR,
 };
 use async_trait::async_trait;
 use bus_badger_core::{CaptureStore, ChannelInfo};
@@ -700,30 +700,66 @@ impl<T: DslTransport> DsLogicController<T> {
             return Err(e);
         }
 
-        emit_progress("waiting_trigger", 0, plan.actual_samples);
+        let has_trigger = (plan.setting.mode & (1 << TRIG_EN_BIT)) != 0;
+        // In Buffer Mode, the FPGA fills SDRAM for the entire capture duration before sending
+        // the 512-byte `ds_trigger_pos` header, so header timeout must include expected fill time.
+        let expected_fill_ms = if plan.stream {
+            0
+        } else {
+            ((plan.actual_samples as u128 * 1_000) / (plan.sample_rate.max(1) as u128)) as u64
+        };
+        let initial_phase = if has_trigger {
+            "waiting_trigger"
+        } else if !plan.stream {
+            "acquiring"
+        } else {
+            "waiting_trigger"
+        };
+        emit_progress(initial_phase, 0, plan.actual_samples);
 
-        // 6. Wait for the 512-byte `ds_trigger_pos` header (poll in 100ms slices when cancellable).
-        let header_timeout = Duration::from_millis(plan.trigger_timeout_ms.max(1_000));
+        // 6. Wait for the 512-byte `ds_trigger_pos` header (poll in 100ms slices when cancellable
+        //    or when emitting acquiring progress for multi-second Buffer captures).
+        let header_timeout_ms = expected_fill_ms.saturating_add(plan.trigger_timeout_ms.max(1_000));
+        let header_timeout = Duration::from_millis(header_timeout_ms);
         let hdr_start = Instant::now();
+        let mut last_wait_emit = Instant::now();
+        let poll_slices = cancel.is_some() || (!plan.stream && expected_fill_ms >= 250 && on_progress.is_some());
         let hdr_bytes = loop {
             if is_cancelled() {
                 self.abort_and_drain().await;
-                return Err(DriverError::Hardware("Capture stopped by user".into()));
+                return Err(DriverError::Hardware("Capture cancelled by user".into()));
             }
-            let slice_timeout = if cancel.is_some() {
-                Duration::from_millis(100).min(header_timeout.saturating_sub(hdr_start.elapsed()))
+            let remaining_wait = header_timeout.saturating_sub(hdr_start.elapsed());
+            let slice_timeout = if poll_slices {
+                Duration::from_millis(100).min(remaining_wait)
             } else {
                 header_timeout
             };
-            match self.transport.next_bulk_in(slice_timeout.max(Duration::from_millis(1))).await {
+            match self
+                .transport
+                .next_bulk_in(slice_timeout.max(Duration::from_millis(1)))
+                .await
+            {
                 BulkInEvent::Data(buf) => break buf,
                 BulkInEvent::Timeout => {
-                    if cancel.is_none() || hdr_start.elapsed() >= header_timeout {
+                    if !poll_slices || hdr_start.elapsed() >= header_timeout {
                         self.abort_and_drain().await;
                         return Err(DriverError::Hardware(format!(
                             "DSLogic timed out after {} ms waiting for trigger/capture header",
-                            plan.trigger_timeout_ms
+                            header_timeout_ms
                         )));
+                    }
+                    if !plan.stream
+                        && !has_trigger
+                        && expected_fill_ms > 0
+                        && last_wait_emit.elapsed() >= Duration::from_millis(100)
+                    {
+                        let elapsed_ms = hdr_start.elapsed().as_millis() as u64;
+                        let est_samples = ((elapsed_ms.min(expected_fill_ms) as u128
+                            * plan.actual_samples as u128)
+                            / expected_fill_ms as u128) as u64;
+                        emit_progress("acquiring", est_samples.min(plan.actual_samples), plan.actual_samples);
+                        last_wait_emit = Instant::now();
                     }
                 }
                 BulkInEvent::Error(e) => {
@@ -746,7 +782,7 @@ impl<T: DslTransport> DsLogicController<T> {
         let (target_samples, target_bytes) = if plan.stream {
             (plan.actual_samples, plan.actual_bytes)
         } else {
-            match header.adjusted_buffer_counts(plan.limit_samples, plan.enabled_channels.len()) {
+            match header.adjusted_buffer_counts(plan.actual_samples, plan.enabled_channels.len()) {
                 Ok((samples, bytes)) => (samples, bytes),
                 Err(e) => {
                     self.abort_and_drain().await;
@@ -762,6 +798,9 @@ impl<T: DslTransport> DsLogicController<T> {
             .map(|(logical_idx, &hw_ch)| ChannelInfo::new(logical_idx, format!("D{hw_ch}")))
             .collect();
         let mut fresh_store = CaptureStore::new(plan.sample_rate, channels)?;
+        // Pre-allocate bitplane buffers upfront so high-rate USB streaming never triggers
+        // multi-hundred-megabyte Vec reallocations while holding `shared_store.write()`.
+        fresh_store.reserve_samples(target_samples.min(250_000_000));
         if header.trigger_hit() {
             fresh_store.set_trigger_sample(Some(header.real_pos as u64));
         }
@@ -885,6 +924,9 @@ impl<T: DslTransport> DsLogicController<T> {
             let empty = CaptureStore::with_default_channels(plan.sample_rate, 1)?;
             std::mem::replace(&mut *guard, empty)
         };
+        if stopped_early && final_store.sample_count() == 0 {
+            return Err(DriverError::Hardware("Capture cancelled by user".into()));
+        }
         emit_progress("finalizing", final_store.sample_count(), target_samples);
         final_store.build_pyramids();
         Ok(final_store)

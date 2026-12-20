@@ -989,4 +989,194 @@ async fn dslogic_driver_id_formatting_and_missing_device_error() {
     assert!(matches!(err, Err(DriverError::DeviceNotFound(_))));
 }
 
+#[tokio::test]
+async fn sim_buffer_mode_sub_1024_samples_uses_aligned_programmed_count() {
+    let profile = lookup_profile(DS_VENDOR_ID, 0x0029).unwrap();
+    let cfg = CaptureConfig {
+        sample_rate: 10_000_000,
+        sample_count: 512,
+        mode: CaptureMode::Buffer,
+        enabled_channels: vec![0, 1, 2, 3],
+        ..CaptureConfig::default()
+    };
+    let plan = DsLogicCapturePlan::build(profile, &cfg).unwrap();
+    assert_eq!(plan.actual_samples, 1024);
+
+    // 1024 samples x 4 channels = 512 bytes (16 u64 words per channel).
+    let ch_words: Vec<Vec<u64>> = (0..4).map(|c| vec![0xA5A5_A5A5_A5A5_A5A5u64 ^ c as u64; 16]).collect();
+    let payload = encode_cross_data(&ch_words);
+
+    let mut script = VecDeque::new();
+    script.push_back(BulkInEvent::Data(make_trigger_header(TRIG_CHECKID, 0, 0, false)));
+    script.push_back(BulkInEvent::Data(payload));
+
+    let sim = MockDsLogicTransport::new(SimState {
+        fpga_done: true,
+        bulk_in_script: script,
+        ..SimState::default()
+    });
+    let mut ctrl = DsLogicController::new(profile, sim);
+    ctrl.initialize_hardware().await.unwrap();
+    let store = ctrl.run_capture(&plan).await.unwrap();
+    assert_eq!(store.sample_count(), 1024);
+    assert_eq!(store.num_channels(), 4);
+}
+
+/// Real-hardware verification test (run explicitly with `--ignored --nocapture` when a DSLogic is plugged in):
+/// 1. Live streaming at 16ch @ 20 MHz (40 MB/s) for 3 seconds while hammering `query_bins_readonly`
+///    every 40ms from a concurrent thread (reproduces desktop GUI live viewport load!).
+/// 2. Mid-stream cancellation + immediate restart without WinUSB collisions or stale FPGA state.
+/// 3. Buffer Mode < 1024 samples returning full 1024 aligned samples.
+/// 4. Long Buffer Mode capture (5s @ 50 kHz) with short `trigger_timeout_ms=2000` succeeding because
+///    header timeout includes expected SDRAM fill time!
+#[tokio::test]
+#[ignore = "requires physical DSLogic USB hardware connected"]
+async fn real_hardware_live_contention_cancel_and_edge_cases() {
+    use crate::dslogic::DsLogicDriver;
+    use bus_badger_core::CaptureStore;
+    use bus_badger_driver_api::LogicDriver;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, RwLock};
+    use std::time::{Duration, Instant};
+
+    let drv = DsLogicDriver;
+    let devices = drv.scan().await.unwrap();
+    assert!(!devices.is_empty(), "expected connected DSLogic hardware");
+    let dev_id = devices[0].id.clone();
+    println!("Testing real hardware: {} ({})", devices[0].model, dev_id);
+
+    // 1. Live streaming at max 16ch bandwidth (20 MHz, 3s = 60M Sa = 120 MB) under heavy GUI read lock load!
+    {
+        let mut dev = drv.open(&dev_id).await.unwrap();
+        let live_store = Arc::new(RwLock::new(
+            CaptureStore::with_default_channels(20_000_000, 16).unwrap(),
+        ));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reader_stop = Arc::new(AtomicBool::new(false));
+
+        let reader_store = Arc::clone(&live_store);
+        let reader_flag = Arc::clone(&reader_stop);
+        let reader = std::thread::spawn(move || {
+            let mut queries = 0usize;
+            let mut max_query_us = 0u128;
+            while !reader_flag.load(Ordering::Relaxed) {
+                let t0 = Instant::now();
+                {
+                    let guard = reader_store.read().unwrap();
+                    let n = guard.sample_count();
+                    if n > 0 {
+                        for ch in 0..guard.num_channels() {
+                            let _ = guard.query_bins_readonly(ch, 0, n, 1800);
+                        }
+                    }
+                }
+                let dt = t0.elapsed().as_micros();
+                if dt > max_query_us {
+                    max_query_us = dt;
+                }
+                queries += 1;
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            (queries, max_query_us)
+        });
+
+        let cfg = CaptureConfig {
+            sample_rate: 20_000_000,
+            sample_count: 60_000_000,
+            mode: CaptureMode::Stream,
+            enabled_channels: (0..16).collect(),
+            ..CaptureConfig::default()
+        };
+        let store = dev
+            .capture_streaming(&cfg, Some(live_store), cancel, None)
+            .await
+            .expect("16ch @ 20 MHz 3s live capture under GUI read contention must succeed");
+        reader_stop.store(true, Ordering::Relaxed);
+        let (queries, max_us) = reader.join().unwrap();
+        println!(
+            "PASS live contention: {} Sa, {} GUI batch queries, max 16ch query = {:.2} ms",
+            store.sample_count(),
+            queries,
+            max_us as f64 / 1000.0
+        );
+        assert_eq!(store.sample_count(), (60_000_000 + 1023) & !1023);
+        assert!(max_us < 100_000, "live 16ch query took too long: {max_us} us");
+    }
+
+    // 2. Mid-stream cancellation after 300ms + immediate re-capture!
+    {
+        let mut dev = drv.open(&dev_id).await.unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+        let cfg = CaptureConfig {
+            sample_rate: 10_000_000,
+            sample_count: 50_000_000,
+            mode: CaptureMode::Stream,
+            enabled_channels: (0..16).collect(),
+            ..CaptureConfig::default()
+        };
+        let partial = dev
+            .capture_streaming(&cfg, None, cancel, None)
+            .await
+            .expect("mid-stream cancel should return partial captured samples");
+        println!("PASS mid-stream cancel: kept {} partial samples", partial.sample_count());
+        assert!(partial.sample_count() > 0 && partial.sample_count() < 50_000_000);
+
+        // Immediately start another full capture on the same device!
+        let next = dev
+            .capture(&CaptureConfig {
+                sample_rate: 10_000_000,
+                sample_count: 200_000,
+                mode: CaptureMode::Stream,
+                enabled_channels: (0..16).collect(),
+                ..CaptureConfig::default()
+            })
+            .await
+            .expect("immediate recovery after mid-stream cancel must succeed");
+        assert_eq!(next.sample_count(), 200_704);
+        println!("PASS immediate post-cancel recovery: {} Sa", next.sample_count());
+    }
+
+    // 3. Buffer Mode < 1024 samples returns 1024 aligned samples (not 0!)
+    {
+        let mut dev = drv.open(&dev_id).await.unwrap();
+        let store = dev
+            .capture(&CaptureConfig {
+                sample_rate: 10_000_000,
+                sample_count: 512,
+                mode: CaptureMode::Buffer,
+                enabled_channels: (0..16).collect(),
+                ..CaptureConfig::default()
+            })
+            .await
+            .expect("sub-1024 buffer capture must succeed");
+        assert_eq!(store.sample_count(), 1024);
+        println!("PASS sub-1024 buffer capture: {} Sa", store.sample_count());
+    }
+
+    // 4. Long Buffer Mode capture (4s @ 50 kHz) with short trigger_timeout_ms=2000 succeeds!
+    {
+        let mut dev = drv.open(&dev_id).await.unwrap();
+        let mut options = std::collections::BTreeMap::new();
+        options.insert("trigger_timeout_ms".into(), serde_json::json!(2000));
+        let store = dev
+            .capture(&CaptureConfig {
+                sample_rate: 50_000,
+                sample_count: 200_000,
+                mode: CaptureMode::Buffer,
+                enabled_channels: (0..16).collect(),
+                options,
+                ..CaptureConfig::default()
+            })
+            .await
+            .expect("4s buffer capture with 2s trigger timeout must include expected fill time");
+        assert_eq!(store.sample_count(), 200_704);
+        println!("PASS long buffer timeout math: {} Sa", store.sample_count());
+    }
+}
+
 
