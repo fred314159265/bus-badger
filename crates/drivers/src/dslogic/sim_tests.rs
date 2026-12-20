@@ -311,13 +311,7 @@ impl DslTransport for MockDsLogicTransport {
                                 BM_SECU_READY
                             }
                         }
-                        SEC_DATA_ADDR | 0x76 => {
-                            if s.secu_force_nonzero_readback {
-                                0x5A
-                            } else {
-                                0x00
-                            }
-                        }
+                        SEC_DATA_ADDR | 0x76 if s.secu_force_nonzero_readback => 0x5A,
                         _ => 0,
                     };
                     Ok(vec![val])
