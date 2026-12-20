@@ -140,7 +140,7 @@ export interface CaptureTab {
   dirty: boolean;
   recordedSampleRate: number;
   recordedSampleCount: number;
-  triggerSample: number;
+  triggerSample: number | null;
   memoryBytes: number;
   diskBytes?: number;
   compressionRatio?: number;
@@ -248,8 +248,9 @@ export interface ChannelStatsSummary {
   estimatedFreqHz: number | null;
 }
 
-export function formatTimeUs(samples: number, sampleRate: number, triggerSample = 0): string {
-  const sec = (samples - triggerSample) / sampleRate;
+export function formatTimeUs(samples: number, sampleRate: number, triggerSample: number | null = 0): string {
+  const origin = triggerSample ?? 0;
+  const sec = (samples - origin) / sampleRate;
   const abs = Math.abs(sec);
   const sign = sec < 0 ? "-" : sec > 0 ? "+" : "";
   if (abs === 0) return "0 µs";
@@ -267,10 +268,11 @@ export function formatTimeUs(samples: number, sampleRate: number, triggerSample 
 export function formatRulerTick(
   samples: number,
   sampleRate: number,
-  triggerSample: number,
+  triggerSample: number | null,
   stepSec: number
 ): string {
-  const sec = (samples - triggerSample) / sampleRate;
+  const origin = triggerSample ?? 0;
+  const sec = (samples - origin) / sampleRate;
   const abs = Math.abs(sec);
   const sign = sec < 0 ? "-" : sec > 0 ? "+" : "";
   if (abs === 0) return "0 µs";

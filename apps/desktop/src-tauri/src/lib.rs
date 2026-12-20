@@ -847,6 +847,76 @@ async fn query_edges(
     .map_err(|e| format!("query_edges worker failed: {e}"))?
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct NearestEdgeResult {
+    channel: usize,
+    sample: u64,
+    level: u8,
+}
+
+fn find_nearest_edge_in_store(
+    store: &CaptureStore,
+    channels: &[usize],
+    sample: u64,
+    tolerance: u64,
+) -> Option<NearestEdgeResult> {
+    let min_sample = sample.saturating_sub(tolerance);
+    let max_sample = sample.saturating_add(tolerance);
+    let channel_count = store.num_channels();
+    let mut best: Option<NearestEdgeResult> = None;
+    for &ch in channels {
+        if ch >= channel_count {
+            continue;
+        }
+        let candidates = [
+            store.find_prev_edge(ch, sample).ok().flatten(),
+            store.find_next_edge(ch, sample).ok().flatten(),
+        ];
+        for edge in candidates.into_iter().flatten() {
+            if edge.sample < min_sample || edge.sample > max_sample {
+                continue;
+            }
+            let dist = edge.sample.abs_diff(sample);
+            let replace = match &best {
+                None => true,
+                Some(current) => {
+                    let best_dist = current.sample.abs_diff(sample);
+                    dist < best_dist || (dist == best_dist && edge.sample > current.sample)
+                }
+            };
+            if replace {
+                best = Some(NearestEdgeResult {
+                    channel: ch,
+                    sample: edge.sample,
+                    level: edge.level,
+                });
+            }
+        }
+    }
+    best
+}
+
+#[tauri::command]
+async fn find_nearest_edge(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    channels: Vec<usize>,
+    sample: u64,
+    tolerance: u64,
+) -> Result<Option<NearestEdgeResult>, String> {
+    let session = state.get_session(&session_id)?;
+    tokio::task::spawn_blocking(move || {
+        let store = session
+            .read()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        Ok(find_nearest_edge_in_store(
+            &store, &channels, sample, tolerance,
+        ))
+    })
+    .await
+    .map_err(|e| format!("find_nearest_edge worker failed: {e}"))?
+}
+
 #[tauri::command]
 async fn inspect_pulse_at(
     state: State<'_, DesktopState>,
@@ -1256,6 +1326,7 @@ pub fn run() {
             query_waveform_bins,
             query_waveform_bins_batch,
             query_edges,
+            find_nearest_edge,
             inspect_pulse_at,
             query_channel_activity,
             find_glitches,
@@ -1459,5 +1530,107 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 4);
         assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), 1);
         assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 4);
+    }
+
+    fn nearest_edge_store() -> CaptureStore {
+        let mut store = CaptureStore::new(
+            1_000_000,
+            vec![
+                bus_badger_core::ChannelInfo::new(0, "CH0"),
+                bus_badger_core::ChannelInfo::new(1, "CH1"),
+            ],
+        )
+        .unwrap();
+        // CH0 edges: 50 (level 1), 100 (level 0)
+        store.fill_range(0, 0, 200, false).unwrap();
+        store.fill_range(0, 50, 100, true).unwrap();
+        // CH1 edges: 80 (level 1), 130 (level 0)
+        store.fill_range(1, 0, 200, false).unwrap();
+        store.fill_range(1, 80, 130, true).unwrap();
+        store.build_pyramids();
+        store
+    }
+
+    #[test]
+    fn find_nearest_edge_single_channel_picks_nearest_prev_or_next() {
+        let store = nearest_edge_store();
+        // Closer to the previous edge (50) than the next edge (100).
+        assert_eq!(
+            find_nearest_edge_in_store(&store, &[0], 70, 100),
+            Some(NearestEdgeResult {
+                channel: 0,
+                sample: 50,
+                level: 1,
+            })
+        );
+        // Closer to the next edge (100) than the previous edge (50).
+        assert_eq!(
+            find_nearest_edge_in_store(&store, &[0], 85, 100),
+            Some(NearestEdgeResult {
+                channel: 0,
+                sample: 100,
+                level: 0,
+            })
+        );
+        // Equidistant: the tiebreaker prefers the higher sample.
+        assert_eq!(
+            find_nearest_edge_in_store(&store, &[0], 75, 100),
+            Some(NearestEdgeResult {
+                channel: 0,
+                sample: 100,
+                level: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn find_nearest_edge_multi_channel_picks_closest_across_channels() {
+        let store = nearest_edge_store();
+        // CH0's nearest is 50 (dist 20); CH1's next edge 80 is dist 10.
+        assert_eq!(
+            find_nearest_edge_in_store(&store, &[0, 1], 70, 100),
+            Some(NearestEdgeResult {
+                channel: 1,
+                sample: 80,
+                level: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn find_nearest_edge_exact_hit_on_edge_sample() {
+        let store = nearest_edge_store();
+        assert_eq!(
+            find_nearest_edge_in_store(&store, &[0, 1], 80, 0),
+            Some(NearestEdgeResult {
+                channel: 1,
+                sample: 80,
+                level: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn find_nearest_edge_out_of_tolerance_returns_none() {
+        let store = nearest_edge_store();
+        // Both CH0 edges (50, 100) lie outside [60, 80].
+        assert_eq!(find_nearest_edge_in_store(&store, &[0], 70, 10), None);
+        // No edge within tolerance of the tail, and no next edge exists.
+        assert_eq!(find_nearest_edge_in_store(&store, &[0, 1], 180, 10), None);
+    }
+
+    #[test]
+    fn find_nearest_edge_skips_out_of_range_channel() {
+        let store = nearest_edge_store();
+        assert_eq!(find_nearest_edge_in_store(&store, &[99], 70, 100), None);
+        // Out-of-range channels are skipped; valid ones still resolve.
+        assert_eq!(
+            find_nearest_edge_in_store(&store, &[99, 0], 70, 100),
+            Some(NearestEdgeResult {
+                channel: 0,
+                sample: 50,
+                level: 1,
+            })
+        );
     }
 }

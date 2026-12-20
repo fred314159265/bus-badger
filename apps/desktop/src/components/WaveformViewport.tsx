@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Braces, ChevronDown, ChevronRight, Code2 } from "lucide-react";
 import {
+  findNearestEdge,
   inspectPulseAt,
   inspectPulseAtSync,
   isTauriRuntime,
@@ -61,6 +62,10 @@ interface WaveformViewportProps {
   onGutterWidthChange: (w: number) => void;
   onViewportChange: (start: number, end: number, recordHistory?: boolean) => void;
   onMoveCursor: (which: "A" | "B", sample: number, snappedChannel?: number, snappedEdge?: "R" | "F") => void;
+  showSampleDots?: boolean;
+  onAddMarkerAtSample?: (sample: number) => void;
+  onRemoveMarker?: (id: string) => void;
+  onMoveMarker?: (id: string, sample: number) => void;
   onToggleGroupCollapsed: (groupId: string) => void;
   onRenameChannel: (chIndex: number, nextName: string) => void;
   onCycleChannelColor: (chIndex: number) => void;
@@ -187,6 +192,10 @@ export function WaveformViewport({
   onAddMarkerAtCursorA,
   onJumpToSample,
   onEditJsAnalyzer,
+  showSampleDots = true,
+  onAddMarkerAtSample,
+  onRemoveMarker,
+  onMoveMarker,
 }: WaveformViewportProps) {
   const rulerCanvasRef = useRef<HTMLCanvasElement>(null);
   const rulerWrapRef = useRef<HTMLDivElement>(null);
@@ -197,6 +206,8 @@ export function WaveformViewport({
   const [hoverHud, setHoverHud] = useState<HoverMeasurement | null>(null);
   const [hoverHudPos, setHoverHudPos] = useState<{ x: number; y: number }>({ x: 10, y: 10 });
   const [hoveredChannel, setHoveredChannel] = useState<number | null>(null);
+  const [hoveredMarkerId, setHoveredMarkerId] = useState<string | null>(null);
+  const [markerMenu, setMarkerMenu] = useState<{ id: string; x: number } | null>(null);
   const [binsCache, setBinsCache] = useState<OverscanBinsCache | null>(null);
   const [activityBounds, setActivityBounds] = useState<Record<number, ChannelActivityBounds>>({});
   const binsCacheRef = useRef<OverscanBinsCache | null>(null);
@@ -221,13 +232,20 @@ export function WaveformViewport({
     endSample: number;
   } | null>(null);
   const hoverReqSeqRef = useRef(0);
+  const snapSeqRef = useRef(0);
   const lastIpcErrorRef = useRef<string | null>(null);
   const panRafRef = useRef<number | null>(null);
   const pendingPanRef = useRef<{ start: number; end: number } | null>(null);
-  const dragModeRef = useRef<null | { kind: "pan"; startX: number; startSa: number; endSa: number } | { kind: "cursor"; which: "A" | "B" }>(null);
+  const dragModeRef = useRef<
+    | null
+    | { kind: "pan"; startX: number; startSa: number; endSa: number }
+    | { kind: "cursor"; which: "A" | "B" }
+    | { kind: "marker"; id: string }
+  >(null);
   const drawnGlitchBadgesRef = useRef<
     { glitch: GlitchPulse; x1: number; y1: number; x2: number; y2: number }[]
   >([]);
+  const drawnMarkersRef = useRef<{ id: string; x1: number; x2: number }[]>([]);
   const gutterResizeRef = useRef<{ startX: number; startW: number } | null>(null);
 
   // Cache resolved CSS theme colors per theme change (avoids forced style recalc via getComputedStyle on every frame)
@@ -593,34 +611,120 @@ export function WaveformViewport({
     [tab.viewport.startSample, tab.viewport.endSample, canvasWidth]
   );
 
-  // Snap a sample to the nearest real signal edge on the channel under Y
-  const snapSample = useCallback(
-    (rawSample: number, localY: number): { sample: number; ch?: number; edge?: "R" | "F" } => {
-      if (!tab.snapEnabled) {
-        return { sample: Math.max(0, Math.min(tab.recordedSampleCount, Math.round(rawSample))) };
+  // Channels eligible for edge-snapping at a given canvas-local Y. A negative Y means the
+  // pointer is up in the ruler bar above the canvas (A/B tag drags), so any visible
+  // channel is a valid snap target; over a group/decoder row there is no snap target.
+  const resolveSnapChannels = useCallback(
+    (localY: number): number[] => {
+      if (localY < 0) {
+        return rows
+          .filter((r): r is Extract<RenderRow, { kind: "channel" }> => r.kind === "channel")
+          .map((r) => r.channel.index);
       }
       const row = rows.find((r) => localY >= r.y && localY < r.y + r.height);
-      const chIdx = row && row.kind === "channel" ? row.channel.index : undefined;
-      if (chIdx === undefined || isTauriRuntime()) {
-        return { sample: Math.max(0, Math.min(tab.recordedSampleCount, Math.round(rawSample))) };
-      }
-      const span = tab.viewport.endSample - tab.viewport.startSample;
-      const tol = Math.max(2, (12 / Math.max(1, canvasWidth)) * span);
-      const edges = queryEdgesSync(tab.id, chIdx, rawSample - tol, rawSample + tol);
-      let bestSample = Math.round(rawSample);
+      return row && row.kind === "channel" ? [row.channel.index] : [];
+    },
+    [rows]
+  );
+
+  // Synchronous nearest-edge search across channels (browser fallback path).
+  const findNearestEdgeSync = useCallback(
+    (channels: number[], rawSample: number, tol: number) => {
+      let best: { channel: number; sample: number; level: number } | null = null;
       let bestDist = tol;
-      let bestEdge: "R" | "F" | undefined;
-      for (const e of edges) {
-        const d = Math.abs(e.sample - rawSample);
-        if (d <= bestDist) {
-          bestDist = d;
-          bestSample = e.sample;
-          bestEdge = e.level === 1 ? "R" : "F";
+      for (const chIdx of channels) {
+        const edges = queryEdgesSync(tab.id, chIdx, rawSample - tol, rawSample + tol);
+        for (const e of edges) {
+          const d = Math.abs(e.sample - rawSample);
+          if (d <= bestDist) {
+            bestDist = d;
+            best = { channel: chIdx, sample: e.sample, level: e.level };
+          }
         }
       }
-      return { sample: bestSample, ch: bestEdge ? chIdx : undefined, edge: bestEdge };
+      return best;
     },
-    [tab, rows, canvasWidth]
+    [tab.id]
+  );
+
+  const snapTolerance = useCallback(() => {
+    const span = tab.viewport.endSample - tab.viewport.startSample;
+    return Math.max(2, Math.ceil((12 / Math.max(1, canvasWidth)) * span));
+  }, [tab.viewport.startSample, tab.viewport.endSample, canvasWidth]);
+
+  // Move a cursor, snapping to the nearest real signal edge when snap is enabled.
+  // In Tauri the edge lookup is async IPC, so a sequence guard drops stale replies
+  // from earlier drag positions once a newer move has been issued.
+  const moveCursorWithSnap = useCallback(
+    (which: "A" | "B", rawSample: number, localY: number) => {
+      const clamped = Math.max(0, Math.min(tab.recordedSampleCount, Math.round(rawSample)));
+      const seq = ++snapSeqRef.current;
+      if (!tab.snapEnabled) {
+        onMoveCursor(which, clamped);
+        return;
+      }
+      const channels = resolveSnapChannels(localY);
+      if (channels.length === 0) {
+        onMoveCursor(which, clamped);
+        return;
+      }
+      const tol = snapTolerance();
+      if (!isTauriRuntime()) {
+        const hit = findNearestEdgeSync(channels, rawSample, tol);
+        if (hit) {
+          onMoveCursor(which, hit.sample, hit.channel, hit.level === 1 ? "R" : "F");
+        } else {
+          onMoveCursor(which, clamped);
+        }
+        return;
+      }
+      findNearestEdge(tab.id, channels, rawSample, tol)
+        .then((hit) => {
+          if (seq !== snapSeqRef.current) return;
+          if (hit) {
+            onMoveCursor(which, hit.sample, hit.channel, hit.level === 1 ? "R" : "F");
+          } else {
+            onMoveCursor(which, clamped);
+          }
+        })
+        .catch(() => {
+          if (seq === snapSeqRef.current) onMoveCursor(which, clamped);
+        });
+    },
+    [tab.id, tab.recordedSampleCount, tab.snapEnabled, onMoveCursor, resolveSnapChannels, snapTolerance, findNearestEdgeSync]
+  );
+
+  // Move a persistent marker, snapping to real edges when Snap is enabled.
+  const moveMarkerWithSnap = useCallback(
+    (id: string, rawSample: number, localY: number) => {
+      if (!onMoveMarker) return;
+      const clamped = Math.max(0, Math.min(tab.recordedSampleCount, Math.round(rawSample)));
+      const seq = ++snapSeqRef.current;
+      if (!tab.snapEnabled) {
+        onMoveMarker(id, clamped);
+        return;
+      }
+      const channels = resolveSnapChannels(localY);
+      if (channels.length === 0) {
+        onMoveMarker(id, clamped);
+        return;
+      }
+      const tol = snapTolerance();
+      if (!isTauriRuntime()) {
+        const hit = findNearestEdgeSync(channels, rawSample, tol);
+        onMoveMarker(id, hit ? hit.sample : clamped);
+        return;
+      }
+      findNearestEdge(tab.id, channels, rawSample, tol)
+        .then((hit) => {
+          if (seq !== snapSeqRef.current) return;
+          onMoveMarker(id, hit ? hit.sample : clamped);
+        })
+        .catch(() => {
+          if (seq === snapSeqRef.current) onMoveMarker(id, clamped);
+        });
+    },
+    [tab.id, tab.recordedSampleCount, tab.snapEnabled, onMoveMarker, resolveSnapChannels, snapTolerance, findNearestEdgeSync]
   );
 
   // Render Time Ruler Canvas (2-lane layout: top 0..20px markers/cursors/span, bottom 21..44px timebase axis)
@@ -664,9 +768,10 @@ export function WaveformViewport({
     const stepSec = stepMult * mag;
     const stepSamples = stepSec * tab.recordedSampleRate;
 
+    const triggerOrigin = tab.triggerSample ?? 0;
     const firstTick =
-      Math.floor((tab.viewport.startSample - tab.triggerSample) / stepSamples) * stepSamples +
-      tab.triggerSample;
+      Math.floor((tab.viewport.startSample - triggerOrigin) / stepSamples) * stepSamples +
+      triggerOrigin;
 
     ctx.font = "500 10px 'JetBrains Mono', monospace";
     ctx.fillStyle = textMuted;
@@ -700,30 +805,33 @@ export function WaveformViewport({
     }
 
     // Trigger T badge in top annotation lane + subtle stem to bottom edge
-    const tx = sampleToX(tab.triggerSample);
-    if (tx >= -10 && tx <= canvasWidth + 10) {
-      ctx.save();
-      ctx.strokeStyle = trigCol;
-      ctx.globalAlpha = 0.5;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(Math.round(tx) + 0.5, 16);
-      ctx.lineTo(Math.round(tx) + 0.5, h);
-      ctx.stroke();
-      ctx.restore();
+    if (tab.triggerSample !== null) {
+      const tx = sampleToX(tab.triggerSample);
+      if (tx >= -10 && tx <= canvasWidth + 10) {
+        ctx.save();
+        ctx.strokeStyle = trigCol;
+        ctx.globalAlpha = 0.5;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(tx) + 0.5, 16);
+        ctx.lineTo(Math.round(tx) + 0.5, h);
+        ctx.stroke();
+        ctx.restore();
 
-      ctx.fillStyle = trigCol;
-      ctx.beginPath();
-      ctx.roundRect(tx - 7, 3, 14, 14, 2);
-      ctx.fill();
-      ctx.fillStyle = "#141416";
-      ctx.font = "700 9.5px 'JetBrains Mono', monospace";
-      ctx.textAlign = "center";
-      ctx.fillText("T", tx, 13.5);
-      ctx.textAlign = "left";
+        ctx.fillStyle = trigCol;
+        ctx.beginPath();
+        ctx.roundRect(tx - 7, 3, 14, 14, 2);
+        ctx.fill();
+        ctx.fillStyle = "#141416";
+        ctx.font = "700 9.5px 'JetBrains Mono', monospace";
+        ctx.textAlign = "center";
+        ctx.fillText("T", tx, 13.5);
+        ctx.textAlign = "left";
+      }
     }
 
     // Persistent M1/M2 markers in top annotation lane + subtle stem
+    const nextDrawnMarkers: { id: string; x1: number; x2: number }[] = [];
     for (const m of tab.markers) {
       const mx = sampleToX(m.sample);
       if (mx < -14 || mx > canvasWidth + 14) continue;
@@ -738,15 +846,18 @@ export function WaveformViewport({
       ctx.restore();
 
       ctx.fillStyle = resolveSignalColorForTheme(m.color, theme);
+      ctx.font = "700 9px 'JetBrains Mono', monospace";
+      const pillW = Math.max(22, Math.ceil(ctx.measureText(m.label).width) + 10);
+      nextDrawnMarkers.push({ id: m.id, x1: mx - pillW / 2, x2: mx + pillW / 2 });
       ctx.beginPath();
-      ctx.roundRect(mx - 11, 3, 22, 14, 2);
+      ctx.roundRect(mx - pillW / 2, 3, pillW, 14, 2);
       ctx.fill();
       ctx.fillStyle = "#ffffff";
-      ctx.font = "700 9px 'JetBrains Mono', monospace";
       ctx.textAlign = "center";
       ctx.fillText(m.label, mx, 13);
       ctx.textAlign = "left";
     }
+    drawnMarkersRef.current = nextDrawnMarkers;
 
     // Cursor A & B ruler tags in top annotation lane + crisp pointer stem down to waveform
     if (tab.cursorsEnabled) {
@@ -841,9 +952,10 @@ export function WaveformViewport({
     const mag = Math.pow(10, Math.floor(Math.log10(rawStepSec)));
     const norm = rawStepSec / mag;
     const stepSamples = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * mag * tab.recordedSampleRate;
+    const triggerOrigin = tab.triggerSample ?? 0;
     const firstTick =
-      Math.floor((tab.viewport.startSample - tab.triggerSample) / stepSamples) * stepSamples +
-      tab.triggerSample;
+      Math.floor((tab.viewport.startSample - triggerOrigin) / stepSamples) * stepSamples +
+      triggerOrigin;
 
     ctx.strokeStyle = gridCol;
     ctx.lineWidth = 1;
@@ -886,6 +998,7 @@ export function WaveformViewport({
 
     // Draw rows
     const visSampleSpan = Math.max(1, tab.viewport.endSample - tab.viewport.startSample);
+    const pxPerSample = canvasWidth / visSampleSpan;
     const numBins = Math.max(120, Math.min(2048, canvasWidth));
     const syncQStart = Math.max(0, Math.floor(tab.viewport.startSample));
     const syncQEnd = Math.min(
@@ -1052,6 +1165,25 @@ export function WaveformViewport({
             }
             flushFlat();
             ctx.stroke();
+
+            // PulseView-style per-sample dots when zoomed in far enough that each
+            // sample is several pixels wide and bins are exact 1:1 per-sample.
+            if (showSampleDots && pxPerSample >= 6 && binCount === binSpan) {
+              const dotAlpha = Math.min(1, (pxPerSample - 5) / 5);
+              const dotRadius = pxPerSample >= 14 ? 2.5 : 2.0;
+              ctx.fillStyle = resolveSignalColorForTheme(ch.color, theme);
+              ctx.globalAlpha = dotAlpha;
+              ctx.beginPath();
+              for (let i = startIdx; i < endIdx; i++) {
+                const sx = binX(i);
+                if (sx < -dotRadius || sx > canvasWidth + dotRadius) continue;
+                const sy = bins[i].first === 1 ? yHigh : yLow;
+                ctx.moveTo(sx + dotRadius, sy);
+                ctx.arc(sx, sy, dotRadius, 0, Math.PI * 2);
+              }
+              ctx.fill();
+              ctx.globalAlpha = 1;
+            }
           }
         }
 
@@ -1456,18 +1588,20 @@ export function WaveformViewport({
     }
 
     // Trigger vertical dashed line
-    const tx = sampleToX(tab.triggerSample);
-    if (tx >= 0 && tx <= canvasWidth) {
-      const txAligned = Math.round(tx) + 0.5;
-      ctx.save();
-      ctx.strokeStyle = trigCol;
-      ctx.lineWidth = 1.25;
-      ctx.setLineDash([5, 4]);
-      ctx.beginPath();
-      ctx.moveTo(txAligned, 0);
-      ctx.lineTo(txAligned, totalHeight);
-      ctx.stroke();
-      ctx.restore();
+    if (tab.triggerSample !== null) {
+      const tx = sampleToX(tab.triggerSample);
+      if (tx >= 0 && tx <= canvasWidth) {
+        const txAligned = Math.round(tx) + 0.5;
+        ctx.save();
+        ctx.strokeStyle = trigCol;
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(txAligned, 0);
+        ctx.lineTo(txAligned, totalHeight);
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
     // Persistent markers M1 / M2 vertical lines
@@ -1556,6 +1690,7 @@ export function WaveformViewport({
     hoverHud,
     sampleToX,
     canvasRef,
+    showSampleDots,
   ]);
 
   // Gutter resize mouse handlers
@@ -1632,6 +1767,42 @@ export function WaveformViewport({
     };
   }, []);
 
+  const hitTestCanvasCursor = useCallback(
+    (localX: number): "A" | "B" | null => {
+      if (!tab.cursorsEnabled) return null;
+      const ax = sampleToX(tab.cursorA.sample);
+      const bx = sampleToX(tab.cursorB.sample);
+      const distA = Math.abs(localX - ax);
+      const distB = Math.abs(localX - bx);
+      if (Math.min(distA, distB) > 8) return null;
+      if (distA === distB) {
+        // Exact coincidence (A == B): match the offset visual tags.
+        return localX >= bx ? "B" : "A";
+      }
+      return distA < distB ? "A" : "B";
+    },
+    [tab.cursorsEnabled, tab.cursorA.sample, tab.cursorB.sample, sampleToX]
+  );
+
+  const hitTestRulerCursor = useCallback(
+    (localX: number, localY: number): "A" | "B" | null => {
+      if (!tab.cursorsEnabled || localY > 20) return null;
+      const ax = sampleToX(tab.cursorA.sample);
+      const bx = sampleToX(tab.cursorB.sample);
+      const near = Math.abs(ax - bx) < 16;
+      const tagAx = near ? Math.round(ax) - 14 : ax;
+      const tagBx = near ? Math.round(bx) + 14 : bx;
+      const distA = Math.abs(localX - tagAx);
+      const distB = Math.abs(localX - tagBx);
+      if (Math.min(distA, distB) > 8) return null;
+      if (distA === distB) {
+        return localX >= bx ? "B" : "A";
+      }
+      return distA < distB ? "A" : "B";
+    },
+    [tab.cursorsEnabled, tab.cursorA.sample, tab.cursorB.sample, sampleToX]
+  );
+
   const handleCanvasMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     const rect = canvasHostRef.current?.getBoundingClientRect();
     if (!rect) return;
@@ -1640,20 +1811,32 @@ export function WaveformViewport({
 
     // Check if grabbing Cursor A or B handle (within 8px; nearest cursor wins
     // so B stays grabbable when A/B are only a few pixels apart at full fit)
-    if (tab.cursorsEnabled) {
-      const ax = sampleToX(tab.cursorA.sample);
-      const bx = sampleToX(tab.cursorB.sample);
-      const distA = Math.abs(localX - ax);
-      const distB = Math.abs(localX - bx);
-      if (Math.min(distA, distB) <= 8) {
-        let which: "A" | "B";
-        if (distA === distB) {
-          // Exact coincidence (A == B): match the offset visual tags.
-          which = localX >= bx ? "B" : "A";
-        } else {
-          which = distA < distB ? "A" : "B";
+    const hitCursor = hitTestCanvasCursor(localX);
+    if (hitCursor) {
+      dragModeRef.current = { kind: "cursor", which: hitCursor };
+      document.body.style.cursor = "ew-resize";
+      if (canvasHostRef.current) canvasHostRef.current.style.cursor = "ew-resize";
+      return;
+    }
+
+    // Shift+drag or Ctrl+drag on a persistent marker vertical line in the canvas
+    // lets you reposition markers without interfering with normal canvas panning.
+    if (onMoveMarker && (e.shiftKey || e.ctrlKey || e.metaKey) && tab.markers.length > 0) {
+      let bestId: string | null = null;
+      let bestDist = 8;
+      for (const m of tab.markers) {
+        const d = Math.abs(localX - sampleToX(m.sample));
+        if (d <= bestDist) {
+          bestDist = d;
+          bestId = m.id;
         }
-        dragModeRef.current = { kind: "cursor", which };
+      }
+      if (bestId) {
+        dragModeRef.current = { kind: "marker", id: bestId };
+        document.body.style.cursor = "ew-resize";
+        if (canvasHostRef.current) canvasHostRef.current.style.cursor = "ew-resize";
+        setHoveredMarkerId(null);
+        setMarkerMenu(null);
         return;
       }
     }
@@ -1743,6 +1926,8 @@ export function WaveformViewport({
       startSa: tab.viewport.startSample,
       endSa: tab.viewport.endSample,
     };
+    document.body.style.cursor = "grabbing";
+    if (canvasHostRef.current) canvasHostRef.current.style.cursor = "grabbing";
   };
 
   const applyPulseToHud = useCallback(
@@ -1785,9 +1970,10 @@ export function WaveformViewport({
     const localY = e.clientY - rect.top;
 
     if (dragModeRef.current) {
-      if (dragModeRef.current.kind === "cursor") {
-        const snapped = snapSample(xToSample(localX), localY);
-        onMoveCursor(dragModeRef.current.which, snapped.sample, snapped.ch, snapped.edge);
+      // Cursor and marker drags are driven solely by the window mousemove listener below
+      // (handles pointers leaving the canvas / up in the ruler); handling them
+      // here too would double every IPC call per mousemove event.
+      if (dragModeRef.current.kind === "cursor" || dragModeRef.current.kind === "marker") {
         return;
       }
       const dx = e.clientX - dragModeRef.current.startX;
@@ -1817,6 +2003,20 @@ export function WaveformViewport({
         });
       }
       return;
+    }
+
+    // Update pointer cursor directly (zero React re-render overhead): show ew-resize
+    // over draggable A/B cursor lines (or persistent marker lines while holding Shift/Ctrl),
+    // else fall back to default crosshair.
+    if (canvasHostRef.current) {
+      const notJumpBtn = !(e.target as HTMLElement | null)?.closest(".activity-jump-btn");
+      const overCursor = notJumpBtn && hitTestCanvasCursor(localX) !== null;
+      const overModMarker =
+        notJumpBtn &&
+        Boolean(onMoveMarker) &&
+        (e.shiftKey || e.ctrlKey || e.metaKey) &&
+        tab.markers.some((m) => Math.abs(localX - sampleToX(m.sample)) <= 8);
+      canvasHostRef.current.style.cursor = overCursor || overModMarker ? "ew-resize" : "";
     }
 
     const row = rows.find((r) => localY >= r.y && localY < r.y + r.height);
@@ -1880,6 +2080,9 @@ export function WaveformViewport({
 
   const handleCanvasMouseUp = () => {
     dragModeRef.current = null;
+    document.body.style.cursor = "";
+    if (canvasHostRef.current) canvasHostRef.current.style.cursor = "";
+    if (rulerWrapRef.current) rulerWrapRef.current.style.cursor = "";
   };
 
   // Track active pan/cursor drags on window so leaving the canvas mid-drag doesn't abort.
@@ -1892,8 +2095,11 @@ export function WaveformViewport({
       const localX = e.clientX - rect.left;
       const localY = e.clientY - rect.top;
       if (drag.kind === "cursor") {
-        const snapped = snapSample(xToSample(localX), localY);
-        onMoveCursor(drag.which, snapped.sample, snapped.ch, snapped.edge);
+        moveCursorWithSnap(drag.which, xToSample(localX), localY);
+        return;
+      }
+      if (drag.kind === "marker") {
+        moveMarkerWithSnap(drag.id, xToSample(localX), localY);
         return;
       }
       const dx = e.clientX - drag.startX;
@@ -1912,39 +2118,183 @@ export function WaveformViewport({
       onViewportChange(Math.max(0, ns), Math.min(tab.recordedSampleCount, ne), false);
     };
     const onUp = () => {
-      dragModeRef.current = null;
+      if (dragModeRef.current) {
+        dragModeRef.current = null;
+        document.body.style.cursor = "";
+        if (canvasHostRef.current) canvasHostRef.current.style.cursor = "";
+        if (rulerWrapRef.current) rulerWrapRef.current.style.cursor = "";
+      }
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
     return () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      if (dragModeRef.current) {
+        document.body.style.cursor = "";
+      }
     };
-  }, [snapSample, xToSample, onMoveCursor, canvasWidth, tab.recordedSampleCount, onViewportChange]);
+  }, [moveCursorWithSnap, moveMarkerWithSnap, xToSample, canvasWidth, tab.recordedSampleCount, onViewportChange]);
+
+  // Dismiss ruler marker context popover on outside click or Escape
+  useEffect(() => {
+    if (!markerMenu) return;
+    const onWindowMouseDown = (e: MouseEvent) => {
+      if ((e.target as HTMLElement | null)?.closest(".ruler-marker-menu")) return;
+      setMarkerMenu(null);
+    };
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMarkerMenu(null);
+    };
+    window.addEventListener("mousedown", onWindowMouseDown);
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onWindowMouseDown);
+      window.removeEventListener("keydown", onWindowKeyDown);
+    };
+  }, [markerMenu]);
+
+  const hitTestRulerMarker = useCallback((localX: number, localY: number): string | null => {
+    if (localY < 1 || localY > 19) return null;
+    const items = drawnMarkersRef.current;
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (localX >= items[i].x1 - 2 && localX <= items[i].x2 + 2) {
+        return items[i].id;
+      }
+    }
+    return null;
+  }, []);
 
   const handleRulerMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!tab.cursorsEnabled) return;
+    // Second click of a double-click must not start a cursor drag near an A/B tag;
+    // the dblclick handler below turns it into a marker instead.
+    if (e.detail >= 2) return;
+    if ((e.target as HTMLElement | null)?.closest("button, .ruler-marker-menu")) return;
     const rect = rulerWrapRef.current?.getBoundingClientRect();
     if (!rect) return;
     const localX = e.clientX - rect.left;
     const localY = e.clientY - rect.top;
-    if (localY > 20) return;
-    const ax = sampleToX(tab.cursorA.sample);
-    const bx = sampleToX(tab.cursorB.sample);
-    const near = Math.abs(ax - bx) < 16;
-    const tagAx = near ? Math.round(ax) - 14 : ax;
-    const tagBx = near ? Math.round(bx) + 14 : bx;
-    const distA = Math.abs(localX - tagAx);
-    const distB = Math.abs(localX - tagBx);
-    if (Math.min(distA, distB) <= 8) {
-      let which: "A" | "B";
-      if (distA === distB) {
-        which = localX >= bx ? "B" : "A";
-      } else {
-        which = distA < distB ? "A" : "B";
+
+    // Middle-click on a persistent marker tag deletes it immediately
+    if (e.button === 1 && onRemoveMarker) {
+      const hitMarkerId = hitTestRulerMarker(localX, localY);
+      if (hitMarkerId) {
+        e.preventDefault();
+        onRemoveMarker(hitMarkerId);
+        setHoveredMarkerId(null);
+        setMarkerMenu(null);
+        return;
       }
-      dragModeRef.current = { kind: "cursor", which };
     }
+
+    if (e.button !== 0) return;
+    if (markerMenu) setMarkerMenu(null);
+
+    const hitCursor = hitTestRulerCursor(localX, localY);
+    if (hitCursor) {
+      dragModeRef.current = { kind: "cursor", which: hitCursor };
+      document.body.style.cursor = "ew-resize";
+      if (rulerWrapRef.current) rulerWrapRef.current.style.cursor = "ew-resize";
+      if (hoveredMarkerId !== null) setHoveredMarkerId(null);
+      return;
+    }
+
+    if (onMoveMarker) {
+      const hitMarkerId = hitTestRulerMarker(localX, localY);
+      if (hitMarkerId) {
+        dragModeRef.current = { kind: "marker", id: hitMarkerId };
+        document.body.style.cursor = "ew-resize";
+        if (rulerWrapRef.current) rulerWrapRef.current.style.cursor = "ew-resize";
+        setHoveredMarkerId(null);
+        setMarkerMenu(null);
+      }
+    }
+  };
+
+  const handleRulerMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (dragModeRef.current) return;
+    const wrap = rulerWrapRef.current;
+    if (!wrap) return;
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest(".ruler-marker-hover-pill, .ruler-marker-menu")) {
+      wrap.style.cursor = "";
+      return;
+    }
+    if (targetEl?.closest("button")) {
+      wrap.style.cursor = "";
+      if (hoveredMarkerId !== null) setHoveredMarkerId(null);
+      return;
+    }
+    const rect = wrap.getBoundingClientRect();
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+    if (hitTestRulerCursor(localX, localY) !== null) {
+      wrap.style.cursor = "ew-resize";
+      if (hoveredMarkerId !== null) setHoveredMarkerId(null);
+      return;
+    }
+    wrap.style.cursor = "";
+    if (onRemoveMarker || onMoveMarker) {
+      const hitMarkerId = hitTestRulerMarker(localX, localY);
+      if (hitMarkerId && onMoveMarker) {
+        wrap.style.cursor = "ew-resize";
+      }
+      if (hitMarkerId !== hoveredMarkerId) {
+        setHoveredMarkerId(hitMarkerId);
+      }
+    }
+  };
+
+  const handleRulerMouseLeave = () => {
+    if (dragModeRef.current) return;
+    if (rulerWrapRef.current) rulerWrapRef.current.style.cursor = "";
+    if (hoveredMarkerId !== null) setHoveredMarkerId(null);
+  };
+
+  const handleRulerContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!onRemoveMarker) return;
+    const rect = rulerWrapRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+    const hitMarkerId = hitTestRulerMarker(localX, localY);
+    if (!hitMarkerId) return;
+    e.preventDefault();
+    const m = tab.markers.find((item) => item.id === hitMarkerId);
+    if (!m) return;
+    setMarkerMenu({ id: m.id, x: sampleToX(m.sample) });
+  };
+
+  const handleRulerDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement | null)?.closest("button, .ruler-marker-hover-pill, .ruler-marker-menu")) return;
+    if (!onAddMarkerAtSample || tab.recordedSampleCount <= 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const localX = e.clientX - rect.left;
+    const rawSample = xToSample(localX);
+    const clamped = Math.max(0, Math.min(tab.recordedSampleCount, Math.round(rawSample)));
+    if (!tab.snapEnabled) {
+      onAddMarkerAtSample(clamped);
+      return;
+    }
+    // Ruler sits above the canvas rows, so snap across all visible channels.
+    const channels = resolveSnapChannels(-1);
+    if (channels.length === 0) {
+      onAddMarkerAtSample(clamped);
+      return;
+    }
+    const tol = snapTolerance();
+    if (!isTauriRuntime()) {
+      const hit = findNearestEdgeSync(channels, rawSample, tol);
+      onAddMarkerAtSample(hit ? hit.sample : clamped);
+      return;
+    }
+    findNearestEdge(tab.id, channels, rawSample, tol)
+      .then((hit) => {
+        onAddMarkerAtSample(hit ? hit.sample : clamped);
+      })
+      .catch(() => {
+        onAddMarkerAtSample(clamped);
+      });
   };
 
   const handleJumpToActivity = useCallback(
@@ -2014,6 +2364,15 @@ export function WaveformViewport({
   const deltaSamples = Math.abs(tab.cursorB.sample - tab.cursorA.sample);
   const deltaSec = deltaSamples / tab.recordedSampleRate;
   const spanMidX = Math.max(125, Math.min(canvasWidth - 135, (ax + bx) / 2));
+  const hoveredMarker =
+    (onRemoveMarker || onMoveMarker) && hoveredMarkerId
+      ? tab.markers.find((m) => m.id === hoveredMarkerId) ?? null
+      : null;
+  const hoveredMarkerX = hoveredMarker ? sampleToX(hoveredMarker.sample) : -999;
+  const menuMarker =
+    onRemoveMarker && markerMenu
+      ? tab.markers.find((m) => m.id === markerMenu.id) ?? null
+      : null;
 
   return (
     <section className="waveform-section" aria-label="Waveform and stacked protocol viewport">
@@ -2022,15 +2381,112 @@ export function WaveformViewport({
         <div className="ruler-gutter-head" style={{ width: gutterWidth }}>
           <span style={{ fontWeight: 600 }}>Channels</span>
           <span className="mono" style={{ fontSize: 10 }}>
-            T = {formatTimeUs(tab.triggerSample, tab.recordedSampleRate, 0)}
+            {tab.triggerSample !== null
+              ? `T = ${formatTimeUs(tab.triggerSample, tab.recordedSampleRate, 0)}`
+              : "t = 0 s"}
           </span>
         </div>
-        <div ref={rulerWrapRef} className="ruler-canvas-wrap" onMouseDown={handleRulerMouseDown}>
+        <div
+          ref={rulerWrapRef}
+          className="ruler-canvas-wrap"
+          onMouseDown={handleRulerMouseDown}
+          onMouseMove={handleRulerMouseMove}
+          onMouseLeave={handleRulerMouseLeave}
+          onContextMenu={handleRulerContextMenu}
+          onDoubleClick={handleRulerDoubleClick}
+        >
           <div style={{ position: "relative", width: canvasWidth, height: "100%" }}>
             <canvas
               ref={rulerCanvasRef}
               style={{ width: canvasWidth, height: "100%", display: "block" }}
             />
+
+            {/* Interactive Hover Pill for Persistent Marker Tag (drag label to move, × to delete) */}
+            {hoveredMarker &&
+              (onRemoveMarker || onMoveMarker) &&
+              hoveredMarkerX >= -14 &&
+              hoveredMarkerX <= canvasWidth + 14 && (
+                <div
+                  className="ruler-marker-hover-pill"
+                  style={{
+                    left: Math.max(24, Math.min(canvasWidth - 24, hoveredMarkerX)),
+                    background: resolveSignalColorForTheme(hoveredMarker.color, theme),
+                    cursor: onMoveMarker ? "ew-resize" : "default",
+                  }}
+                  title={
+                    onMoveMarker
+                      ? `Drag to move ${hoveredMarker.label} · Click × or middle-click to delete`
+                      : `Click × or middle-click to delete ${hoveredMarker.label}`
+                  }
+                  onMouseDown={(e) => {
+                    if ((e.target as HTMLElement | null)?.closest("button")) return;
+                    if (e.button === 1 && onRemoveMarker) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onRemoveMarker(hoveredMarker.id);
+                      setHoveredMarkerId(null);
+                      setMarkerMenu(null);
+                      return;
+                    }
+                    if (e.button === 0 && onMoveMarker) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      dragModeRef.current = { kind: "marker", id: hoveredMarker.id };
+                      document.body.style.cursor = "ew-resize";
+                      if (rulerWrapRef.current) rulerWrapRef.current.style.cursor = "ew-resize";
+                      setHoveredMarkerId(null);
+                      setMarkerMenu(null);
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    if (!onRemoveMarker) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setMarkerMenu({ id: hoveredMarker.id, x: hoveredMarkerX });
+                  }}
+                  onMouseLeave={() => setHoveredMarkerId(null)}
+                >
+                  <span>{hoveredMarker.label}</span>
+                  {onRemoveMarker && (
+                    <button
+                      type="button"
+                      className="ruler-marker-delete-btn"
+                      aria-label={`Delete marker ${hoveredMarker.label}`}
+                      title={`Delete marker ${hoveredMarker.label}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRemoveMarker(hoveredMarker.id);
+                        setHoveredMarkerId(null);
+                        setMarkerMenu(null);
+                      }}
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              )}
+
+            {/* Right-click Popover Menu for Persistent Marker Tag */}
+            {menuMarker && onRemoveMarker && (
+              <div
+                className="ruler-marker-menu"
+                style={{
+                  left: Math.max(48, Math.min(canvasWidth - 48, markerMenu?.x ?? 48)),
+                }}
+              >
+                <button
+                  type="button"
+                  className="ruler-marker-menu-btn"
+                  onClick={() => {
+                    onRemoveMarker(menuMarker.id);
+                    setMarkerMenu(null);
+                    setHoveredMarkerId(null);
+                  }}
+                >
+                  Delete {menuMarker.label}
+                </button>
+              </div>
+            )}
 
             {/* Floating Cursor A–B Measurement Span Pill */}
             {tab.cursorsEnabled && !(aOffLeft && bOffLeft) && !(aOffRight && bOffRight) && (
@@ -2302,6 +2758,7 @@ export function WaveformViewport({
           onMouseUp={handleCanvasMouseUp}
           onMouseLeave={() => {
             if (dragModeRef.current) return;
+            if (canvasHostRef.current) canvasHostRef.current.style.cursor = "";
             hoverReqSeqRef.current++;
             setHoveredChannel(null);
             setHoverHud(null);

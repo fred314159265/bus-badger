@@ -36,7 +36,7 @@ export interface CaptureSummaryResult {
   sessionId: string;
   sampleRate: number;
   sampleCount: number;
-  triggerSample: number;
+  triggerSample: number | null;
   stopReason?: string | null;
   memoryBytes: number;
   diskBytes?: number;
@@ -248,7 +248,7 @@ export async function runBackendCapture(params: {
       sessionId: info.session_id,
       sampleRate: info.sample_rate,
       sampleCount: info.sample_count,
-      triggerSample: info.trigger_sample ?? Math.floor(info.sample_count * 0.1),
+      triggerSample: info.trigger_sample ?? null,
       stopReason: info.stop_reason ?? null,
       memoryBytes: info.memory_bytes,
       diskBytes: info.disk_bytes ?? 0,
@@ -322,7 +322,7 @@ export async function loadSrFile(
     sessionId: info.session_id,
     sampleRate: info.sample_rate,
     sampleCount: info.sample_count,
-    triggerSample: info.trigger_sample ?? 0,
+    triggerSample: info.trigger_sample ?? null,
     memoryBytes: info.memory_bytes,
     diskBytes: info.disk_bytes ?? 0,
     compressionRatio: info.compression_ratio ?? 1.0,
@@ -406,7 +406,7 @@ export async function loadSrBytes(
       sessionId: info.session_id,
       sampleRate: info.sample_rate,
       sampleCount: info.sample_count,
-      triggerSample: info.trigger_sample ?? 0,
+      triggerSample: info.trigger_sample ?? null,
       memoryBytes: info.memory_bytes,
       diskBytes: info.disk_bytes ?? 0,
       compressionRatio: info.compression_ratio ?? 1.0,
@@ -611,6 +611,50 @@ export function queryEdgesSync(
   endSample: number
 ): RawEdge[] {
   return querySyntheticEdges(sessionId, channel, startSample, endSample);
+}
+
+export interface NearestEdgeMatch {
+  channel: number;
+  sample: number;
+  level: number;
+}
+
+export async function findNearestEdge(
+  sessionId: string,
+  channels: number[],
+  sample: number,
+  tolerance: number
+): Promise<NearestEdgeMatch | null> {
+  if (isTauriRuntime()) {
+    if (channels.length === 0) return null;
+    return invoke<NearestEdgeMatch | null>("find_nearest_edge", {
+      sessionId,
+      channels,
+      sample: Math.max(0, Math.round(sample)),
+      tolerance: Math.max(1, Math.round(tolerance)),
+    });
+  }
+  let best: NearestEdgeMatch | null = null;
+  for (const ch of channels) {
+    const edges = querySyntheticEdges(
+      sessionId,
+      ch,
+      Math.max(0, Math.floor(sample - tolerance)),
+      Math.ceil(sample + tolerance)
+    );
+    for (const e of edges) {
+      if (!best) {
+        best = { channel: ch, sample: e.sample, level: e.level };
+        continue;
+      }
+      const dist = Math.abs(e.sample - sample);
+      const bestDist = Math.abs(best.sample - sample);
+      if (dist < bestDist || (dist === bestDist && e.sample > best.sample)) {
+        best = { channel: ch, sample: e.sample, level: e.level };
+      }
+    }
+  }
+  return best;
 }
 
 export async function inspectPulseAt(

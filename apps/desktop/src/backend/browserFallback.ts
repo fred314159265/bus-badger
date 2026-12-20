@@ -27,7 +27,7 @@ export interface SyntheticCapture {
   sessionId: string;
   sampleRate: number;
   sampleCount: number;
-  triggerSample: number;
+  triggerSample: number | null;
   channelNames: string[];
   /** Bit-packed 32-bit words per channel */
   planes: Uint32Array[];
@@ -1069,7 +1069,7 @@ export async function loadSyntheticSrBytes(
     sessionId,
     sampleRate: parsed.sampleRate,
     sampleCount: parsed.sampleCount,
-    triggerSample: 0,
+    triggerSample: null,
     channelNames: parsed.channelNames,
     planes: parsed.planes,
     edges,

@@ -924,6 +924,75 @@
   gap: 3px;
 }
 
+.ruler-marker-hover-pill {
+  position: absolute;
+  top: 2px;
+  transform: translateX(-50%);
+  z-index: 21;
+  height: 16px;
+  padding: 0 3px 0 5px;
+  border-radius: 3px;
+  color: #ffffff;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+  box-shadow: var(--shadow-popover);
+}
+
+.ruler-marker-delete-btn {
+  border: none;
+  background: rgba(0, 0, 0, 0.24);
+  color: #ffffff;
+  border-radius: 2px;
+  width: 12px;
+  height: 12px;
+  padding: 0;
+  line-height: 1;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.ruler-marker-delete-btn:hover {
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.ruler-marker-menu {
+  position: absolute;
+  top: 21px;
+  transform: translateX(-50%);
+  z-index: 30;
+  padding: 2px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-popover);
+  white-space: nowrap;
+}
+
+.ruler-marker-menu-btn {
+  border: none;
+  background: transparent;
+  color: var(--status-err-strong, #ef4444);
+  border-radius: var(--radius-xs);
+  padding: 3px 8px;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ruler-marker-menu-btn:hover {
+  background: var(--bg-hover);
+}
+
 .hover-pulse-hud {
   position: absolute;
   pointer-events: none;

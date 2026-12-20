@@ -301,7 +301,7 @@ function createReadyHardwareTab(params: {
     dirty: false,
     recordedSampleRate: hardware.sampleRateHz,
     recordedSampleCount: 0,
-    triggerSample: 0,
+    triggerSample: null,
     memoryBytes: 0,
     hardware,
     channels,
@@ -490,10 +490,11 @@ async function hydrateCaptureTab(params: {
   );
 
   // Frame initial viewport tightly around the trigger + active protocol bursts
-  const initStart = Math.max(0, cap.triggerSample - 160);
-  const initEnd = Math.min(cap.sampleCount, cap.triggerSample + 1850);
-  const curA = cap.triggerSample + 35;
-  const curB = cap.triggerSample + 307;
+  const origin = cap.triggerSample ?? 0;
+  const initStart = Math.max(0, origin - 160);
+  const initEnd = Math.min(cap.sampleCount, origin + 1850);
+  const curA = origin + 35;
+  const curB = origin + 307;
 
   return {
     id: params.id,
@@ -540,8 +541,8 @@ async function hydrateCaptureTab(params: {
     cursorA: { sample: curA, snappedChannel: 4, snappedEdge: "F" },
     cursorB: { sample: curB, snappedChannel: 4, snappedEdge: "R" },
     markers: [
-      { id: "m-1", label: "M1", sample: cap.triggerSample + 30, color: "#0ea5e9" },
-      { id: "m-2", label: "M2", sample: cap.triggerSample + 640, color: "#10b981" },
+      { id: "m-1", label: "M1", sample: origin + 30, color: "#0ea5e9" },
+      { id: "m-2", label: "M2", sample: origin + 640, color: "#10b981" },
     ],
     viewport: { startSample: initStart, endSample: initEnd },
     zoomHistory: [],
@@ -557,6 +558,7 @@ function pathBasename(p: string): string {
 interface SavedSessionPayload {
   schema?: string;
   title?: string;
+  triggerSample?: number | null;
   channels?: { index: number; name?: string; color?: string; visible?: boolean }[];
   analyzers?: {
     id: string;
@@ -693,6 +695,12 @@ async function hydrateLoadedSrFromSummary(
   const span = Math.max(1, cap.sampleCount);
   const curA = Math.min(span, Math.max(0, saved?.cursors?.a ?? Math.floor(span * 0.15)));
   const curB = Math.min(span, Math.max(0, saved?.cursors?.b ?? Math.floor(span * 0.35)));
+  const restoredTriggerSample: number | null =
+    cap.triggerSample != null
+      ? cap.triggerSample
+      : typeof saved?.triggerSample === "number" && Number.isFinite(saved.triggerSample)
+        ? Math.max(0, Math.min(cap.sampleCount, saved.triggerSample))
+        : null;
 
   return {
     restoredSession: saved !== null,
@@ -704,7 +712,7 @@ async function hydrateLoadedSrFromSummary(
       dirty: false,
       recordedSampleRate: cap.sampleRate,
       recordedSampleCount: cap.sampleCount,
-      triggerSample: cap.triggerSample,
+      triggerSample: restoredTriggerSample,
       memoryBytes: cap.memoryBytes,
       hardware: {
         deviceId: "file",
@@ -787,6 +795,13 @@ export function App() {
   const [gutterWidth, setGutterWidth] = useState<number>(216);
   const [tabUiStateById, setTabUiStateById] = useState<Record<string, TabUiState>>({});
   const [compactRows, setCompactRows] = useState<boolean>(false);
+  const [showSampleDots, setShowSampleDots] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("bus-badger-show-sample-dots") !== "false";
+    } catch {
+      return true;
+    }
+  });
   const [triggerDrawerOpen, setTriggerDrawerOpen] = useState<boolean>(false);
   const [isCapturing, setIsCapturing] = useState<boolean>(false);
 
@@ -896,6 +911,15 @@ export function App() {
       // storage unavailable — theme simply won't persist
     }
   }, [theme]);
+
+  // Persist PulseView-style sample dots preference across sessions
+  useEffect(() => {
+    try {
+      window.localStorage.setItem("bus-badger-show-sample-dots", String(showSampleDots));
+    } catch {
+      // storage unavailable — preference simply won't persist
+    }
+  }, [showSampleDots]);
 
   // Bootstrap initial tabs (Live 16ch DSLogic Plus + Offline 8ch demo_mixed.sr)
   useEffect(() => {
@@ -1116,7 +1140,7 @@ export function App() {
         }));
       } else if (e.key.toLowerCase() === "t" && activeTab) {
         e.preventDefault();
-        jumpToSample(activeTab.triggerSample);
+        if (activeTab.triggerSample !== null) jumpToSample(activeTab.triggerSample);
       } else if (e.key.toLowerCase() === "m" && activeTab) {
         e.preventDefault();
         updateActiveTab((t) => ({
@@ -2098,6 +2122,8 @@ export function App() {
                 groups: wasDemoTab ? [] : t.groups,
                 analyzers: wasDemoTab ? [] : t.analyzers,
                 glitches: [],
+                markers: [],
+                triggerSample: null,
               }
             : t
         )
@@ -2207,6 +2233,7 @@ export function App() {
             groups: [],
             analyzers: updatedAnalyzers,
             glitches: [],
+            markers: [],
             viewport: { startSample: 0, endSample: Math.max(1, cap.sampleCount) },
             zoomHistory: [],
             zoomFuture: [],
@@ -2378,10 +2405,7 @@ export function App() {
                     const tg = t.groups.find((x) => x.id === g.id);
                     return tg ? { ...g, collapsed: tg.collapsed } : g;
                   }),
-                  markers: t.markers.map((m) => ({
-                    ...m,
-                    sample: Math.min(m.sample, fresh.recordedSampleCount),
-                  })),
+                  markers: [],
                   cursorsEnabled: t.cursorsEnabled,
                   snapEnabled: t.snapEnabled,
                   // Sync the depth pill to what was actually recorded (demo cap) so it
@@ -3097,7 +3121,9 @@ export function App() {
                 viewport: { startSample: start, endSample: end },
               }))
             }
-            onJumpToTrigger={() => jumpToSample(activeTab.triggerSample)}
+            onJumpToTrigger={() => {
+              if (activeTab.triggerSample !== null) jumpToSample(activeTab.triggerSample);
+            }}
             onZoomFit={() =>
               updateActiveTab((t) => ({
                 ...t,
@@ -3114,7 +3140,18 @@ export function App() {
               );
             }}
             onToggleCursors={() =>
-              updateActiveTab((t) => ({ ...t, cursorsEnabled: !t.cursorsEnabled }))
+              updateActiveTab((t) => {
+                if (t.cursorsEnabled) return { ...t, cursorsEnabled: false };
+                const visSpan = Math.max(1, t.viewport.endSample - t.viewport.startSample);
+                const maxS = Math.max(0, t.recordedSampleCount);
+                const clampS = (s: number) => Math.max(0, Math.min(maxS, Math.round(s)));
+                return {
+                  ...t,
+                  cursorsEnabled: true,
+                  cursorA: { sample: clampS(t.viewport.startSample + visSpan * 0.25) },
+                  cursorB: { sample: clampS(t.viewport.startSample + visSpan * 0.75) },
+                };
+              })
             }
             onToggleSnap={() =>
               updateActiveTab((t) => ({ ...t, snapEnabled: !t.snapEnabled }))
@@ -3129,6 +3166,7 @@ export function App() {
             theme={theme}
             gutterWidth={gutterWidth}
             compactRows={compactRows}
+            showSampleDots={showSampleDots}
             channelFilter={channelFilter}
             selectedFrameId={selectedFrameId}
             activeGlitchId={
@@ -3243,6 +3281,33 @@ export function App() {
                 markers: [...t.markers, createNextMarker(t.markers, t.cursorA.sample)],
               }))
             }
+            onAddMarkerAtSample={(sample) =>
+              updateActiveTab((t) => {
+                const clamped = Math.max(0, Math.min(t.recordedSampleCount, Math.round(sample)));
+                return {
+                  ...t,
+                  dirty: true,
+                  markers: [...t.markers, createNextMarker(t.markers, clamped)],
+                };
+              })
+            }
+            onRemoveMarker={(id) =>
+              updateActiveTab((t) => ({
+                ...t,
+                dirty: true,
+                markers: t.markers.filter((m) => m.id !== id),
+              }))
+            }
+            onMoveMarker={(id, sample) =>
+              updateActiveTab((t) => {
+                const clamped = Math.max(0, Math.min(t.recordedSampleCount, Math.round(sample)));
+                return {
+                  ...t,
+                  dirty: true,
+                  markers: t.markers.map((m) => (m.id === id ? { ...m, sample: clamped } : m)),
+                };
+              })
+            }
             onJumpToSample={(sa) => jumpToSample(sa)}
             onEditJsAnalyzer={(id) => {
               setActiveJsAnalyzerId(id);
@@ -3349,6 +3414,7 @@ export function App() {
           availableDevices={availableDevices}
           compactRows={compactRows}
           autoRunJs={autoRunJs}
+          showSampleDots={showSampleDots}
           newlyAddedAnalyzerId={newlyAddedAnalyzerId}
           decodingAnalyzerId={decodingAnalyzerId}
           onSelectPanel={setInspectorPanel}
@@ -3461,6 +3527,7 @@ export function App() {
           onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
           onToggleCompactRows={() => setCompactRows((v) => !v)}
           onToggleAutoRunJs={() => setAutoRunJs((v) => !v)}
+          onToggleShowSampleDots={() => setShowSampleDots((v) => !v)}
           onNotify={notify}
         />
       </div>

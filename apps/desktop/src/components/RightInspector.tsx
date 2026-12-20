@@ -50,6 +50,7 @@ interface RightInspectorProps {
   availableDevices: BackendDeviceInfo[];
   compactRows: boolean;
   autoRunJs: boolean;
+  showSampleDots: boolean;
   newlyAddedAnalyzerId?: string | null;
   decodingAnalyzerId?: string | null;
   onSelectPanel: (panel: InspectorTab) => void;
@@ -75,6 +76,7 @@ interface RightInspectorProps {
   onToggleTheme: () => void;
   onToggleCompactRows: () => void;
   onToggleAutoRunJs: () => void;
+  onToggleShowSampleDots: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -124,6 +126,7 @@ export function RightInspector({
   availableDevices,
   compactRows,
   autoRunJs,
+  showSampleDots,
   newlyAddedAnalyzerId,
   decodingAnalyzerId,
   onSelectPanel,
@@ -145,6 +148,7 @@ export function RightInspector({
   onToggleTheme,
   onToggleCompactRows,
   onToggleAutoRunJs,
+  onToggleShowSampleDots,
   onNotify,
 }: RightInspectorProps) {
   const [addMenuOpen, setAddMenuOpen] = useState(false);
@@ -1139,6 +1143,23 @@ export function RightInspector({
                       aria-checked={autoRunJs}
                       className={`toggle-switch${autoRunJs ? " on" : ""}`}
                       onClick={onToggleAutoRunJs}
+                    >
+                      <span className="toggle-thumb" />
+                    </button>
+                  </div>
+                  <div className="analyzer-row" style={{ fontSize: 12 }}>
+                    <div>
+                      <div>Sample point dots</div>
+                      <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                        Show sample markers on traces when zoomed in
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={showSampleDots}
+                      className={`toggle-switch${showSampleDots ? " on" : ""}`}
+                      onClick={onToggleShowSampleDots}
                     >
                       <span className="toggle-thumb" />
                     </button>

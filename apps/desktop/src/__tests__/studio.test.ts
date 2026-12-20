@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  findNearestEdge,
   getMcpAllowLiveCapture,
   getRecentMcpActivity,
   inspectPulseAt,
@@ -230,10 +231,12 @@ describe("browser fallback waveform, glitch detection, and decoders", () => {
   it("preserves single-sample glitches in zoomed-out summary bins", () => {
     const sid = "vitest-bins";
     const cap = createDemoCapture(sid, 16, 1_000_000, 40_000);
+    expect(cap.triggerSample).not.toBeNull();
+    const trig = cap.triggerSample!;
     // D7 has 3 injected 1-sample high spikes during low phases (triggerSample + 142, +642, +1392)
-    const spikeSample = cap.triggerSample + 142;
+    const spikeSample = trig + 142;
     // Query a wide window containing the low phase and the 1-sample spike using only 20 coarse bins
-    const bins = querySyntheticBins(sid, 7, cap.triggerSample + 105, cap.triggerSample + 245, 20);
+    const bins = querySyntheticBins(sid, 7, trig + 105, trig + 245, 20);
     expect(bins).toHaveLength(20);
     const glitchBins = bins.filter((b) => b.hasTransition && b.min === 0 && b.max === 1);
     expect(glitchBins.length).toBeGreaterThanOrEqual(1);
@@ -539,13 +542,14 @@ describe("hover pulse width measurement (HIGH and LOW pulses)", () => {
   it("measures both HIGH and LOW pulses accurately on PWM and reports period/frequency/duty", async () => {
     const sid = "vitest-pulse-inspect";
     const cap = createDemoCapture(sid, 16, 1_000_000, 40_000);
+    const trig = cap.triggerSample ?? 0;
     // D7 is a 4 kHz (250 µs period), 40% duty PWM (100 µs HIGH, 150 µs LOW)
     // Pick a clean cycle well away from injected glitches (+142, +642, +1392)
     const edges = cap.edges[7];
     const cleanIdx = edges.findIndex(
       (e, idx) =>
         e.level === 1 &&
-        e.sample > cap.triggerSample + 2000 &&
+        e.sample > trig + 2000 &&
         idx + 2 < edges.length &&
         edges[idx + 1].sample - e.sample === 100 &&
         edges[idx + 2].sample - edges[idx + 1].sample === 150
@@ -1667,6 +1671,47 @@ describe("FX2LP firmware-required error parsing", () => {
     expect(parseFirmwareRequiredError("hardware I/O error: timeout")).toBeNull();
     expect(parseFirmwareRequiredError("FIRMWARE_REQUIRED:{not valid json")).toBeNull();
     expect(parseFirmwareRequiredError("FIRMWARE_REQUIRED:{\"driverId\":\"fx2lafw\"}")).toBeNull();
+  });
+});
+
+describe("nullable trigger origin, nearest-edge snapping, and session serialization", () => {
+  it("anchors time at sample 0 with no negative times when triggerSample is null", () => {
+    expect(formatTimeUs(0, 1_000_000, null)).toBe("0 µs");
+    expect(formatTimeUs(500, 1_000_000, null)).toBe("+500.0 µs");
+    expect(formatRulerTick(0, 1_000_000, null, 1e-3)).toBe("0 µs");
+    expect(formatRulerTick(2_000, 1_000_000, null, 1e-3)).toBe("+2.00 ms");
+    // Explicit numeric trigger still produces pre-trigger negative timestamps
+    expect(formatTimeUs(0, 1_000_000, 5_000)).toBe("-5.00 ms");
+  });
+
+  it("serializes null triggerSample cleanly for untriggered captures", () => {
+    const tab = makeMinimalTab({ triggerSample: null });
+    const parsed = JSON.parse(serializeSessionJson(tab));
+    expect(parsed.triggerSample).toBeNull();
+  });
+
+  it("findNearestEdge snaps to closest edge across single or multiple channels", async () => {
+    const sid = "vitest-nearest-edge";
+    const cap = createDemoCapture(sid, 16, 1_000_000, 40_000);
+    const ch7Edges = cap.edges[7];
+    expect(ch7Edges.length).toBeGreaterThan(2);
+    const target = ch7Edges[Math.floor(ch7Edges.length / 2)];
+
+    // Empty channel list -> null
+    expect(await findNearestEdge(sid, [], target.sample, 20)).toBeNull();
+
+    // Exact hit on single channel
+    const exact = await findNearestEdge(sid, [7], target.sample, 10);
+    expect(exact).toEqual({ channel: 7, sample: target.sample, level: target.level });
+
+    // Slightly offset within tolerance snaps to the exact edge
+    const nearby = await findNearestEdge(sid, [7], target.sample - 3, 10);
+    expect(nearby).toEqual({ channel: 7, sample: target.sample, level: target.level });
+
+    // Multi-channel search still finds the exact edge when present on one of the channels
+    const multi = await findNearestEdge(sid, [0, 7, 15], target.sample, 5);
+    expect(multi).not.toBeNull();
+    expect(multi!.sample).toBe(target.sample);
   });
 });
 

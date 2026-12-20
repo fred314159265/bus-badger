@@ -250,16 +250,18 @@ export function MinimapStrip({
     }
 
     // Trigger T marker (truthfully positioned at tab.triggerSample)
-    const tx = tab.triggerSample * scaleX;
-    ctx.strokeStyle = trigColor;
-    ctx.lineWidth = 1.25;
-    ctx.beginPath();
-    ctx.moveTo(tx, 0);
-    ctx.lineTo(tx, h);
-    ctx.stroke();
-    ctx.fillStyle = trigColor;
-    ctx.font = "600 9px 'JetBrains Mono', monospace";
-    ctx.fillText("T", Math.min(w - 9, tx + 2), 9);
+    if (tab.triggerSample !== null) {
+      const tx = tab.triggerSample * scaleX;
+      ctx.strokeStyle = trigColor;
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(tx, 0);
+      ctx.lineTo(tx, h);
+      ctx.stroke();
+      ctx.fillStyle = trigColor;
+      ctx.font = "600 9px 'JetBrains Mono', monospace";
+      ctx.fillText("T", Math.min(w - 9, tx + 2), 9);
+    }
 
     // Subtle right-edge total span label
     ctx.fillStyle = textMuted;
@@ -586,8 +588,9 @@ export function MinimapStrip({
           className="btn-chip mono"
           style={{ height: 22, padding: "0 6px", fontSize: 11 }}
           onClick={onJumpToTrigger}
+          disabled={tab.triggerSample === null}
           aria-label="Jump to trigger T"
-          title="Center viewport on Trigger T (Shortcut: T)"
+          title={tab.triggerSample === null ? "No trigger in this capture" : "Jump to trigger (T)"}
         >
           T
         </button>

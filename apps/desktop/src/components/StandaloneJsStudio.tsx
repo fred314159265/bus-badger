@@ -27,7 +27,7 @@ export interface JsStudioSyncSnapshot {
   tabTitle: string;
   theme: ThemeMode;
   sampleRate: number;
-  triggerSample: number;
+  triggerSample: number | null;
   autoRunJs: boolean;
   activeJsId: string;
   ackedRev?: number;
