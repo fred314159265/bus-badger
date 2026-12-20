@@ -177,9 +177,23 @@ fn sample_rate_encoding_covers_all_standard_8ch_and_16ch_rates() {
         assert_eq!(cmd.decoded_sample_rate_hz(), rate);
     }
 
-    // 25 kHz requires 30 MHz IFCLK (48M / 25k = 1920 works too; 20 kHz = 30M/20k = 1500 <= 2047 since 48M/20k = 2400 > 2047)
+    // Both 25 kHz and 20 kHz must use 30 MHz IFCLK because 48 MHz exceeds the 6-state GPIF max delay (1535).
+    for &rate in FX2_8CH_RATES {
+        let cmd = encode_sample_rate(rate, false).unwrap();
+        assert!(
+            cmd.sample_delay_h <= 5,
+            "rate {rate} Hz produced sample_delay_h={} > 5 (exceeds FX2LP GPIF 6-state limit)",
+            cmd.sample_delay_h
+        );
+    }
+    let cmd_25k = encode_sample_rate(25_000, false).unwrap();
+    assert!(!cmd_25k.uses_48mhz_clock());
+    assert_eq!(cmd_25k.sample_delay_h, 4);
+    assert_eq!(cmd_25k.decoded_sample_rate_hz(), 25_000);
+
     let cmd_20k = encode_sample_rate(20_000, false).unwrap();
     assert!(!cmd_20k.uses_48mhz_clock());
+    assert_eq!(cmd_20k.sample_delay_h, 5);
     assert_eq!(cmd_20k.decoded_sample_rate_hz(), 20_000);
 
     // 24 MHz uses 48 MHz IFCLK with delay = 1
@@ -304,7 +318,9 @@ async fn sim_16ch_wide_capture_handles_split_usb_packets_and_truncates_exact_cou
 
     let st = transport.state.lock().unwrap();
     assert!(st.cancelled);
-    assert!(st.bulk_in_pending_at_start >= 1);
+    // CMD_START must be issued BEFORE Bulk IN URBs are submitted so fx2lafw prepares the new
+    // sample rate and triggers `gpif_acquisition_start()` cleanly on the first EP2 IBN token.
+    assert_eq!(st.bulk_in_pending_at_start, 0);
     assert!(st.start_cmd.unwrap().is_wide_16ch());
 }
 
@@ -523,4 +539,226 @@ async fn sim_rejects_invalid_configs_old_firmware_and_usb_errors() {
     let res = ctrl_err.run_capture(&plan).await;
     assert!(res.is_err());
     assert!(err_transport.state.lock().unwrap().cancelled);
+}
+
+#[tokio::test]
+async fn sim_software_trigger_captures_pre_trigger_ring_and_edges() {
+    use bus_badger_core::{TriggerCondition, TriggerSpec, TriggerStage};
+
+    let profile = lookup_profile(0x0925, 0x3881).unwrap();
+    // 500 samples of 0x00, then rising edge on D0 (0x01) at index 500, followed by 500 samples of 0x03.
+    let mut raw = vec![0x00u8; 500];
+    raw.push(0x01);
+    raw.extend_from_slice(&vec![0x03u8; 500]);
+
+    let mut script = VecDeque::new();
+    for chunk in raw.chunks(256) {
+        script.push_back(Fx2BulkEvent::Data(chunk.to_vec()));
+    }
+
+    let mut conds = BTreeMap::new();
+    conds.insert(0usize, TriggerCondition::Rising);
+    let cfg = CaptureConfig {
+        sample_rate: 1_000_000,
+        sample_count: 200,
+        mode: CaptureMode::Stream,
+        trigger: Some(TriggerSpec {
+            stages: vec![TriggerStage {
+                conditions: conds,
+                repeat_count: 1,
+            }],
+            pre_trigger_ratio: 0.25, // 50 pre-trigger samples
+        }),
+        ..Default::default()
+    };
+    let plan = Fx2CapturePlan::build(profile, &cfg).unwrap();
+    let transport = SimFx2Transport::new(SimFx2State {
+        bulk_in_script: script,
+        ..Default::default()
+    });
+    let mut ctrl = Fx2Controller::new(profile, transport);
+    let store = ctrl.run_capture(&plan).await.unwrap();
+
+    assert_eq!(store.sample_count(), 200);
+    assert_eq!(store.trigger_sample(), Some(50));
+    // Pre-trigger samples 0..50 must be 0 on D0; sample 50 is the rising edge (1 on D0, 0 on D1); 51..200 are 1 on D0 & D1.
+    assert_eq!(store.sample_at(0, 49).unwrap(), 0);
+    assert_eq!(store.sample_at(0, 50).unwrap(), 1);
+    assert_eq!(store.sample_at(1, 50).unwrap(), 0);
+    assert_eq!(store.sample_at(1, 51).unwrap(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires physical FX2LP / fx2lafw USB hardware connected"]
+async fn real_hardware_fx2lafw_live_contention_cancel_and_triggers() {
+    use crate::fx2lafw::Fx2LafwDriver;
+    use bus_badger_core::{CaptureStore, TriggerCondition, TriggerSpec, TriggerStage};
+    use bus_badger_driver_api::LogicDriver;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, RwLock};
+    use std::time::{Duration, Instant};
+
+    let drv = Fx2LafwDriver;
+    let devices = drv.scan().await.unwrap();
+    assert!(!devices.is_empty(), "expected connected FX2LP/fx2lafw hardware");
+    let dev_id = devices[0].id.clone();
+    println!("Testing real FX2LP hardware: {} ({})", devices[0].model, dev_id);
+
+    // 1. Live streaming at max 24 MHz (24 MB/s) for 3 seconds (72M Sa) under heavy GUI read contention!
+    {
+        let mut dev = drv.open(&dev_id).await.unwrap();
+        let live_store = Arc::new(RwLock::new(
+            CaptureStore::with_default_channels(24_000_000, 8).unwrap(),
+        ));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reader_stop = Arc::new(AtomicBool::new(false));
+
+        let reader_store = Arc::clone(&live_store);
+        let reader_flag = Arc::clone(&reader_stop);
+        let reader = std::thread::spawn(move || {
+            let mut queries = 0usize;
+            let mut max_query_us = 0u128;
+            while !reader_flag.load(Ordering::Relaxed) {
+                let t0 = Instant::now();
+                {
+                    let guard = reader_store.read().unwrap();
+                    let n = guard.sample_count();
+                    if n > 0 {
+                        for ch in 0..guard.num_channels() {
+                            let _ = guard.query_bins_readonly(ch, 0, n, 1800);
+                        }
+                    }
+                }
+                let dt = t0.elapsed().as_micros();
+                if dt > max_query_us {
+                    max_query_us = dt;
+                }
+                queries += 1;
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            (queries, max_query_us)
+        });
+
+        let cfg = CaptureConfig {
+            sample_rate: 24_000_000,
+            sample_count: 72_000_000,
+            mode: CaptureMode::Stream,
+            ..Default::default()
+        };
+        let store = dev
+            .capture_streaming(&cfg, Some(live_store), cancel, None)
+            .await
+            .expect("24 MHz 3s live capture under GUI contention must succeed even in debug build");
+        reader_stop.store(true, Ordering::Relaxed);
+        let (queries, max_us) = reader.join().unwrap();
+        println!(
+            "PASS FX2 live contention (24MHz x 3s): {} Sa, {} GUI batch queries, max 8ch query = {:.2} ms",
+            store.sample_count(),
+            queries,
+            max_us as f64 / 1000.0
+        );
+        assert_eq!(store.sample_count(), 72_000_000);
+    }
+
+    // 2. 25 kHz (30 MHz IFCLK, delay_h=4) & 20 kHz (30 MHz IFCLK, delay_h=5) verified on hardware!
+    {
+        let mut dev = drv.open(&dev_id).await.unwrap();
+        for &(rate, samples) in &[(20_000u64, 4_000u64), (25_000u64, 5_000u64)] {
+            let store = dev
+                .capture(&CaptureConfig {
+                    sample_rate: rate,
+                    sample_count: samples,
+                    mode: CaptureMode::Stream,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_or_else(|e| panic!("rate {rate} Hz failed: {e}"));
+            assert_eq!(store.sample_count(), samples);
+            println!("PASS FX2 low rate: {rate} Hz -> {} Sa", store.sample_count());
+        }
+    }
+
+    // 3. Mid-stream cancel at 300ms + immediate recovery capture!
+    {
+        let mut dev = drv.open(&dev_id).await.unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+        let partial = dev
+            .capture_streaming(
+                &CaptureConfig {
+                    sample_rate: 12_000_000,
+                    sample_count: 60_000_000,
+                    mode: CaptureMode::Stream,
+                    ..Default::default()
+                },
+                None,
+                cancel,
+                None,
+            )
+            .await
+            .expect("mid-stream FX2 cancel should keep partial samples");
+        println!("PASS FX2 mid-stream cancel: kept {} partial samples", partial.sample_count());
+        assert!(partial.sample_count() > 0 && partial.sample_count() < 60_000_000);
+
+        // Immediately start another full capture on the same handle!
+        let next = dev
+            .capture(&CaptureConfig {
+                sample_rate: 24_000_000,
+                sample_count: 2_400_000,
+                mode: CaptureMode::Stream,
+                ..Default::default()
+            })
+            .await
+            .expect("immediate recovery after FX2 cancel must succeed");
+        assert_eq!(next.sample_count(), 2_400_000);
+        println!("PASS FX2 post-cancel recovery: {} Sa @ 24 MHz", next.sample_count());
+    }
+
+    // 4. Software trigger timeout + immediate recovery!
+    {
+        let mut dev = drv.open(&dev_id).await.unwrap();
+        let mut conds = BTreeMap::new();
+        // Impossible simultaneous condition (all 8 channels rising at exact same sample on idle inputs)
+        for ch in 0..8 {
+            conds.insert(ch, TriggerCondition::Rising);
+        }
+        let mut options = BTreeMap::new();
+        options.insert("trigger_timeout_ms".into(), serde_json::json!(1000));
+        let err = dev
+            .capture(&CaptureConfig {
+                sample_rate: 1_000_000,
+                sample_count: 50_000,
+                mode: CaptureMode::Stream,
+                trigger: Some(TriggerSpec {
+                    stages: vec![TriggerStage {
+                        conditions: conds,
+                        repeat_count: 1,
+                    }],
+                    pre_trigger_ratio: 0.1,
+                }),
+                options,
+                ..Default::default()
+            })
+            .await
+            .expect_err("impossible software trigger should time out cleanly");
+        assert!(err.to_string().contains("timed out"));
+        println!("PASS FX2 software trigger timeout: {err}");
+
+        // Immediate recovery after trigger timeout
+        let ok = dev
+            .capture(&CaptureConfig {
+                sample_rate: 8_000_000,
+                sample_count: 800_000,
+                mode: CaptureMode::Stream,
+                ..Default::default()
+            })
+            .await
+            .expect("recovery after software trigger timeout must succeed");
+        assert_eq!(ok.sample_count(), 800_000);
+        println!("PASS FX2 post-trigger-timeout recovery: {} Sa", ok.sample_count());
+    }
 }

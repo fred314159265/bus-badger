@@ -2,7 +2,9 @@
 //! (Saleae Logic 8ch/16ch, 24 MHz 8ch FX2LP clones, USBee AX/SX, sigrok `fx2lafw`).
 //!
 //! Uses `nusb 0.2` (native WinUSB / IOKit / usbfs) with zero `libusb` C dependencies,
-//! Intel HEX firmware upload support, and fast 64-sample planar block ingest into `CaptureStore`.
+//! automatic Intel HEX firmware discovery + upload + USB re-enumeration, real-time
+//! software triggering with pre-trigger ring buffer, cooperative cancellation, and
+//! SWAR-accelerated 64-sample planar block ingest directly into `CaptureStore`.
 
 pub mod profiles;
 pub mod protocol;
@@ -12,8 +14,12 @@ mod sim_tests;
 
 use async_trait::async_trait;
 use bus_badger_core::CaptureStore;
-use bus_badger_driver_api::{CaptureConfig, DeviceInfo, LogicDevice, LogicDriver, Result};
+use bus_badger_driver_api::{
+    CaptureConfig, CaptureProgressCallback, DeviceInfo, LogicDevice, LogicDriver, Result,
+};
 use protocol::Fx2CapturePlan;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 use usb::{scan_fx2lafw_devices, Fx2UsbHandle};
 
@@ -67,5 +73,23 @@ impl LogicDevice for Fx2LafwDevice {
         }
         let plan = Fx2CapturePlan::build(handle.profile(), config)?;
         handle.run_capture(&plan).await
+    }
+
+    async fn capture_streaming(
+        &mut self,
+        config: &CaptureConfig,
+        live_store: Option<Arc<RwLock<CaptureStore>>>,
+        cancel: Arc<AtomicBool>,
+        on_progress: Option<CaptureProgressCallback>,
+    ) -> Result<CaptureStore> {
+        let mut handle = self.handle.lock().await;
+        if let Some(fw_path) = config.options.get("firmware_path").and_then(|v| v.as_str()) {
+            handle.upload_intel_hex_file(fw_path).await?;
+            handle.verify_firmware().await?;
+        }
+        let plan = Fx2CapturePlan::build(handle.profile(), config)?;
+        handle
+            .run_capture_with_control(&plan, live_store, Some(cancel), on_progress)
+            .await
     }
 }

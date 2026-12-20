@@ -2,26 +2,33 @@
 //! Cypress FX2LP / sigrok `fx2lafw` logic analyzers.
 //!
 //! Generic over [`Fx2Transport`] so firmware upload, version verification,
-//! acquisition start, pipelined Bulk IN streaming, and error recovery are
+//! acquisition start, pipelined Bulk IN streaming, software triggering, live
+//! viewport publishing, cooperative cancellation, and error recovery are
 //! exhaustively unit-testable against a behavioral FX2LP simulator without
 //! physical hardware connected.
 
-use crate::fx2lafw::profiles::{lookup_profile, Fx2LafwProfile};
+use crate::fx2lafw::profiles::{lookup_profile, resolve_firmware_path, Fx2LafwProfile};
 use crate::fx2lafw::protocol::{
-    parse_intel_hex, Fx2CapturePlan, Fx2SampleUnpacker, CMD_FIRMWARE_UPLOAD, CMD_GET_FW_VERSION,
-    CMD_GET_REVID_VERSION, CMD_START, FX2_CPUCS_ADDR, FX2_EP_BULK_IN, FX2_RAM_CHUNK_MAX,
-    FX2_USB_INTERFACE, MIN_FW_MAJOR, MIN_FW_MINOR,
+    parse_intel_hex, Fx2CapturePlan, Fx2SampleUnpacker, Fx2SoftTrigger, CMD_FIRMWARE_UPLOAD,
+    CMD_GET_FW_VERSION, CMD_GET_REVID_VERSION, CMD_START, FX2_CPUCS_ADDR, FX2_EP_BULK_IN,
+    FX2_RAM_CHUNK_MAX, FX2_USB_INTERFACE, MIN_FW_MAJOR, MIN_FW_MINOR,
 };
 use async_trait::async_trait;
 use bus_badger_core::CaptureStore;
-use bus_badger_driver_api::{DeviceInfo, DriverError, Result};
+use bus_badger_driver_api::{
+    CaptureProgress, CaptureProgressCallback, DeviceInfo, DriverError, Result,
+};
 use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Recipient};
-use nusb::{Endpoint, Interface};
+use nusb::{Endpoint, Interface, Speed};
 use std::path::Path;
-use std::time::Duration;
-use tracing::{debug, info};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tracing::{debug, info, warn};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+const REENUM_TIMEOUT: Duration = Duration::from_secs(4);
+const REENUM_POLL_INTERVAL: Duration = Duration::from_millis(120);
 
 /// Format a stable `DeviceInfo::id` string for a discovered `fx2lafw` USB device.
 pub fn format_device_id(vid: u16, pid: u16, bus_id: &str, address: u8) -> String {
@@ -62,6 +69,15 @@ pub async fn scan_fx2lafw_devices() -> Result<Vec<DeviceInfo>> {
         let Some(profile) = lookup_profile(dev.vendor_id(), dev.product_id()) else {
             continue;
         };
+        if let Some(speed) = dev.speed() {
+            if !matches!(speed, Speed::High | Speed::Super | Speed::SuperPlus) {
+                warn!(
+                    model = profile.model,
+                    ?speed,
+                    "FX2LP device connected at sub-High-Speed USB; connect directly to a USB 2.0/3.0 port"
+                );
+            }
+        }
         let bus_id = dev.bus_id().to_string();
         let addr = dev.device_address();
         let id = format_device_id(dev.vendor_id(), dev.product_id(), &bus_id, addr);
@@ -198,65 +214,142 @@ pub struct Fx2Controller<T: Fx2Transport> {
 /// Concrete production USB handle backed by `nusb`.
 pub type Fx2UsbHandle = Fx2Controller<NusbFx2Transport>;
 
+async fn claim_nusb_fx2(
+    usb_dev: &nusb::DeviceInfo,
+    profile: &'static Fx2LafwProfile,
+) -> Result<NusbFx2Transport> {
+    let device = usb_dev
+        .open()
+        .await
+        .map_err(|e| DriverError::Hardware(format_usb_open_hint(profile.vid, profile.pid, &e)))?;
+    let interface = device
+        .claim_interface(FX2_USB_INTERFACE)
+        .await
+        .map_err(|e| DriverError::Hardware(format_usb_open_hint(profile.vid, profile.pid, &e)))?;
+    let ep_in = interface
+        .endpoint::<Bulk, In>(FX2_EP_BULK_IN)
+        .map_err(|e| {
+            DriverError::Hardware(format!(
+                "failed to open FX2 Bulk IN endpoint 0x{FX2_EP_BULK_IN:02X}: {e}"
+            ))
+        })?;
+    Ok(NusbFx2Transport { interface, ep_in })
+}
+
+async fn find_fx2_usb_device(
+    device_id: &str,
+    fallback_vid_pid: Option<(u16, u16)>,
+) -> Result<Option<(nusb::DeviceInfo, &'static Fx2LafwProfile, String)>> {
+    let iter = nusb::list_devices()
+        .await
+        .map_err(|e| DriverError::Hardware(format!("USB device enumeration failed: {e}")))?;
+
+    let mut fallback_match: Option<(nusb::DeviceInfo, &'static Fx2LafwProfile, String)> = None;
+    for dev in iter {
+        let Some(profile) = lookup_profile(dev.vendor_id(), dev.product_id()) else {
+            continue;
+        };
+        let id = format_device_id(
+            dev.vendor_id(),
+            dev.product_id(),
+            dev.bus_id(),
+            dev.device_address(),
+        );
+        if id == device_id || device_id == "fx2lafw" {
+            return Ok(Some((dev, profile, id)));
+        }
+        if let Some((orig_vid, orig_pid)) = fallback_vid_pid {
+            let same_vid_pid = dev.vendor_id() == orig_vid && dev.product_id() == orig_pid;
+            let sigrok_reenum = dev.vendor_id() == 0x1D50
+                && (dev.product_id() == 0x608C || dev.product_id() == 0x608D);
+            if same_vid_pid || sigrok_reenum {
+                fallback_match = Some((dev, profile, id));
+            }
+        }
+    }
+    Ok(fallback_match)
+}
+
 impl Fx2UsbHandle {
     /// Locate and open an `fx2lafw` USB device by its `DeviceInfo::id`.
+    ///
+    /// If the FX2LP board is freshly cold-booted (no `fx2lafw` firmware in RAM yet),
+    /// automatically locates the matching `fx2lafw-*.fw` Intel HEX image, uploads it via
+    /// Cypress `0xA0` control transfers, waits for USB re-enumeration, and verifies `>= 0.2`.
     pub async fn open(device_id: &str) -> Result<(Self, DeviceInfo)> {
-        let iter = nusb::list_devices()
-            .await
-            .map_err(|e| DriverError::Hardware(format!("USB device enumeration failed: {e}")))?;
+        let Some((usb_dev, mut profile, mut id)) = find_fx2_usb_device(device_id, None).await?
+        else {
+            return Err(DriverError::DeviceNotFound(device_id.to_string()));
+        };
 
-        let mut matched: Option<(nusb::DeviceInfo, &'static Fx2LafwProfile, String)> = None;
-        for dev in iter {
-            let Some(profile) = lookup_profile(dev.vendor_id(), dev.product_id()) else {
-                continue;
-            };
-            let id = format_device_id(
-                dev.vendor_id(),
-                dev.product_id(),
-                dev.bus_id(),
-                dev.device_address(),
-            );
-            if id == device_id || device_id == "fx2lafw" {
-                matched = Some((dev, profile, id));
-                break;
+        if let Some(speed) = usb_dev.speed() {
+            if !matches!(speed, Speed::High | Speed::Super | Speed::SuperPlus) {
+                return Err(DriverError::Hardware(format!(
+                    "{} is connected at {speed:?}; High-Speed USB 2.0 (480 Mbps) or faster is required",
+                    profile.model
+                )));
             }
         }
 
-        let (usb_dev, profile, id) =
-            matched.ok_or_else(|| DriverError::DeviceNotFound(device_id.to_string()))?;
+        let mut serial = usb_dev.serial_number().map(ToOwned::to_owned);
+        let transport = claim_nusb_fx2(&usb_dev, profile).await?;
+        let mut controller = Self::new(profile, transport);
 
-        let serial = usb_dev.serial_number().map(ToOwned::to_owned);
-        let device = usb_dev
-            .open()
-            .await
-            .map_err(|e| DriverError::Hardware(format_usb_open_hint(profile.vid, profile.pid, &e)))?;
-        let interface = device
-            .claim_interface(FX2_USB_INTERFACE)
-            .await
-            .map_err(|e| DriverError::Hardware(format_usb_open_hint(profile.vid, profile.pid, &e)))?;
-        let ep_in = interface
-            .endpoint::<Bulk, In>(FX2_EP_BULK_IN)
-            .map_err(|e| {
-                DriverError::Hardware(format!(
-                    "failed to open FX2 Bulk IN endpoint 0x{FX2_EP_BULK_IN:02X}: {e}"
-                ))
-            })?;
-
-        let mut controller = Self::new(profile, NusbFx2Transport { interface, ep_in });
-
-        // Attempt optional auto-upload from BUS_BADGER_FX2LAFW_FIRMWARE if firmware isn't active.
+        // If `CMD_GET_FW_VERSION` fails, the FX2LP RAM is unprogrammed (cold boot).
         if let Err(err) = controller.verify_firmware().await {
-            if let Ok(fw_path) = std::env::var("BUS_BADGER_FX2LAFW_FIRMWARE") {
+            if let Some(fw_path) = resolve_firmware_path(profile.firmware_filename) {
                 info!(
-                    path = %fw_path,
+                    path = %fw_path.display(),
+                    model = profile.model,
                     "FX2LP device has no active fx2lafw firmware; uploading Intel HEX image"
                 );
+                let orig_vid_pid = (profile.vid, profile.pid);
                 controller.upload_intel_hex_file(&fw_path).await?;
-                controller.verify_firmware().await?;
+                // Cold-boot FX2LP firmware disconnects and re-enumerates on USB after CPUCS=0.
+                // Drop the stale handle and poll until the re-enumerated device responds.
+                drop(controller);
+
+                let deadline = Instant::now() + REENUM_TIMEOUT;
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                let mut reconnected: Option<Self> = None;
+                let mut last_err = String::from("device did not re-enumerate after firmware upload");
+
+                while Instant::now() < deadline {
+                    if let Ok(Some((dev2, prof2, id2))) =
+                        find_fx2_usb_device(device_id, Some(orig_vid_pid)).await
+                    {
+                        match claim_nusb_fx2(&dev2, prof2).await {
+                            Ok(t2) => {
+                                let mut c2 = Self::new(prof2, t2);
+                                match c2.verify_firmware().await {
+                                    Ok(_) => {
+                                        profile = prof2;
+                                        id = id2;
+                                        serial = dev2.serial_number().map(ToOwned::to_owned);
+                                        reconnected = Some(c2);
+                                        break;
+                                    }
+                                    Err(e) => last_err = e.to_string(),
+                                }
+                            }
+                            Err(e) => last_err = e.to_string(),
+                        }
+                    }
+                    tokio::time::sleep(REENUM_POLL_INTERVAL).await;
+                }
+
+                controller = reconnected.ok_or_else(|| {
+                    DriverError::Hardware(format!(
+                        "uploaded {} to FX2LP, but re-enumeration verification failed: {last_err}",
+                        fw_path.display()
+                    ))
+                })?;
             } else {
                 return Err(DriverError::Hardware(format!(
-                    "{err}. If this FX2LP board has unprogrammed RAM, set BUS_BADGER_FX2LAFW_FIRMWARE \
-                     to a sigrok `fx2lafw-*.fw` Intel HEX image or pass `options.firmware_path`."
+                    "{err}. This FX2LP board needs `{}` uploaded into RAM. \
+                     Install sigrok/PulseView, place `{}` in `firmware/fx2lafw/`, \
+                     or set `BUS_BADGER_FX2LAFW_FIRMWARE`.",
+                    profile.firmware_filename, profile.firmware_filename
                 )));
             }
         }
@@ -396,69 +489,256 @@ impl<T: Fx2Transport> Fx2Controller<T> {
 
     /// Execute a full streaming acquisition according to `plan` and return a populated `CaptureStore`.
     pub async fn run_capture(&mut self, plan: &Fx2CapturePlan) -> Result<CaptureStore> {
+        self.run_capture_with_control(plan, None, None, None).await
+    }
+
+    /// Execute a streaming acquisition with optional real-time `live_store` viewport publishing,
+    /// software triggering, cooperative cancellation, and periodic progress callbacks.
+    pub async fn run_capture_with_control(
+        &mut self,
+        plan: &Fx2CapturePlan,
+        live_store: Option<Arc<RwLock<CaptureStore>>>,
+        cancel: Option<Arc<AtomicBool>>,
+        on_progress: Option<CaptureProgressCallback>,
+    ) -> Result<CaptureStore> {
+        let is_cancelled = || {
+            cancel
+                .as_ref()
+                .map(|c| c.load(Ordering::Relaxed))
+                .unwrap_or(false)
+        };
+        let emit_progress = |phase: &str, samples_captured: u64, target_samples: u64| {
+            if let Some(cb) = &on_progress {
+                let pct = if target_samples > 0 {
+                    ((samples_captured.min(target_samples) * 100) / target_samples).min(100) as u8
+                } else {
+                    0
+                };
+                cb(CaptureProgress {
+                    phase: phase.to_string(),
+                    sample_rate: plan.sample_rate,
+                    samples_captured,
+                    target_samples,
+                    percent: pct,
+                });
+            }
+        };
+
+        emit_progress("arming", 0, plan.sample_count);
+
         if self.fw_version.is_none() {
             self.verify_firmware().await?;
         }
 
-        let mut store = CaptureStore::with_default_channels(plan.sample_rate, plan.num_channels)?;
+        let mut fresh_store =
+            CaptureStore::with_default_channels(plan.sample_rate, plan.num_channels)?;
+        fresh_store.reserve_samples(plan.sample_count.min(250_000_000));
+
+        let shared_store = if let Some(shared) = live_store {
+            if let Ok(mut guard) = shared.write() {
+                *guard = fresh_store;
+            }
+            shared
+        } else {
+            Arc::new(RwLock::new(fresh_store))
+        };
+
         let mut unpacker =
             Fx2SampleUnpacker::new(plan.num_channels, plan.wide_16ch, plan.sample_count);
+        let mut soft_trigger = plan
+            .trigger
+            .as_ref()
+            .map(|spec| Fx2SoftTrigger::new(spec, plan.wide_16ch, plan.sample_count));
 
-        // Pre-submit pipelined Bulk IN URBs BEFORE issuing CMD_START to avoid FIFO overrun.
-        let total_bytes = plan.total_bytes_needed();
-        let initial_urbs = plan
-            .queue_depth
-            .min(total_bytes.div_ceil(plan.transfer_size).max(1));
-        for _ in 0..initial_urbs {
-            self.transport.submit_bulk_in(plan.transfer_size);
-        }
-
-        // Arm acquisition with 3-byte CMD_START payload.
+        // 1. Arm acquisition FIRST with 3-byte CMD_START payload.
+        //    In `sigrok-firmware-fx2lafw`, CMD_START prepares the new IFCLK/sample_delay
+        //    and sets `PREPARED` waiting for the host's first Bulk IN token (`bmEP2IBN`).
+        //    Give the 8051 main loop 2 ms to finish `gpif_acquisition_prepare()` before
+        //    queuing Bulk IN URBs so the very first IN token triggers the new rate cleanly.
         let payload = plan.start_cmd.to_bytes();
         self.transport
             .control_out(CMD_START, 0, 0, &payload)
             .await?;
+        self.transport.sleep(Duration::from_millis(2)).await;
 
-        let timeout = Duration::from_millis(plan.timeout_ms.max(200));
-        let mut bytes_received = 0usize;
+        // 2. Now submit the pipelined Bulk IN URB ring on EP 0x82; the first IN token
+        //    fires `bmEP2IBN` in firmware and begins sampling at the newly armed rate.
+        let total_bytes = plan.total_bytes_needed();
+        let initial_urbs = if soft_trigger.is_some() {
+            plan.queue_depth
+        } else {
+            plan.queue_depth
+                .min(total_bytes.div_ceil(plan.transfer_size).max(1))
+        };
+        for _ in 0..initial_urbs {
+            self.transport.submit_bulk_in(plan.transfer_size);
+        }
+
+        let initial_phase = if soft_trigger.as_ref().is_some_and(|t| !t.is_triggered()) {
+            "waiting_trigger"
+        } else {
+            "streaming"
+        };
+        emit_progress(initial_phase, 0, plan.sample_count);
+
+        let data_timeout = Duration::from_millis(plan.timeout_ms.max(200));
+        let trigger_timeout = Duration::from_millis(plan.trigger_timeout_ms.max(1_000));
+        let start_instant = Instant::now();
+        let mut idle_start = Instant::now();
+        let mut last_emit = Instant::now();
+        let mut stopped_early = false;
 
         while !unpacker.is_complete() {
-            match self.transport.next_bulk_in(timeout).await {
-                Fx2BulkEvent::Data(buf) => {
-                    bytes_received += buf.len();
-                    unpacker.push_bytes(&buf, &mut store)?;
-                    if !unpacker.is_complete() {
-                        let remaining_bytes = total_bytes.saturating_sub(bytes_received);
-                        let in_flight_bytes =
-                            self.transport.pending_bulk_in() * plan.transfer_size;
-                        if remaining_bytes > in_flight_bytes {
-                            self.transport.submit_bulk_in(plan.transfer_size);
-                        }
-                    }
+            if is_cancelled() {
+                stopped_early = true;
+                break;
+            }
+
+            if self.transport.pending_bulk_in() == 0 {
+                self.transport.submit_bulk_in(plan.transfer_size);
+            }
+
+            let slice_timeout = if cancel.is_some() {
+                Duration::from_millis(100)
+            } else {
+                data_timeout
+            };
+
+            let buf = match self.transport.next_bulk_in(slice_timeout).await {
+                Fx2BulkEvent::Data(b) => {
+                    idle_start = Instant::now();
+                    b
                 }
                 Fx2BulkEvent::Timeout => {
-                    self.transport.cancel_all_bulk_in();
+                    if is_cancelled() {
+                        stopped_early = true;
+                        break;
+                    }
+                    if cancel.is_some() && idle_start.elapsed() < data_timeout {
+                        continue;
+                    }
+                    self.finish_and_drain(plan).await;
+                    let ingested = unpacker.samples_ingested();
+                    if ingested > 0 {
+                        return Err(DriverError::Hardware(format!(
+                            "FX2LAFW Bulk IN timed out after {ingested}/{} samples (possible USB/FX2 FIFO overrun; lower sample rate if persistent)",
+                            plan.sample_count
+                        )));
+                    }
                     return Err(DriverError::Hardware(format!(
-                        "FX2LAFW Bulk IN timed out after {}/{} samples",
-                        unpacker.samples_ingested(),
+                        "FX2LAFW Bulk IN timed out after 0/{} samples",
                         plan.sample_count
                     )));
                 }
                 Fx2BulkEvent::Error(e) => {
-                    self.transport.cancel_all_bulk_in();
+                    self.finish_and_drain(plan).await;
                     return Err(DriverError::Hardware(format!(
                         "FX2LAFW Bulk IN USB error after {}/{} samples: {e}",
                         unpacker.samples_ingested(),
                         plan.sample_count
                     )));
                 }
+            };
+
+            let push_res = {
+                let mut guard = shared_store.write().map_err(|_| {
+                    DriverError::Hardware("live capture store lock poisoned".into())
+                })?;
+                if let Some(ref mut trig) = soft_trigger {
+                    trig.process_bytes(&buf, &mut unpacker, &mut guard)?;
+                } else {
+                    unpacker.push_bytes(&buf, &mut guard)?;
+                }
+                Ok::<u64, DriverError>(guard.sample_count())
+            };
+            let samples_now = match push_res {
+                Ok(n) => n,
+                Err(e) => {
+                    self.finish_and_drain(plan).await;
+                    return Err(e);
+                }
+            };
+
+            let waiting_trig = soft_trigger.as_ref().is_some_and(|t| !t.is_triggered());
+            if waiting_trig && start_instant.elapsed() >= trigger_timeout {
+                self.finish_and_drain(plan).await;
+                return Err(DriverError::Hardware(format!(
+                    "FX2LAFW software trigger timed out after {} ms",
+                    plan.trigger_timeout_ms
+                )));
+            }
+
+            if last_emit.elapsed() >= Duration::from_millis(75) {
+                emit_progress(
+                    if waiting_trig {
+                        "waiting_trigger"
+                    } else {
+                        "streaming"
+                    },
+                    samples_now,
+                    plan.sample_count,
+                );
+                last_emit = Instant::now();
+            }
+
+            // Re-queue Bulk IN URBs to keep the ring saturated until complete.
+            if !unpacker.is_complete() {
+                if waiting_trig {
+                    while self.transport.pending_bulk_in() < plan.queue_depth {
+                        self.transport.submit_bulk_in(plan.transfer_size);
+                    }
+                } else {
+                    let remain_samples = plan
+                        .sample_count
+                        .saturating_sub(unpacker.samples_ingested());
+                    let remain_bytes =
+                        (remain_samples as usize).saturating_mul(plan.bytes_per_sample());
+                    let in_flight_bytes =
+                        self.transport.pending_bulk_in().saturating_mul(plan.transfer_size);
+                    if remain_bytes > in_flight_bytes {
+                        self.transport.submit_bulk_in(plan.transfer_size);
+                    }
+                }
             }
         }
 
-        // Cancel any trailing speculative Bulk IN URBs.
+        // Cancel and drain all pending Bulk IN URBs so the next capture starts cleanly.
+        self.finish_and_drain(plan).await;
+
+        let mut final_store = {
+            let mut guard = shared_store
+                .write()
+                .map_err(|_| DriverError::Hardware("live capture store lock poisoned".into()))?;
+            unpacker.finish(&mut guard)?;
+            let empty = CaptureStore::with_default_channels(plan.sample_rate, 1)?;
+            std::mem::replace(&mut *guard, empty)
+        };
+
+        if stopped_early && final_store.sample_count() == 0 {
+            return Err(DriverError::Hardware("Capture cancelled by user".into()));
+        }
+
+        emit_progress("finalizing", final_store.sample_count(), plan.sample_count);
+        final_store.build_pyramids();
+        Ok(final_store)
+    }
+
+    async fn finish_and_drain(&mut self, plan: &Fx2CapturePlan) {
         self.transport.cancel_all_bulk_in();
-        unpacker.finish(&mut store)?;
-        store.build_pyramids();
-        Ok(store)
+        while self.transport.pending_bulk_in() > 0 {
+            match self.transport.next_bulk_in(Duration::from_millis(250)).await {
+                Fx2BulkEvent::Timeout => break,
+                Fx2BulkEvent::Data(_) | Fx2BulkEvent::Error(_) => {}
+            }
+        }
+        // `fx2lafw` has no CMD_STOP command: GPIF halts automatically once the 2 KiB EP2
+        // quad-buffer FIFO fills while the host is no longer reading. At low sample rates
+        // (e.g. 20-100 kHz), waiting `~2.5 KiB / bytes_per_sec` (capped at 140 ms) guarantees
+        // GPIF reaches STOPPED before the next capture sends CMD_START.
+        let bytes_per_sec = plan.sample_rate.saturating_mul(plan.bytes_per_sample() as u64);
+        if bytes_per_sec > 0 {
+            let halt_ms = (2_560_000 / bytes_per_sec).clamp(2, 140);
+            self.transport.sleep(Duration::from_millis(halt_ms)).await;
+        }
     }
 }

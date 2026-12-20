@@ -1,4 +1,5 @@
-//! Hardware capability profiles for Cypress FX2LP / sigrok `fx2lafw` logic analyzers.
+//! Hardware capability profiles and firmware discovery for Cypress FX2LP / sigrok `fx2lafw`
+//! logic analyzers.
 //!
 //! Covers the widely available 8-channel 24 MHz FX2LP analyzers (Saleae Logic 8ch,
 //! generic CY7C68013A clones, USBee AX/SX, sigrok `fx2lafw`) as well as 16-channel
@@ -7,6 +8,7 @@
 use bus_badger_driver_api::{
     CaptureMode, ChannelModePreset, DeviceCapabilities, TriggerCapabilities,
 };
+use std::path::PathBuf;
 
 /// USB VID/PID and capability profile for an `fx2lafw`-compatible logic analyzer.
 #[derive(Debug, Clone, Copy)]
@@ -16,12 +18,15 @@ pub struct Fx2LafwProfile {
     pub vendor: &'static str,
     pub model: &'static str,
     pub max_channels: usize,
+    /// Standard sigrok `fx2lafw` Intel HEX firmware image name for this VID/PID.
+    pub firmware_filename: &'static str,
     /// If true, this VID/PID typically enumerates with unprogrammed FX2LP RAM
     /// and expects an `fx2lafw` Intel HEX firmware upload before sampling.
     pub expects_firmware_upload: bool,
 }
 
-/// Supported 8-channel sample rates in Hz (exact divisors of 48 MHz or 30 MHz IFCLK).
+/// Supported 8-channel sample rates in Hz (exact divisors of 48 MHz or 30 MHz IFCLK
+/// fitting within the 6-state FX2LP GPIF delay limit `0..=1535`).
 pub const FX2_8CH_RATES: &[u64] = &[
     20_000,
     25_000,
@@ -67,6 +72,7 @@ pub const FX2LAFW_PROFILES: &[Fx2LafwProfile] = &[
         vendor: "Saleae / Generic FX2LP",
         model: "Logic 8ch (fx2lafw)",
         max_channels: 8,
+        firmware_filename: "fx2lafw-saleae-logic.fw",
         expects_firmware_upload: true,
     },
     Fx2LafwProfile {
@@ -75,6 +81,16 @@ pub const FX2LAFW_PROFILES: &[Fx2LafwProfile] = &[
         vendor: "sigrok",
         model: "fx2lafw 8ch",
         max_channels: 8,
+        firmware_filename: "fx2lafw-sigrok-fx2-8ch.fw",
+        expects_firmware_upload: false,
+    },
+    Fx2LafwProfile {
+        vid: 0x1D50,
+        pid: 0x608D,
+        vendor: "sigrok",
+        model: "fx2lafw 16ch",
+        max_channels: 16,
+        firmware_filename: "fx2lafw-sigrok-fx2-16ch.fw",
         expects_firmware_upload: false,
     },
     Fx2LafwProfile {
@@ -83,6 +99,7 @@ pub const FX2LAFW_PROFILES: &[Fx2LafwProfile] = &[
         vendor: "CWAV",
         model: "USBee AX (fx2lafw)",
         max_channels: 8,
+        firmware_filename: "fx2lafw-cwav-usbeeax.fw",
         expects_firmware_upload: true,
     },
     Fx2LafwProfile {
@@ -91,6 +108,16 @@ pub const FX2LAFW_PROFILES: &[Fx2LafwProfile] = &[
         vendor: "CWAV",
         model: "USBee SX (fx2lafw)",
         max_channels: 8,
+        firmware_filename: "fx2lafw-cwav-usbeesx.fw",
+        expects_firmware_upload: true,
+    },
+    Fx2LafwProfile {
+        vid: 0x08A9,
+        pid: 0x0015,
+        vendor: "CWAV",
+        model: "USBee DX (fx2lafw)",
+        max_channels: 16,
+        firmware_filename: "fx2lafw-cwav-usbeedx.fw",
         expects_firmware_upload: true,
     },
     Fx2LafwProfile {
@@ -99,6 +126,7 @@ pub const FX2LAFW_PROFILES: &[Fx2LafwProfile] = &[
         vendor: "Saleae / Generic FX2LP",
         model: "Logic 16ch (fx2lafw)",
         max_channels: 16,
+        firmware_filename: "fx2lafw-sigrok-fx2-16ch.fw",
         expects_firmware_upload: true,
     },
     Fx2LafwProfile {
@@ -107,6 +135,7 @@ pub const FX2LAFW_PROFILES: &[Fx2LafwProfile] = &[
         vendor: "Cypress",
         model: "FX2LP CY7C68013A (fx2lafw)",
         max_channels: 16,
+        firmware_filename: "fx2lafw-cypress-fx2.fw",
         expects_firmware_upload: true,
     },
 ];
@@ -115,6 +144,81 @@ pub fn lookup_profile(vid: u16, pid: u16) -> Option<&'static Fx2LafwProfile> {
     FX2LAFW_PROFILES
         .iter()
         .find(|p| p.vid == vid && p.pid == pid)
+}
+
+/// Resolve an `fx2lafw-*.fw` Intel HEX firmware file across environment overrides,
+/// workspace/user directories, and standard sigrok/PulseView installation paths.
+pub fn resolve_firmware_path(filename: &str) -> Option<PathBuf> {
+    // 1. Direct file or directory override via BUS_BADGER_FX2LAFW_FIRMWARE.
+    if let Ok(env_path) = std::env::var("BUS_BADGER_FX2LAFW_FIRMWARE") {
+        let p = PathBuf::from(&env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+        let in_dir = p.join(filename);
+        if in_dir.is_file() {
+            return Some(in_dir);
+        }
+    }
+
+    // 2. Shared BUS_BADGER_FIRMWARE_DIR.
+    if let Ok(dir) = std::env::var("BUS_BADGER_FIRMWARE_DIR") {
+        for candidate in [
+            PathBuf::from(&dir).join(filename),
+            PathBuf::from(&dir).join("fx2lafw").join(filename),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // 3. Local workspace / user application data / standard sigrok-firmware directories.
+    let mut dirs = vec![
+        PathBuf::from("firmware/fx2lafw"),
+        PathBuf::from("crates/drivers/firmware/fx2lafw"),
+    ];
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(&local).join("bus-badger").join("firmware"));
+            dirs.push(PathBuf::from(&local).join("sigrok-firmware"));
+        }
+        dirs.push(PathBuf::from(
+            r"C:\Program Files\sigrok\PulseView\share\sigrok-firmware",
+        ));
+        dirs.push(PathBuf::from(
+            r"C:\Program Files\sigrok\sigrok-cli\share\sigrok-firmware",
+        ));
+        dirs.push(PathBuf::from(
+            r"C:\Program Files (x86)\sigrok\PulseView\share\sigrok-firmware",
+        ));
+        dirs.push(PathBuf::from(
+            r"C:\Program Files (x86)\sigrok\sigrok-cli\share\sigrok-firmware",
+        ));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let h = PathBuf::from(home);
+            dirs.push(h.join(".local/share/bus-badger/firmware"));
+            dirs.push(h.join(".local/share/sigrok-firmware"));
+        }
+        dirs.push(PathBuf::from("/usr/share/sigrok-firmware"));
+        dirs.push(PathBuf::from("/usr/local/share/sigrok-firmware"));
+        dirs.push(PathBuf::from("/opt/homebrew/share/sigrok-firmware"));
+    }
+
+    for dir in dirs {
+        let candidate = dir.join(filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    None
 }
 
 impl Fx2LafwProfile {
@@ -151,8 +255,8 @@ impl Fx2LafwProfile {
             supports_glitch_filter: false,
             triggers: TriggerCapabilities {
                 hardware_triggers: false,
-                max_stages: 0,
-                supports_pre_trigger_ratio: false,
+                max_stages: 16,
+                supports_pre_trigger_ratio: true,
             },
         }
     }
