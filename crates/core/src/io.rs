@@ -412,11 +412,11 @@ fn vcd_id(mut idx: usize) -> String {
 }
 
 pub fn format_sr_samplerate(rate: u64) -> String {
-    if rate >= 1_000_000_000 && rate % 1_000_000_000 == 0 {
+    if rate >= 1_000_000_000 && rate.is_multiple_of(1_000_000_000) {
         format!("{} GHz", rate / 1_000_000_000)
-    } else if rate >= 1_000_000 && rate % 1_000_000 == 0 {
+    } else if rate >= 1_000_000 && rate.is_multiple_of(1_000_000) {
         format!("{} MHz", rate / 1_000_000)
-    } else if rate >= 1_000 && rate % 1_000 == 0 {
+    } else if rate >= 1_000 && rate.is_multiple_of(1_000) {
         format!("{} kHz", rate / 1_000)
     } else {
         format!("{rate} Hz")

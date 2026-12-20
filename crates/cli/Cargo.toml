@@ -3,6 +3,8 @@ name = "bus-badger-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "Headless CLI and MCP server entrypoint for Bus Badger logic analyzer suite"
 
 [[bin]]

@@ -760,9 +760,14 @@ impl CrossDataStreamDecoder {
             self.pending.extend_from_slice(&slice[..take]);
             offset += take;
             if self.pending.len() == self.group_bytes {
-                for ch in 0..self.enabled_channels {
+                for (ch, slot) in self
+                    .scratch_words
+                    .iter_mut()
+                    .enumerate()
+                    .take(self.enabled_channels)
+                {
                     let b = &self.pending[ch * 8..(ch + 1) * 8];
-                    self.scratch_words[ch] = u64::from_le_bytes(b.try_into().unwrap());
+                    *slot = u64::from_le_bytes(b.try_into().unwrap());
                 }
                 store.push_planar_block(&self.scratch_words, 64)?;
                 self.pending.clear();
@@ -771,10 +776,15 @@ impl CrossDataStreamDecoder {
 
         // Fast path: process full aligned groups directly from `slice`.
         while offset + self.group_bytes <= slice.len() {
-            for ch in 0..self.enabled_channels {
+            for (ch, slot) in self
+                .scratch_words
+                .iter_mut()
+                .enumerate()
+                .take(self.enabled_channels)
+            {
                 let start = offset + ch * 8;
                 let b = &slice[start..start + 8];
-                self.scratch_words[ch] = u64::from_le_bytes(b.try_into().unwrap());
+                *slot = u64::from_le_bytes(b.try_into().unwrap());
             }
             store.push_planar_block(&self.scratch_words, 64)?;
             offset += self.group_bytes;

@@ -90,15 +90,17 @@ pub fn encode_sample_rate(sample_rate_hz: u64, wide_16ch: bool) -> Result<CmdSta
         ));
     }
 
-    let (use_48mhz, delay) = if 48_000_000 % sample_rate_hz == 0
+    let (use_48mhz, delay) = if 48_000_000u64.is_multiple_of(sample_rate_hz)
         && (48_000_000 / sample_rate_hz).saturating_sub(1) <= FX2_MAX_SAMPLE_DELAY
     {
         (true, (48_000_000 / sample_rate_hz).saturating_sub(1))
-    } else if 30_000_000 % sample_rate_hz == 0
+    } else if 30_000_000u64.is_multiple_of(sample_rate_hz)
         && (30_000_000 / sample_rate_hz).saturating_sub(1) <= FX2_MAX_SAMPLE_DELAY
     {
         (false, (30_000_000 / sample_rate_hz).saturating_sub(1))
-    } else if 48_000_000 % sample_rate_hz == 0 || 30_000_000 % sample_rate_hz == 0 {
+    } else if 48_000_000u64.is_multiple_of(sample_rate_hz)
+        || 30_000_000u64.is_multiple_of(sample_rate_hz)
+    {
         return Err(DriverError::InvalidConfig(format!(
             "sample rate {sample_rate_hz} Hz exceeds fx2lafw GPIF 6-state delay range (max {FX2_MAX_SAMPLE_DELAY})"
         )));
@@ -304,14 +306,14 @@ pub fn parse_intel_hex(text: &str) -> Result<Vec<HexSegment>> {
                 "Intel HEX line {line_no}: missing leading ':'"
             )));
         };
-        if hex_body.len() < 10 || hex_body.len() % 2 != 0 {
+        if hex_body.len() < 10 || !hex_body.len().is_multiple_of(2) {
             return Err(DriverError::InvalidConfig(format!(
                 "Intel HEX line {line_no}: malformed record length"
             )));
         }
 
         let mut bytes = Vec::with_capacity(hex_body.len() / 2);
-        for pair in hex_body.as_bytes().chunks_exact(2) {
+        for pair in hex_body.as_bytes().as_chunks::<2>().0 {
             let s = std::str::from_utf8(pair).map_err(|_| {
                 DriverError::InvalidConfig(format!("Intel HEX line {line_no}: non-UTF8 hex byte"))
             })?;

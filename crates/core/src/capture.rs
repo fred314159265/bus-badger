@@ -208,9 +208,7 @@ impl CaptureStore {
             }
         }
         self.sample_count = new_count;
-        for p in &mut self.pyramids {
-            *p = None;
-        }
+        self.pyramids.fill(None);
     }
 
     /// Fast block-transposed append of raw interleaved sigrok sample bytes (`unit_bytes` in `1..=8`).
@@ -251,40 +249,40 @@ impl CaptureStore {
             if unit_bytes == 1 {
                 let ch_limit = n_ch.min(8);
                 let base_slice = &data[consumed..consumed + full_blocks * 64];
-                for block in base_slice.chunks_exact(64) {
+                for block in base_slice.as_chunks::<64>().0 {
                     let b0 = block[0];
                     let splat = u64::from_ne_bytes([b0; 8]);
                     let mut all_same = true;
-                    for c in block.chunks_exact(8) {
-                        if u64::from_ne_bytes(c.try_into().unwrap()) != splat {
+                    for c in block.as_chunks::<8>().0 {
+                        if u64::from_ne_bytes(*c) != splat {
                             all_same = false;
                             break;
                         }
                     }
 
                     if all_same {
-                        for ch in 0..ch_limit {
+                        for (ch, words) in self.words.iter_mut().enumerate().take(ch_limit) {
                             let word = if ((b0 >> ch) & 1) != 0 { u64::MAX } else { 0 };
-                            self.words[ch].push(word);
+                            words.push(word);
                         }
-                        for ch in ch_limit..n_ch {
-                            self.words[ch].push(0);
+                        for words in self.words.iter_mut().take(n_ch).skip(ch_limit) {
+                            words.push(0);
                         }
                     } else {
                         let mut planar = [0u64; 8];
-                        for (g, chunk) in block.chunks_exact(8).enumerate() {
-                            let x = u64::from_le_bytes(chunk.try_into().unwrap());
+                        for (g, chunk) in block.as_chunks::<8>().0.iter().enumerate() {
+                            let x = u64::from_le_bytes(*chunk);
                             let t = transpose_8x8(x).to_le_bytes();
                             let shift = (g * 8) as u32;
-                            for ch in 0..ch_limit {
-                                planar[ch] |= (t[ch] as u64) << shift;
+                            for (p, &byte) in planar.iter_mut().zip(t.iter()).take(ch_limit) {
+                                *p |= (byte as u64) << shift;
                             }
                         }
                         for (ch, &word) in planar.iter().enumerate().take(ch_limit) {
                             self.words[ch].push(word);
                         }
-                        for ch in ch_limit..n_ch {
-                            self.words[ch].push(0);
+                        for words in self.words.iter_mut().take(n_ch).skip(ch_limit) {
+                            words.push(0);
                         }
                     }
                 }
@@ -295,13 +293,13 @@ impl CaptureStore {
                 let ch_lo = n_ch.min(8);
                 let ch_hi = n_ch.min(16);
                 let base_slice = &data[consumed * 2..(consumed + full_blocks * 64) * 2];
-                for block in base_slice.chunks_exact(128) {
+                for block in base_slice.as_chunks::<128>().0 {
                     let b0 = block[0];
                     let b1 = block[1];
                     let splat = u64::from_ne_bytes([b0, b1, b0, b1, b0, b1, b0, b1]);
                     let mut all_same = true;
-                    for c in block.chunks_exact(8) {
-                        if u64::from_ne_bytes(c.try_into().unwrap()) != splat {
+                    for c in block.as_chunks::<8>().0 {
+                        if u64::from_ne_bytes(*c) != splat {
                             all_same = false;
                             break;
                         }
@@ -309,16 +307,16 @@ impl CaptureStore {
 
                     if all_same {
                         let mask = u16::from_le_bytes([b0, b1]);
-                        for ch in 0..ch_hi {
+                        for (ch, words) in self.words.iter_mut().enumerate().take(ch_hi) {
                             let word = if ((mask >> ch) & 1) != 0 { u64::MAX } else { 0 };
-                            self.words[ch].push(word);
+                            words.push(word);
                         }
-                        for ch in ch_hi..n_ch {
-                            self.words[ch].push(0);
+                        for words in self.words.iter_mut().take(n_ch).skip(ch_hi) {
+                            words.push(0);
                         }
                     } else {
                         let mut planar = [0u64; 16];
-                        for (g, chunk) in block.chunks_exact(16).enumerate() {
+                        for (g, chunk) in block.as_chunks::<16>().0.iter().enumerate() {
                             let lo = u64::from_le_bytes([
                                 chunk[0], chunk[2], chunk[4], chunk[6],
                                 chunk[8], chunk[10], chunk[12], chunk[14],
@@ -330,18 +328,18 @@ impl CaptureStore {
                             let t_lo = transpose_8x8(lo).to_le_bytes();
                             let t_hi = transpose_8x8(hi).to_le_bytes();
                             let shift = (g * 8) as u32;
-                            for ch in 0..ch_lo {
-                                planar[ch] |= (t_lo[ch] as u64) << shift;
+                            for (p, &byte) in planar.iter_mut().zip(t_lo.iter()).take(ch_lo) {
+                                *p |= (byte as u64) << shift;
                             }
-                            for ch in 8..ch_hi {
-                                planar[ch] |= (t_hi[ch - 8] as u64) << shift;
+                            for (p, &byte) in planar[8..ch_hi].iter_mut().zip(t_hi.iter()) {
+                                *p |= (byte as u64) << shift;
                             }
                         }
                         for (ch, &word) in planar.iter().enumerate().take(ch_hi) {
                             self.words[ch].push(word);
                         }
-                        for ch in ch_hi..n_ch {
-                            self.words[ch].push(0);
+                        for words in self.words.iter_mut().take(n_ch).skip(ch_hi) {
+                            words.push(0);
                         }
                     }
                 }
@@ -357,9 +355,7 @@ impl CaptureStore {
             );
         }
 
-        for p in &mut self.pyramids {
-            *p = None;
-        }
+        self.pyramids.fill(None);
     }
 
     fn push_interleaved_bytes_scalar(&mut self, data: &[u8], unit_bytes: usize) {
@@ -411,7 +407,7 @@ impl CaptureStore {
                 "valid_samples must be in 1..=64".into(),
             ));
         }
-        if self.sample_count % 64 == 0 {
+        if self.sample_count.is_multiple_of(64) {
             let mask = if valid_samples == 64 {
                 u64::MAX
             } else {
