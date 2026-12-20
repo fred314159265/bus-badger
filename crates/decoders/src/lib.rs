@@ -79,7 +79,11 @@ mod tests {
 
             // Optional parity bit
             if let Some(is_odd) = parity {
-                let mut pbit = if is_odd { ones % 2 == 0 } else { ones % 2 == 1 };
+                let mut pbit = if is_odd {
+                    ones.is_multiple_of(2)
+                } else {
+                    !ones.is_multiple_of(2)
+                };
                 if corrupt_parity_idx == Some(idx) {
                     pbit = !pbit;
                 }

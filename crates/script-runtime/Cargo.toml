@@ -3,6 +3,8 @@ name = "bus-badger-script-runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "Tier-2 embedded JavaScript hot-reload protocol decoder and High-Level Analyzer (HLA) runtime for Bus Badger"
 
 [dependencies]

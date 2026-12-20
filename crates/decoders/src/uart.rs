@@ -174,8 +174,8 @@ impl ProtocolDecoder for UartDecoder {
                 };
                 let total_ones = ones + u32::from(pbit != 0);
                 parity_ok = match parity {
-                    "even" => total_ones % 2 == 0,
-                    "odd" => total_ones % 2 == 1,
+                    "even" => total_ones.is_multiple_of(2),
+                    "odd" => !total_ones.is_multiple_of(2),
                     _ => true,
                 };
                 cursor_bit += 1.0;

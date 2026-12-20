@@ -3,6 +3,8 @@ name = "bus-badger-drivers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "Logic analyzer hardware and synthetic drivers for Bus Badger"
 
 [features]

@@ -3,6 +3,8 @@ name = "bus-badger-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "Core waveform storage, O(bins) summary pyramid, structured decoded frames, and .sr/.vcd/.csv I/O for Bus Badger"
 
 [dependencies]

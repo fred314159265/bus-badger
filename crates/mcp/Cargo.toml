@@ -3,6 +3,8 @@ name = "bus-badger-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "Native JSON-RPC 2.0 stdio MCP server and session engine for LLM-driven logic analysis in Bus Badger"
 
 [dependencies]

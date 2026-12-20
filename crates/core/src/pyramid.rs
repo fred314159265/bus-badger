@@ -314,7 +314,7 @@ impl ChannelPyramid {
             let mut skipped = false;
             for lvl in (0..self.levels.len()).rev() {
                 let stride = Self::level_stride(lvl);
-                if pos % stride != 0 {
+                if !pos.is_multiple_of(stride) {
                     continue;
                 }
                 let bin_idx = (pos / stride) as usize;
@@ -375,7 +375,7 @@ impl ChannelPyramid {
             let mut skipped = false;
             for lvl in (0..self.levels.len()).rev() {
                 let stride = Self::level_stride(lvl);
-                if pos % stride != 0 {
+                if !pos.is_multiple_of(stride) {
                     continue;
                 }
                 let bin_idx = (pos / stride) as usize - 1;

@@ -284,7 +284,7 @@ async fn sim_16ch_wide_capture_handles_split_usb_packets_and_truncates_exact_cou
         if s % 2 == 1 {
             word |= 1 << 0; // D0 alternates
         }
-        if s % 4 == 0 {
+        if s.is_multiple_of(4) {
             word |= 1 << 9; // D9 every 4th
         }
         if s >= 70 {
@@ -311,7 +311,7 @@ async fn sim_16ch_wide_capture_handles_split_usb_packets_and_truncates_exact_cou
 
     for s in 0u64..130 {
         assert_eq!(store.sample_at(0, s).unwrap(), (s % 2) as u8);
-        assert_eq!(store.sample_at(9, s).unwrap(), u8::from(s % 4 == 0));
+        assert_eq!(store.sample_at(9, s).unwrap(), u8::from(s.is_multiple_of(4)));
         assert_eq!(store.sample_at(15, s).unwrap(), u8::from(s >= 70));
         assert_eq!(store.sample_at(3, s).unwrap(), 0);
     }
