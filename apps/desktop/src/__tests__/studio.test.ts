@@ -8,6 +8,7 @@ import {
   listDevices,
   loadSrBytes,
   onMcpActivity,
+  parseFirmwareRequiredError,
   queryChannelActivity,
   setMcpAllowLiveCapture,
   triggerTestMcpActivity,
@@ -1639,6 +1640,33 @@ describe("light-theme signal/marker colors meet WCAG AA contrast", () => {
       expect(contrastRatio(resolved, "#ffffff"), `${hex} -> ${resolved} vs #ffffff`).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(resolved, "#eaecef"), `${hex} -> ${resolved} vs #eaecef`).toBeGreaterThanOrEqual(4.5);
     }
+  });
+});
+
+describe("FX2LP firmware-required error parsing", () => {
+  it("parses structured FIRMWARE_REQUIRED backend payloads", () => {
+    const payload = {
+      driverId: "fx2lafw",
+      model: "Logic 8ch (fx2lafw)",
+      filename: "fx2lafw-saleae-logic.fw",
+      hint: "Run `bus-badger-cli firmware install`",
+      installDir: "/Users/test/Library/Application Support/bus-badger/firmware",
+      releaseVersion: "0.1.7",
+      releaseUrl: "https://sigrok.org/download/binary/sigrok-firmware-fx2lafw/sigrok-firmware-fx2lafw-bin-0.1.7.tar.gz",
+      license: "GPL-2.0-or-later",
+    };
+    const parsed = parseFirmwareRequiredError(`FIRMWARE_REQUIRED:${JSON.stringify(payload)}`);
+    expect(parsed).toEqual(payload);
+
+    // Also works when wrapped in an Error instance
+    const fromErr = parseFirmwareRequiredError(new Error(`FIRMWARE_REQUIRED:${JSON.stringify(payload)}`));
+    expect(fromErr?.filename).toBe("fx2lafw-saleae-logic.fw");
+  });
+
+  it("returns null for normal hardware errors or malformed payloads", () => {
+    expect(parseFirmwareRequiredError("hardware I/O error: timeout")).toBeNull();
+    expect(parseFirmwareRequiredError("FIRMWARE_REQUIRED:{not valid json")).toBeNull();
+    expect(parseFirmwareRequiredError("FIRMWARE_REQUIRED:{\"driverId\":\"fx2lafw\"}")).toBeNull();
   });
 });
 

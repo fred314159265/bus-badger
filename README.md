@@ -74,7 +74,7 @@ Grab pre-built installers and standalone CLI binaries from [**GitHub Releases**]
   - DSLogic U2Basic / Plus: VID `2A0E`
   - FX2LP / Saleae Logic clones: VID `0925` (`3881`/`3882`), `04B4` (`8613`), `1D50` (`608C`/`608D`), `08A9` (`0009`/`0014`/`0015`)
 - **Linux:** Add a udev rule granting user access (`MODE="0666"`) for your analyzer's USB Vendor ID (e.g. `2a0e` for DSLogic or `0925` / `04b4` / `1d50` for FX2LP) and reload udev.
-- **FX2 Firmware (FX2LP clones only):** DSLogic bitstreams are bundled automatically. If your FX2LP analyzer needs firmware uploaded on connect, Bus Badger automatically checks standard PulseView/sigrok firmware directories (`/usr/share/sigrok-firmware`, `%LOCALAPPDATA%\sigrok-firmware`), or you can point `BUS_BADGER_FIRMWARE_DIR` to a folder containing `fx2lafw-*.fw`.
+- **FX2 Firmware (FX2LP clones only):** DSLogic bitstreams are bundled automatically. When you first capture from a cold-booted FX2LP analyzer, the desktop app offers a one-click **Download & Install** prompt (SHA-256 verified from `sigrok.org`, plus a local file picker for offline benches) and caches the firmware permanently for automatic RAM upload. CLI users can run `bus-badger-cli firmware install`, or point `BUS_BADGER_FIRMWARE_DIR` to an existing folder containing `fx2lafw-*.fw`.
 
 ---
 

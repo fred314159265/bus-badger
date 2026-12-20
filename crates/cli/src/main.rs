@@ -25,6 +25,43 @@ enum ModeArg {
 }
 
 #[derive(Subcommand)]
+enum FirmwareAction {
+    /// Show FX2LAFW firmware cache location and installed firmware files
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download and install official sigrok-firmware-fx2lafw (GPL-2.0-or-later, SHA-256 verified)
+    Install {
+        /// Override destination directory (defaults to Bus Badger's per-user firmware cache)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import a local .fw, .ihx, .hex, or .tar.gz firmware file into Bus Badger's cache
+    Import {
+        /// Path to local firmware file or archive
+        file: PathBuf,
+
+        /// Optional target filename inside the cache (for single .fw/.ihx files)
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Override destination directory (defaults to Bus Badger's per-user firmware cache)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// List registered hardware drivers and currently connected devices
     Devices {
@@ -225,6 +262,12 @@ enum Commands {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+    },
+
+    /// Manage on-demand FX2LP / fx2lafw RAM firmware cache
+    Firmware {
+        #[command(subcommand)]
+        action: FirmwareAction,
     },
 
     /// Diagnose hardware driver readiness, bundled FPGA bitstreams, and USB permissions
@@ -587,15 +630,18 @@ async fn main() -> Result<()> {
                 })
                 .collect();
 
-            let fx2_profiles: Vec<Value> = bus_badger_drivers::fx2lafw::profiles::FX2LAFW_PROFILES
+            let fx2_fw_status = bus_badger_drivers::fx2lafw::firmware::fx2lafw_firmware_status();
+            let fx2_profiles: Vec<Value> = fx2_fw_status
+                .profiles
                 .iter()
                 .map(|p| {
                     serde_json::json!({
-                        "vid_pid": format!("{:04x}:{:04x}", p.vid, p.pid),
-                        "vendor": p.vendor,
+                        "vid_pid": p.vid_pid,
                         "model": p.model,
-                        "max_channels": p.max_channels,
-                        "expects_firmware_upload": p.expects_firmware_upload
+                        "firmware": p.filename,
+                        "expects_firmware_upload": p.expects_firmware_upload,
+                        "installed": p.installed,
+                        "resolved_path": p.resolved_path
                     })
                 })
                 .collect();
@@ -648,7 +694,19 @@ async fn main() -> Result<()> {
                         b["size_bytes"].as_u64().unwrap_or(0)
                     );
                 }
-                println!("  FX2LAFW Supported VID:PIDs: {}", fx2_profiles.len());
+                println!("  FX2LAFW Firmware ({}):", fx2_fw_status.profiles.len());
+                for p in &fx2_fw_status.profiles {
+                    println!(
+                        "    [{}] {}  {} ({})",
+                        if p.installed { "OK" } else { "MISSING" },
+                        p.vid_pid,
+                        p.filename,
+                        p.model
+                    );
+                }
+                if !fx2_fw_status.all_installed {
+                    println!("    Tip: run `bus-badger-cli firmware install` to download & cache sigrok fx2lafw firmware.");
+                }
                 println!("  Connected Devices: {}", devices.len());
                 for dev in &devices {
                     println!("    - {} ({} {})", dev.id, dev.vendor, dev.model);
@@ -656,6 +714,81 @@ async fn main() -> Result<()> {
                 println!("  USB Setup Note: {usb_hint}");
             }
         }
+
+        Commands::Firmware { action } => match action {
+            FirmwareAction::Status { json } => {
+                let status = bus_badger_drivers::fx2lafw::firmware::fx2lafw_firmware_status();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                } else {
+                    println!(
+                        "FX2LAFW Firmware Cache: {}",
+                        status.install_dir.as_deref().unwrap_or("(unavailable)")
+                    );
+                    println!(
+                        "Upstream Release: v{} ({})",
+                        status.release_version, status.license
+                    );
+                    for p in &status.profiles {
+                        println!(
+                            "  [{}] {}  {:<28} {}",
+                            if p.installed { "OK" } else { "MISSING" },
+                            p.vid_pid,
+                            p.filename,
+                            p.resolved_path.as_deref().unwrap_or("-")
+                        );
+                    }
+                    if !status.all_installed {
+                        println!(
+                            "\nRun `bus-badger-cli firmware install` to download and cache all fx2lafw firmware files."
+                        );
+                    }
+                }
+            }
+            FirmwareAction::Install { dir, json } => {
+                let res = bus_badger_drivers::fx2lafw::firmware::download_and_install_fx2lafw_firmware(dir)
+                    .await
+                    .map_err(|e| anyhow!("{e}"))?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "Installed {} fx2lafw firmware file(s) (v{}, SHA-256 verified) into {}",
+                        res.installed_files.len(),
+                        res.version,
+                        res.install_dir
+                    );
+                    for f in &res.installed_files {
+                        println!("  - {f}");
+                    }
+                }
+            }
+            FirmwareAction::Import {
+                file,
+                name,
+                dir,
+                json,
+            } => {
+                let res = bus_badger_drivers::fx2lafw::firmware::import_local_fx2lafw_firmware(
+                    &file,
+                    name.as_deref(),
+                    dir,
+                )
+                .map_err(|e| anyhow!("{e}"))?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "Imported {} firmware file(s) into {}",
+                        res.installed_files.len(),
+                        res.install_dir
+                    );
+                    for f in &res.installed_files {
+                        println!("  - {f}");
+                    }
+                }
+            }
+        },
 
         Commands::Mcp => {
             run_stdio_server(engine).await?;
@@ -937,6 +1070,49 @@ mod tests {
             }
             _ => panic!("expected Capture subcommand"),
         }
+    }
+
+    #[test]
+    fn clap_parses_firmware_subcommands() {
+        let cli_status =
+            Cli::try_parse_from(["bus-badger-cli", "firmware", "status", "--json"]).unwrap();
+        assert!(matches!(
+            cli_status.command,
+            Commands::Firmware {
+                action: FirmwareAction::Status { json: true }
+            }
+        ));
+
+        let cli_install = Cli::try_parse_from([
+            "bus-badger-cli",
+            "firmware",
+            "install",
+            "--dir",
+            "/tmp/fw",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli_install.command,
+            Commands::Firmware {
+                action: FirmwareAction::Install { dir: Some(_), json: false }
+            }
+        ));
+
+        let cli_import = Cli::try_parse_from([
+            "bus-badger-cli",
+            "firmware",
+            "import",
+            "fx2lafw-saleae-logic.fw",
+            "--name",
+            "fx2lafw-saleae-logic.fw",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli_import.command,
+            Commands::Firmware {
+                action: FirmwareAction::Import { .. }
+            }
+        ));
     }
 }
 

@@ -21,6 +21,14 @@ pub enum DriverError {
     #[error("hardware I/O error: {0}")]
     Hardware(String),
 
+    #[error("firmware '{filename}' required for {model}: {hint}")]
+    FirmwareRequired {
+        driver_id: String,
+        model: String,
+        filename: String,
+        hint: String,
+    },
+
     #[error("core error: {0}")]
     Core(#[from] bus_badger_core::CoreError),
 }

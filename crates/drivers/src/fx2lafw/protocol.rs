@@ -12,6 +12,8 @@ pub const CMD_FIRMWARE_UPLOAD: u8 = 0xA0;
 pub const FX2_CPUCS_ADDR: u16 = 0xE600;
 /// Maximum payload bytes per Cypress `0xA0` control transfer.
 pub const FX2_RAM_CHUNK_MAX: usize = 4096;
+/// Maximum internal 8051 RAM size on Cypress EZ-USB FX2LP (`CY7C68013A`, `0x0000..=0x3FFF`).
+pub const FX2_MAX_INTERNAL_RAM: usize = 16 * 1024;
 
 /// `fx2lafw` vendor control requests (match `libsigrok/src/hardware/fx2lafw/protocol.h`).
 pub const CMD_GET_FW_VERSION: u8 = 0xB0;
@@ -365,6 +367,19 @@ pub fn parse_intel_hex(text: &str) -> Result<Vec<HexSegment>> {
 
         match record_type {
             0x00 => {
+                if payload.is_empty() {
+                    continue;
+                }
+                let end_addr = (address as usize).checked_add(payload.len()).ok_or_else(|| {
+                    DriverError::InvalidConfig(format!(
+                        "Intel HEX line {line_no}: address overflow at 0x{address:04X}"
+                    ))
+                })?;
+                if end_addr > FX2_MAX_INTERNAL_RAM {
+                    return Err(DriverError::InvalidConfig(format!(
+                        "Intel HEX line {line_no}: range 0x{address:04X}..0x{end_addr:04X} exceeds FX2LP 16 KiB internal RAM (0x0000..0x{FX2_MAX_INTERNAL_RAM:04X})"
+                    )));
+                }
                 // Data record — merge with previous segment if contiguous and within chunk cap.
                 if let Some(last) = segments.last_mut() {
                     let next_addr = last.address as usize + last.data.len();
@@ -398,6 +413,53 @@ pub fn parse_intel_hex(text: &str) -> Result<Vec<HexSegment>> {
         ));
     }
 
+    if segments.is_empty() || segments.iter().all(|s| s.data.is_empty()) {
+        return Err(DriverError::InvalidConfig(
+            "Intel HEX image contains no data records".into(),
+        ));
+    }
+
+    Ok(segments)
+}
+
+/// Parse an FX2LP firmware image in **either** format:
+/// - **Raw 8051 binary** (the official `sigrok-firmware-fx2lafw` `.fw` format, loaded at `0x0000`)
+/// - **Intel HEX** (`.ihx` / `.hex`, ASCII records starting with `':'`)
+///
+/// Validates non-empty size, internal FX2LP RAM bounds (`<= 16 KiB`),
+/// and Intel HEX checksums/EOF framing when text records are provided.
+pub fn parse_firmware_image(bytes: &[u8]) -> Result<Vec<HexSegment>> {
+    if bytes.is_empty() {
+        return Err(DriverError::InvalidConfig(
+            "fx2lafw firmware image is empty".into(),
+        ));
+    }
+
+    // Detect Intel HEX cleanly: UTF-8 text (with optional BOM) whose first non-whitespace byte is ':'.
+    let bom_stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let first_non_ws = bom_stripped.iter().copied().find(|b| !b.is_ascii_whitespace());
+    if first_non_ws == Some(b':') {
+        if let Ok(text) = std::str::from_utf8(bom_stripped) {
+            return parse_intel_hex(text);
+        }
+    }
+
+    if bytes.len() > FX2_MAX_INTERNAL_RAM {
+        return Err(DriverError::InvalidConfig(format!(
+            "raw fx2lafw binary image is {} bytes, exceeding FX2LP 16 KiB internal RAM ({} bytes)",
+            bytes.len(),
+            FX2_MAX_INTERNAL_RAM
+        )));
+    }
+
+    // Split raw binary into `FX2_RAM_CHUNK_MAX`-byte segments starting at 0x0000.
+    let mut segments = Vec::with_capacity(bytes.len().div_ceil(FX2_RAM_CHUNK_MAX));
+    for (idx, chunk) in bytes.chunks(FX2_RAM_CHUNK_MAX).enumerate() {
+        segments.push(HexSegment {
+            address: (idx * FX2_RAM_CHUNK_MAX) as u16,
+            data: chunk.to_vec(),
+        });
+    }
     Ok(segments)
 }
 

@@ -6,6 +6,7 @@
 //! software triggering with pre-trigger ring buffer, cooperative cancellation, and
 //! SWAR-accelerated 64-sample planar block ingest directly into `CaptureStore`.
 
+pub mod firmware;
 pub mod profiles;
 pub mod protocol;
 pub mod usb;
@@ -68,7 +69,7 @@ impl LogicDevice for Fx2LafwDevice {
     async fn capture(&mut self, config: &CaptureConfig) -> Result<CaptureStore> {
         let mut handle = self.handle.lock().await;
         if let Some(fw_path) = config.options.get("firmware_path").and_then(|v| v.as_str()) {
-            handle.upload_intel_hex_file(fw_path).await?;
+            handle.upload_firmware_file(fw_path).await?;
             handle.verify_firmware().await?;
         }
         let plan = Fx2CapturePlan::build(handle.profile(), config)?;
@@ -84,7 +85,7 @@ impl LogicDevice for Fx2LafwDevice {
     ) -> Result<CaptureStore> {
         let mut handle = self.handle.lock().await;
         if let Some(fw_path) = config.options.get("firmware_path").and_then(|v| v.as_str()) {
-            handle.upload_intel_hex_file(fw_path).await?;
+            handle.upload_firmware_file(fw_path).await?;
             handle.verify_firmware().await?;
         }
         let plan = Fx2CapturePlan::build(handle.profile(), config)?;

@@ -21,6 +21,7 @@ struct SimFx2State {
     revid: u8,
     cpucs_history: Vec<u8>,
     ram_writes: Vec<(u16, Vec<u8>)>,
+    fail_ram_write_at_addr: Option<u16>,
     start_cmd: Option<CmdStartAcquisition>,
     bulk_in_pending_at_start: usize,
     pending_lens: VecDeque<usize>,
@@ -36,6 +37,7 @@ impl Default for SimFx2State {
             revid: 1,
             cpucs_history: Vec::new(),
             ram_writes: Vec::new(),
+            fail_ram_write_at_addr: None,
             start_cmd: None,
             bulk_in_pending_at_start: 0,
             pending_lens: VecDeque::new(),
@@ -72,6 +74,11 @@ impl Fx2Transport for SimFx2Transport {
                         st.firmware_running = true;
                     }
                 } else {
+                    if st.fail_ram_write_at_addr == Some(value) {
+                        return Err(DriverError::Hardware(format!(
+                            "simulated RAM write failure at 0x{value:04X}"
+                        )));
+                    }
                     st.ram_writes.push((value, data.to_vec()));
                 }
                 Ok(())
@@ -261,6 +268,56 @@ async fn sim_unprogrammed_fx2lp_uploads_firmware_and_verifies_version() {
     let st = transport.state.lock().unwrap();
     assert_eq!(st.cpucs_history, vec![0x01, 0x00]);
     assert_eq!(st.ram_writes, vec![(0x0000, vec![0x02, 0x00, 0x80, 0xFF])]);
+}
+
+#[tokio::test]
+async fn sim_unprogrammed_fx2lp_uploads_raw_binary_sigrok_fw_in_4k_chunks() {
+    let profile = lookup_profile(0x0925, 0x3881).unwrap();
+    let transport = SimFx2Transport::new(SimFx2State {
+        firmware_running: false,
+        fw_version: (0, 2),
+        revid: 1,
+        ..Default::default()
+    });
+    let mut ctrl = Fx2Controller::new(profile, transport.clone());
+
+    // Official sigrok `fx2lafw-saleae-logic.fw` is an 8120-byte raw 8051 binary starting at 0x0000.
+    let mut raw_fw = vec![0x5Au8; 8120];
+    raw_fw[0..4].copy_from_slice(&[0x02, 0x01, 0xB9, 0x32]);
+
+    let uploaded = ctrl.upload_firmware_bytes(&raw_fw).await.unwrap();
+    assert_eq!(uploaded, 8120);
+
+    let (maj, min) = ctrl.verify_firmware().await.unwrap();
+    assert_eq!((maj, min), (0, 2));
+
+    let st = transport.state.lock().unwrap();
+    assert_eq!(st.cpucs_history, vec![0x01, 0x00]);
+    assert_eq!(st.ram_writes.len(), 2);
+    assert_eq!(st.ram_writes[0].0, 0x0000);
+    assert_eq!(st.ram_writes[0].1.len(), 4096);
+    assert_eq!(&st.ram_writes[0].1[0..4], &[0x02, 0x01, 0xB9, 0x32]);
+    assert_eq!(st.ram_writes[1].0, 0x1000);
+    assert_eq!(st.ram_writes[1].1.len(), 4024);
+}
+
+#[tokio::test]
+async fn sim_failed_firmware_upload_releases_cpucs_reset() {
+    let profile = lookup_profile(0x0925, 0x3881).unwrap();
+    let transport = SimFx2Transport::new(SimFx2State {
+        firmware_running: false,
+        fail_ram_write_at_addr: Some(0x1000),
+        ..Default::default()
+    });
+    let mut ctrl = Fx2Controller::new(profile, transport.clone());
+
+    let raw_fw = vec![0x5Au8; 8120];
+    let err = ctrl.upload_firmware_bytes(&raw_fw).await.unwrap_err();
+    assert!(err.to_string().contains("0x1000"));
+
+    // Must have written CPUCS=0x01 (hold reset) AND best-effort CPUCS=0x00 (release reset)
+    let st = transport.state.lock().unwrap();
+    assert_eq!(st.cpucs_history, vec![0x01, 0x00]);
 }
 
 #[tokio::test]

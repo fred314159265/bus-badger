@@ -874,6 +874,19 @@ export async function pickOpenJsPath(): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
+export async function pickOpenFirmwarePath(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openDialog({
+    title: "Select FX2LAFW Firmware File (.fw, .ihx, .hex, .tar.gz)",
+    multiple: false,
+    directory: false,
+    filters: [
+      { name: "FX2 Firmware or Archive", extensions: ["fw", "ihx", "hex", "gz", "tgz"] },
+    ],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
 export async function pickSavePath(
   defaultName: string,
   kind: "sr" | "vcd" | "csv" | "js" | "json"
@@ -1080,6 +1093,104 @@ export function logFrontendEvent(
 export async function getDesktopLogPath(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   return invoke<string | null>("get_desktop_log_path");
+}
+
+export interface FirmwareRequiredPayload {
+  driverId: string;
+  model: string;
+  filename: string;
+  hint: string;
+  installDir: string | null;
+  releaseVersion: string;
+  releaseUrl: string;
+  license: string;
+}
+
+export interface Fx2FirmwareInstallResult {
+  install_dir: string;
+  installed_files: string[];
+  source: string;
+  version: string;
+  sha256: string;
+}
+
+export interface Fx2FirmwareProfileStatus {
+  vid_pid: string;
+  model: string;
+  filename: string;
+  expects_firmware_upload: boolean;
+  installed: boolean;
+  resolved_path?: string | null;
+}
+
+export interface Fx2FirmwareStatus {
+  install_dir: string | null;
+  release_version: string;
+  release_url: string;
+  release_sha256: string;
+  license: string;
+  all_installed: boolean;
+  profiles: Fx2FirmwareProfileStatus[];
+}
+
+const FIRMWARE_REQUIRED_PREFIX = "FIRMWARE_REQUIRED:";
+
+export function parseFirmwareRequiredError(err: unknown): FirmwareRequiredPayload | null {
+  const raw = err instanceof Error ? err.message : String(err);
+  const idx = raw.indexOf(FIRMWARE_REQUIRED_PREFIX);
+  if (idx === -1) return null;
+  const jsonPart = raw.slice(idx + FIRMWARE_REQUIRED_PREFIX.length).trim();
+  try {
+    const parsed = JSON.parse(jsonPart) as Partial<FirmwareRequiredPayload>;
+    if (
+      typeof parsed.driverId === "string" &&
+      typeof parsed.model === "string" &&
+      typeof parsed.filename === "string"
+    ) {
+      return {
+        driverId: parsed.driverId,
+        model: parsed.model,
+        filename: parsed.filename,
+        hint: typeof parsed.hint === "string" ? parsed.hint : "",
+        installDir: typeof parsed.installDir === "string" ? parsed.installDir : null,
+        releaseVersion:
+          typeof parsed.releaseVersion === "string" ? parsed.releaseVersion : "0.1.7",
+        releaseUrl:
+          typeof parsed.releaseUrl === "string"
+            ? parsed.releaseUrl
+            : "https://sigrok.org/download/binary/sigrok-firmware-fx2lafw/sigrok-firmware-fx2lafw-bin-0.1.7.tar.gz",
+        license: typeof parsed.license === "string" ? parsed.license : "GPL-2.0-or-later",
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export async function getFx2FirmwareStatus(): Promise<Fx2FirmwareStatus | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<Fx2FirmwareStatus>("get_fx2_firmware_status");
+}
+
+export async function installFx2Firmware(): Promise<Fx2FirmwareInstallResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Firmware installation is only available in the desktop app.");
+  }
+  return invoke<Fx2FirmwareInstallResult>("install_fx2_firmware");
+}
+
+export async function importFx2FirmwareFile(
+  path: string,
+  targetFilename?: string | null
+): Promise<Fx2FirmwareInstallResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Firmware import is only available in the desktop app.");
+  }
+  return invoke<Fx2FirmwareInstallResult>("import_fx2_firmware_file", {
+    path,
+    targetFilename: targetFilename ?? null,
+  });
 }
 
 

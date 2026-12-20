@@ -16,6 +16,7 @@ import {
   onMcpActivity,
   onNativeFileDrop,
   onSrLoadProgress,
+  parseFirmwareRequiredError,
   pickOpenJsPath,
   pickOpenSrPath,
   pickSavePath,
@@ -34,12 +35,14 @@ import {
   type BackendTriggerSpec,
   type CaptureProgressEvent,
   type CaptureSummaryResult,
+  type FirmwareRequiredPayload,
   type HostMemoryInfo,
   type SrLoadProgressEvent,
 } from "./backend/api";
 import { BottomWorkbench } from "./components/BottomWorkbench";
 import { ContextualBar } from "./components/ContextualBar";
 import { ExportModal, serializeSessionJson } from "./components/ExportModal";
+import { FirmwareInstallModal } from "./components/FirmwareInstallModal";
 import { MinimapStrip } from "./components/MinimapStrip";
 import { RightInspector } from "./components/RightInspector";
 import {
@@ -808,6 +811,10 @@ export function App() {
   const [autoRunJs, setAutoRunJs] = useState<boolean>(true);
   const [exportOpen, setExportOpen] = useState<boolean>(false);
   const [dragOverFile, setDragOverFile] = useState<boolean>(false);
+  const [firmwarePrompt, setFirmwarePrompt] = useState<{
+    payload: FirmwareRequiredPayload;
+    retryMode: CaptureRunMode;
+  } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [availableDevices, setAvailableDevices] = useState<BackendDeviceInfo[]>([]);
   const [hostMemory, setHostMemory] = useState<HostMemoryInfo | null>(null);
@@ -1059,6 +1066,7 @@ export function App() {
       if (
         exportOpen ||
         triggerDrawerOpen ||
+        firmwarePrompt !== null ||
         Boolean(document.querySelector(".popover-menu"))
       ) {
         return;
@@ -1147,7 +1155,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeTab, updateActiveTab, jumpToSample, exportOpen, triggerDrawerOpen]);
+  }, [activeTab, updateActiveTab, jumpToSample, exportOpen, triggerDrawerOpen, firmwarePrompt]);
 
   // Execute a JS analyzer against its upstream frames (or raw channels)
   const executeJsAnalyzer = useCallback(
@@ -1451,6 +1459,7 @@ export function App() {
       if (
         exportOpen ||
         triggerDrawerOpen ||
+        firmwarePrompt !== null ||
         Boolean(document.querySelector(".popover-menu"))
       ) {
         return;
@@ -1460,7 +1469,7 @@ export function App() {
     };
     window.addEventListener("keydown", onOpenKey);
     return () => window.removeEventListener("keydown", onOpenKey);
-  }, [handleOpenSrFile, exportOpen, triggerDrawerOpen]);
+  }, [handleOpenSrFile, exportOpen, triggerDrawerOpen, firmwarePrompt]);
 
   const handleSaveSrFile = useCallback(async () => {
     if (!activeTab) return;
@@ -2219,9 +2228,12 @@ export function App() {
             notify(`Captured ${summaryMsg}`);
           }
         } catch (err) {
+          const fwReq = parseFirmwareRequiredError(err);
           const msg = String(err);
           repeatActiveRef.current = false;
-          if (/Capture cancelled by user/i.test(msg)) {
+          if (fwReq) {
+            setFirmwarePrompt({ payload: fwReq, retryMode: runMode });
+          } else if (/Capture cancelled by user/i.test(msg)) {
             if (!forceRestartRef.current) {
               notify("Capture stopped");
             }
@@ -3490,6 +3502,24 @@ export function App() {
           onExportCapture={handleExportCapture}
           onClose={() => setExportOpen(false)}
           onNotify={notify}
+        />
+      )}
+
+      {/* FX2LP FIRMWARE INSTALL MODAL */}
+      {firmwarePrompt && (
+        <FirmwareInstallModal
+          payload={firmwarePrompt.payload}
+          onClose={() => setFirmwarePrompt(null)}
+          onInstalled={(res) => {
+            const retryMode = firmwarePrompt.retryMode;
+            setFirmwarePrompt(null);
+            notify(
+              `Installed ${res.installed_files.length} FX2LAFW firmware file(s) — retrying capture…`
+            );
+            window.setTimeout(() => {
+              handleStartCapture(retryMode);
+            }, 40);
+          }}
         />
       )}
 

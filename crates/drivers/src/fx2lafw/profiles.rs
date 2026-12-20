@@ -146,8 +146,39 @@ pub fn lookup_profile(vid: u16, pid: u16) -> Option<&'static Fx2LafwProfile> {
         .find(|p| p.vid == vid && p.pid == pid)
 }
 
-/// Resolve an `fx2lafw-*.fw` Intel HEX firmware file across environment overrides,
-/// workspace/user directories, and standard sigrok/PulseView installation paths.
+/// Platform-standard per-user directory where Bus Badger caches downloaded or imported
+/// `fx2lafw-*.fw` firmware images.
+pub fn default_user_firmware_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .map(|dir| PathBuf::from(dir).join("bus-badger").join("firmware"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("bus-badger")
+                .join("firmware")
+        })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+            })
+            .map(|dir| dir.join("bus-badger").join("firmware"))
+    }
+}
+
+/// Resolve an `fx2lafw-*.fw` firmware file across environment overrides,
+/// Bus Badger's per-user cache, workspace directories, and standard sigrok/PulseView paths.
 pub fn resolve_firmware_path(filename: &str) -> Option<PathBuf> {
     // 1. Direct file or directory override via BUS_BADGER_FX2LAFW_FIRMWARE.
     if let Ok(env_path) = std::env::var("BUS_BADGER_FX2LAFW_FIRMWARE") {
@@ -173,16 +204,17 @@ pub fn resolve_firmware_path(filename: &str) -> Option<PathBuf> {
         }
     }
 
-    // 3. Local workspace / user application data / standard sigrok-firmware directories.
-    let mut dirs = vec![
-        PathBuf::from("firmware/fx2lafw"),
-        PathBuf::from("crates/drivers/firmware/fx2lafw"),
-    ];
+    // 3. Per-user Bus Badger firmware cache, local workspace, and standard sigrok/PulseView paths.
+    let mut dirs = Vec::new();
+    if let Some(user_dir) = default_user_firmware_dir() {
+        dirs.push(user_dir);
+    }
+    dirs.push(PathBuf::from("firmware/fx2lafw"));
+    dirs.push(PathBuf::from("crates/drivers/firmware/fx2lafw"));
 
     #[cfg(target_os = "windows")]
     {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            dirs.push(PathBuf::from(&local).join("bus-badger").join("firmware"));
             dirs.push(PathBuf::from(&local).join("sigrok-firmware"));
         }
         dirs.push(PathBuf::from(
@@ -206,15 +238,25 @@ pub fn resolve_firmware_path(filename: &str) -> Option<PathBuf> {
             dirs.push(h.join(".local/share/bus-badger/firmware"));
             dirs.push(h.join(".local/share/sigrok-firmware"));
             #[cfg(target_os = "macos")]
-            dirs.push(h.join("Library/Application Support/bus-badger/firmware"));
+            {
+                dirs.push(
+                    h.join("Applications/PulseView.app/Contents/Resources/share/sigrok-firmware"),
+                );
+                dirs.push(h.join("Applications/PulseView.app/Contents/share/sigrok-firmware"));
+            }
         }
         dirs.push(PathBuf::from("/usr/share/sigrok-firmware"));
         dirs.push(PathBuf::from("/usr/local/share/sigrok-firmware"));
         dirs.push(PathBuf::from("/opt/homebrew/share/sigrok-firmware"));
         #[cfg(target_os = "macos")]
-        dirs.push(PathBuf::from(
-            "/Applications/PulseView.app/Contents/share/sigrok-firmware",
-        ));
+        {
+            dirs.push(PathBuf::from(
+                "/Applications/PulseView.app/Contents/Resources/share/sigrok-firmware",
+            ));
+            dirs.push(PathBuf::from(
+                "/Applications/PulseView.app/Contents/share/sigrok-firmware",
+            ));
+        }
     }
 
     for dir in dirs {

@@ -1865,6 +1865,10 @@
   }
 }
 
+.spin {
+  animation: sr-spin 0.85s linear infinite;
+}
+
 .sr-load-card-body {
   flex: 1;
   min-width: 0;

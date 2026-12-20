@@ -721,7 +721,7 @@ export function ContextualBar({
                     : captureProgress && captureProgress.phase === "finalizing"
                       ? "Indexing…"
                       : captureProgress && captureProgress.phase === "arming"
-                        ? "Arming FPGA…"
+                        ? "Arming hardware…"
                         : "Waiting for trigger…"}
             </span>
             <button type="button" className="btn-chip" onClick={onForceTrigger}>

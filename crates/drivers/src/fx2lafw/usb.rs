@@ -7,12 +7,15 @@
 //! exhaustively unit-testable against a behavioral FX2LP simulator without
 //! physical hardware connected.
 
-use crate::fx2lafw::profiles::{lookup_profile, resolve_firmware_path, Fx2LafwProfile};
+use crate::fx2lafw::profiles::{
+    default_user_firmware_dir, lookup_profile, resolve_firmware_path, Fx2LafwProfile,
+};
 use crate::usb_common::claim_usb_interface;
 use crate::fx2lafw::protocol::{
-    parse_intel_hex, Fx2CapturePlan, Fx2SampleUnpacker, Fx2SoftTrigger, CMD_FIRMWARE_UPLOAD,
-    CMD_GET_FW_VERSION, CMD_GET_REVID_VERSION, CMD_START, FX2_CPUCS_ADDR, FX2_EP_BULK_IN,
-    FX2_RAM_CHUNK_MAX, FX2_USB_INTERFACE, MIN_FW_MAJOR, MIN_FW_MINOR,
+    parse_firmware_image, parse_intel_hex, Fx2CapturePlan, Fx2SampleUnpacker, Fx2SoftTrigger,
+    HexSegment, CMD_FIRMWARE_UPLOAD, CMD_GET_FW_VERSION, CMD_GET_REVID_VERSION, CMD_START,
+    FX2_CPUCS_ADDR, FX2_EP_BULK_IN, FX2_MAX_INTERNAL_RAM, FX2_RAM_CHUNK_MAX, FX2_USB_INTERFACE,
+    MIN_FW_MAJOR, MIN_FW_MINOR,
 };
 use async_trait::async_trait;
 use bus_badger_core::{
@@ -24,6 +27,7 @@ use bus_badger_driver_api::{
 };
 use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Recipient};
 use nusb::{Endpoint, Interface, Speed};
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -31,6 +35,10 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+/// Short timeout for `CMD_GET_FW_VERSION` / `CMD_GET_REVID_VERSION` probes so
+/// cold-booted FX2LP boards (blank RAM) trigger firmware upload promptly instead
+/// of waiting 3 seconds for a control timeout.
+const FW_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const REENUM_TIMEOUT: Duration = Duration::from_secs(4);
 const REENUM_POLL_INTERVAL: Duration = Duration::from_millis(120);
 
@@ -187,6 +195,11 @@ impl Fx2Transport for NusbFx2Transport {
         index: u16,
         length: u16,
     ) -> Result<Vec<u8>> {
+        let timeout = if request == CMD_GET_FW_VERSION || request == CMD_GET_REVID_VERSION {
+            FW_PROBE_TIMEOUT
+        } else {
+            CONTROL_TIMEOUT
+        };
         self.interface
             .control_in(
                 ControlIn {
@@ -197,7 +210,7 @@ impl Fx2Transport for NusbFx2Transport {
                     index,
                     length,
                 },
-                CONTROL_TIMEOUT,
+                timeout,
             )
             .await
             .map_err(|e| {
@@ -330,16 +343,44 @@ impl Fx2UsbHandle {
         let transport = claim_nusb_fx2(&usb_dev, profile).await?;
         let mut controller = Self::new(profile, transport);
 
-        // If `CMD_GET_FW_VERSION` fails, the FX2LP RAM is unprogrammed (cold boot).
-        if let Err(err) = controller.verify_firmware().await {
+        // If `CMD_GET_FW_VERSION` fails, distinguish a genuine incompatible firmware
+        // (device already responded with version < 0.2) from an unprogrammed cold boot.
+        let mut probe_res = controller.verify_firmware().await;
+        if let Err(ref first_err) = probe_res {
+            let is_incompatible = first_err
+                .to_string()
+                .contains("incompatible fx2lafw firmware version");
+            if is_incompatible {
+                return Err(probe_res.unwrap_err());
+            }
+            // Devices that only enumerate after fx2lafw is already loaded (e.g. 1D50:608C/608D)
+            // shouldn't be mistaken for cold-boot on a single transient USB hub latency spike.
+            if !profile.expects_firmware_upload {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                probe_res = controller.verify_firmware().await;
+            }
+        }
+
+        if let Err(err) = probe_res {
+            if err
+                .to_string()
+                .contains("incompatible fx2lafw firmware version")
+            {
+                return Err(err);
+            }
+            debug!(
+                model = profile.model,
+                probe_err = %err,
+                "FX2LP firmware version probe failed; checking for local fx2lafw image to upload"
+            );
             if let Some(fw_path) = resolve_firmware_path(profile.firmware_filename) {
                 info!(
                     path = %fw_path.display(),
                     model = profile.model,
-                    "FX2LP device has no active fx2lafw firmware; uploading Intel HEX image"
+                    "FX2LP device has no active fx2lafw firmware; uploading firmware image"
                 );
                 let orig_vid_pid = (profile.vid, profile.pid);
-                controller.upload_intel_hex_file(&fw_path).await?;
+                controller.upload_firmware_file(&fw_path).await?;
                 // Cold-boot FX2LP firmware disconnects and re-enumerates on USB after CPUCS=0.
                 // Drop the stale handle and poll until the re-enumerated device responds.
                 drop(controller);
@@ -383,12 +424,19 @@ impl Fx2UsbHandle {
                     ))
                 })?;
             } else {
-                return Err(DriverError::Hardware(format!(
-                    "{err}. This FX2LP board needs `{}` uploaded into RAM. \
-                     Install sigrok/PulseView, place `{}` in `firmware/fx2lafw/`, \
-                     or set `BUS_BADGER_FX2LAFW_FIRMWARE`.",
-                    profile.firmware_filename, profile.firmware_filename
-                )));
+                let target_dir = default_user_firmware_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "firmware/fx2lafw/".to_string());
+                return Err(DriverError::FirmwareRequired {
+                    driver_id: "fx2lafw".into(),
+                    model: profile.model.into(),
+                    filename: profile.firmware_filename.into(),
+                    hint: format!(
+                        "Run `bus-badger-cli firmware install`, place `{}` in `{}`, \
+                         or set `BUS_BADGER_FIRMWARE_DIR`.",
+                        profile.firmware_filename, target_dir
+                    ),
+                });
             }
         }
 
@@ -475,23 +523,80 @@ impl<T: Fx2Transport> Fx2Controller<T> {
         Ok((major, minor))
     }
 
-    /// Upload an Intel HEX firmware file into FX2LP internal RAM via Cypress `0xA0` control transfers.
-    pub async fn upload_intel_hex_file(&mut self, path: impl AsRef<Path>) -> Result<usize> {
-        let text = std::fs::read_to_string(path.as_ref()).map_err(|e| {
+    /// Upload a raw binary `.fw` or Intel HEX firmware file into FX2LP internal RAM
+    /// via Cypress `0xA0` control transfers (reads capped at 64 KiB).
+    pub async fn upload_firmware_file(&mut self, path: impl AsRef<Path>) -> Result<usize> {
+        const MAX_FW_FILE_BYTES: u64 = 64 * 1024;
+        let path = path.as_ref();
+        let file = std::fs::File::open(path).map_err(|e| {
             DriverError::Hardware(format!(
                 "failed to read fx2lafw firmware '{}': {e}",
-                path.as_ref().display()
+                path.display()
             ))
         })?;
-        self.upload_intel_hex_str(&text).await
+        let mut bytes = Vec::new();
+        file.take(MAX_FW_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| {
+                DriverError::Hardware(format!(
+                    "failed to read fx2lafw firmware '{}': {e}",
+                    path.display()
+                ))
+            })?;
+        if bytes.len() as u64 > MAX_FW_FILE_BYTES {
+            return Err(DriverError::InvalidConfig(format!(
+                "fx2lafw firmware file '{}' exceeds maximum size ({MAX_FW_FILE_BYTES} bytes)",
+                path.display()
+            )));
+        }
+        self.upload_firmware_bytes(&bytes).await
     }
 
-    /// Upload an Intel HEX firmware string into FX2LP internal RAM:
-    /// 1. Write `0x01` to `CPUCS` (`0xE600`) to hold the 8051 core in reset.
-    /// 2. Stream all parsed segments via `CMD_FIRMWARE_UPLOAD` (`0xA0`) in <= 4 KiB chunks.
-    /// 3. Write `0x00` to `CPUCS` (`0xE600`) to release reset and boot the uploaded firmware.
+    /// Upload raw binary `.fw` or Intel HEX firmware bytes into FX2LP internal RAM.
+    pub async fn upload_firmware_bytes(&mut self, bytes: &[u8]) -> Result<usize> {
+        let segments = parse_firmware_image(bytes)?;
+        self.upload_segments(&segments).await
+    }
+
+    /// Upload an Intel HEX firmware file into FX2LP internal RAM via Cypress `0xA0` control transfers.
+    pub async fn upload_intel_hex_file(&mut self, path: impl AsRef<Path>) -> Result<usize> {
+        self.upload_firmware_file(path).await
+    }
+
+    /// Upload an Intel HEX firmware string into FX2LP internal RAM.
     pub async fn upload_intel_hex_str(&mut self, hex_text: &str) -> Result<usize> {
         let segments = parse_intel_hex(hex_text)?;
+        self.upload_segments(&segments).await
+    }
+
+    /// Stream parsed firmware segments into FX2LP internal RAM:
+    /// 1. Validate every segment fits inside FX2LP 16 KiB internal RAM (`0x0000..0x4000`).
+    /// 2. Write `0x01` to `CPUCS` (`0xE600`) to hold the 8051 core in reset.
+    /// 3. Stream all segments via `CMD_FIRMWARE_UPLOAD` (`0xA0`) in <= 4 KiB chunks.
+    /// 4. Write `0x00` to `CPUCS` (`0xE600`) to release reset (also best-effort on failure
+    ///    so the board is never left wedged in reset).
+    async fn upload_segments(&mut self, segments: &[HexSegment]) -> Result<usize> {
+        if segments.is_empty() || segments.iter().all(|s| s.data.is_empty()) {
+            return Err(DriverError::InvalidConfig(
+                "fx2lafw firmware image contains no data segments".into(),
+            ));
+        }
+        for seg in segments {
+            let end = (seg.address as usize)
+                .checked_add(seg.data.len())
+                .ok_or_else(|| {
+                    DriverError::InvalidConfig(format!(
+                        "fx2lafw segment address overflow at 0x{:04X}",
+                        seg.address
+                    ))
+                })?;
+            if end > FX2_MAX_INTERNAL_RAM {
+                return Err(DriverError::InvalidConfig(format!(
+                    "fx2lafw segment 0x{:04X}..0x{end:04X} exceeds FX2LP 16 KiB internal RAM",
+                    seg.address
+                )));
+            }
+        }
 
         // Hold 8051 CPU in reset
         self.transport
@@ -499,28 +604,41 @@ impl<T: Fx2Transport> Fx2Controller<T> {
             .await?;
 
         let mut total_bytes = 0usize;
-        for seg in &segments {
+        let mut upload_err: Option<DriverError> = None;
+
+        'outer: for seg in segments {
             let mut offset = 0usize;
             while offset < seg.data.len() {
                 let take = (seg.data.len() - offset).min(FX2_RAM_CHUNK_MAX);
-                let addr = seg.address.wrapping_add(offset as u16);
-                self.transport
+                let addr = seg.address + offset as u16;
+                if let Err(err) = self
+                    .transport
                     .control_out(
                         CMD_FIRMWARE_UPLOAD,
                         addr,
                         0,
                         &seg.data[offset..offset + take],
                     )
-                    .await?;
+                    .await
+                {
+                    upload_err = Some(err);
+                    break 'outer;
+                }
                 offset += take;
                 total_bytes += take;
             }
         }
 
-        // Release 8051 CPU from reset
-        self.transport
+        // Release 8051 CPU from reset (best-effort if an earlier write failed).
+        let release_res = self
+            .transport
             .control_out(CMD_FIRMWARE_UPLOAD, FX2_CPUCS_ADDR, 0, &[0x00])
-            .await?;
+            .await;
+
+        if let Some(err) = upload_err {
+            return Err(err);
+        }
+        release_res?;
 
         // Give firmware a brief moment to initialize endpoints
         self.transport.sleep(Duration::from_millis(25)).await;
