@@ -205,10 +205,16 @@ pub fn resolve_firmware_path(filename: &str) -> Option<PathBuf> {
             let h = PathBuf::from(home);
             dirs.push(h.join(".local/share/bus-badger/firmware"));
             dirs.push(h.join(".local/share/sigrok-firmware"));
+            #[cfg(target_os = "macos")]
+            dirs.push(h.join("Library/Application Support/bus-badger/firmware"));
         }
         dirs.push(PathBuf::from("/usr/share/sigrok-firmware"));
         dirs.push(PathBuf::from("/usr/local/share/sigrok-firmware"));
         dirs.push(PathBuf::from("/opt/homebrew/share/sigrok-firmware"));
+        #[cfg(target_os = "macos")]
+        dirs.push(PathBuf::from(
+            "/Applications/PulseView.app/Contents/share/sigrok-firmware",
+        ));
     }
 
     for dir in dirs {
@@ -232,6 +238,8 @@ impl Fx2LafwProfile {
             max_sample_rate: 24_000_000,
             supported_rates: FX2_8CH_RATES.to_vec(),
             hardware_memory_bits: None,
+            supports_continuous: true,
+            max_samples: None,
         }];
 
         if self.max_channels >= 16 {
@@ -243,6 +251,8 @@ impl Fx2LafwProfile {
                 max_sample_rate: 12_000_000,
                 supported_rates: FX2_16CH_RATES.to_vec(),
                 hardware_memory_bits: None,
+                supports_continuous: true,
+                max_samples: None,
             });
         }
 

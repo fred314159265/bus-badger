@@ -832,6 +832,7 @@ async fn sim_dslogic_plus_400mhz_quarter_mode_buffer_with_rle_and_filter() {
             pre_trigger_ratio: 0.25,
         }),
         options,
+        ..CaptureConfig::default()
     };
     let plan = DsLogicCapturePlan::build(profile, &cfg).unwrap();
     assert_eq!(plan.channel_mode.max_enabled_channels, 4);
@@ -888,7 +889,7 @@ async fn sim_dslogic_plus_400mhz_quarter_mode_buffer_with_rle_and_filter() {
     assert_eq!(mode_word & (1 << STREAM_MODE_BIT), 0, "stream bit must be clear in buffer mode");
 
     for (ch_idx, expected) in ch_words.iter().enumerate() {
-        assert_eq!(store.channel_words(ch_idx).unwrap(), expected.as_slice());
+        assert_eq!(store.channel_words(ch_idx).unwrap().as_slice(), expected.as_slice());
     }
 }
 
@@ -913,7 +914,7 @@ async fn sim_end_to_end_demo_waveform_streams_bit_identically_through_dslogic() 
 
     // 2. Pack all 8 planar channels into wire-format LA_CROSS_DATA packets.
     let ch_words: Vec<Vec<u64>> = (0..8)
-        .map(|ch| source.channel_words(ch).unwrap().to_vec())
+        .map(|ch| source.channel_words(ch).unwrap())
         .collect();
     let raw_wire = encode_cross_data(&ch_words);
     assert_eq!(raw_wire.len(), 8192); // 8192 samples * 8 ch / 8 bits = 8192 bytes
@@ -1171,6 +1172,154 @@ async fn real_hardware_live_contention_cancel_and_edge_cases() {
         assert_eq!(store.sample_count(), 200_704);
         println!("PASS long buffer timeout math: {} Sa", store.sample_count());
     }
+}
+
+#[tokio::test]
+async fn sim_continuous_mode_validation_memory_limit_and_user_cancel() {
+    use super::protocol::MAX_DSLOGIC_STREAM_SAMPLES;
+    use std::sync::atomic::AtomicBool;
+
+    let profile = lookup_profile(DS_VENDOR_ID, 0x0029).unwrap();
+
+    // 1. Continuous mode rejected in Buffer mode.
+    assert!(DsLogicCapturePlan::build(
+        profile,
+        &CaptureConfig {
+            sample_rate: 1_000_000,
+            mode: CaptureMode::Buffer,
+            continuous: true,
+            ..CaptureConfig::default()
+        }
+    )
+    .is_err());
+
+    // 2. Finite sample_count exceeding MAX_DSLOGIC_STREAM_SAMPLES rejected.
+    assert!(DsLogicCapturePlan::build(
+        profile,
+        &CaptureConfig {
+            sample_rate: 20_000_000,
+            sample_count: MAX_DSLOGIC_STREAM_SAMPLES + 1024,
+            mode: CaptureMode::Stream,
+            ..CaptureConfig::default()
+        }
+    )
+    .is_err());
+
+    // 3. Continuous mode sets FPGA sample counter to MAX_DSLOGIC_STREAM_SAMPLES.
+    let plan = DsLogicCapturePlan::build(
+        profile,
+        &CaptureConfig {
+            sample_rate: 10_000_000,
+            sample_count: 0,
+            mode: CaptureMode::Stream,
+            enabled_channels: vec![0, 1],
+            continuous: true,
+            memory_limit_bytes: Some(512),
+            ..CaptureConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(plan.continuous);
+    assert_eq!(plan.actual_samples, MAX_DSLOGIC_STREAM_SAMPLES);
+    let cnt_units = ((plan.setting.cnt_h as u64) << 16) | (plan.setting.cnt_l as u64);
+    assert_eq!(cnt_units << 4, MAX_DSLOGIC_STREAM_SAMPLES);
+
+    // 4. Memory limit stops continuous stream cleanly and preserves already-captured samples.
+    let block = vec![0xAAu8; 256]; // 256 bytes = 1024 samples x 2ch
+    let mut script = VecDeque::new();
+    script.push_back(BulkInEvent::Data(make_trigger_header(TRIG_CHECKID, 0, 0, false)));
+    script.push_back(BulkInEvent::Data(block.clone()));
+    script.push_back(BulkInEvent::Data(block.clone()));
+    script.push_back(BulkInEvent::Data(block.clone())); // triggers memory_limit_bytes=512
+    let sim = MockDsLogicTransport::new(SimState {
+        fpga_done: true,
+        bulk_in_script: script,
+        ..SimState::default()
+    });
+    let mut ctrl = DsLogicController::new(profile, sim);
+    ctrl.initialize_hardware().await.unwrap();
+    let store = ctrl.run_capture(&plan).await.unwrap();
+    assert_eq!(store.stop_reason(), Some("memory_limit"));
+    assert_eq!(store.sample_count(), 2048);
+    assert_eq!(store.used_bytes(), 512);
+
+    // 5. User cancel stops continuous stream cleanly and preserves partial samples.
+    let plan_cancel = DsLogicCapturePlan::build(
+        profile,
+        &CaptureConfig {
+            sample_rate: 1_000_000,
+            sample_count: 0,
+            mode: CaptureMode::Stream,
+            enabled_channels: vec![0, 1],
+            continuous: true,
+            ..CaptureConfig::default()
+        },
+    )
+    .unwrap();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut cancel_script = VecDeque::new();
+    cancel_script.push_back(BulkInEvent::Data(make_trigger_header(TRIG_CHECKID, 0, 0, false)));
+    cancel_script.push_back(BulkInEvent::Data(block));
+    struct CancelAfterFirstPacket {
+        inner: MockDsLogicTransport,
+        flag: Arc<AtomicBool>,
+        data_packets: usize,
+    }
+    #[async_trait]
+    impl DslTransport for CancelAfterFirstPacket {
+        async fn control_out(&self, r: u8, d: &[u8]) -> Result<()> {
+            self.inner.control_out(r, d).await
+        }
+        async fn control_in(&self, r: u8, l: u16) -> Result<Vec<u8>> {
+            self.inner.control_in(r, l).await
+        }
+        async fn bulk_out(&mut self, d: &[u8]) -> Result<()> {
+            self.inner.bulk_out(d).await
+        }
+        fn submit_bulk_in(&mut self, l: usize) {
+            self.inner.submit_bulk_in(l);
+        }
+        fn pending_bulk_in(&self) -> usize {
+            self.inner.pending_bulk_in()
+        }
+        async fn next_bulk_in(&mut self, t: Duration) -> BulkInEvent {
+            let ev = self.inner.next_bulk_in(t).await;
+            if matches!(ev, BulkInEvent::Data(_)) {
+                self.data_packets += 1;
+                // Packet #1 is header, packet #2 is first data chunk.
+                if self.data_packets >= 2 {
+                    self.flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            ev
+        }
+        fn cancel_all_bulk_in(&mut self) {
+            self.inner.cancel_all_bulk_in();
+        }
+        async fn sleep(&self, d: Duration) {
+            self.inner.sleep(d).await;
+        }
+    }
+    let sim2 = MockDsLogicTransport::new(SimState {
+        fpga_done: true,
+        bulk_in_script: cancel_script,
+        ..SimState::default()
+    });
+    let mut ctrl2 = DsLogicController::new(
+        profile,
+        CancelAfterFirstPacket {
+            inner: sim2,
+            flag: Arc::clone(&cancel_flag),
+            data_packets: 0,
+        },
+    );
+    ctrl2.initialize_hardware().await.unwrap();
+    let partial = ctrl2
+        .run_capture_with_control(&plan_cancel, None, Some(cancel_flag), None)
+        .await
+        .unwrap();
+    assert_eq!(partial.stop_reason(), Some("user_stopped"));
+    assert_eq!(partial.sample_count(), 1024);
 }
 
 

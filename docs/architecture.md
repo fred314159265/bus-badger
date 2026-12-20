@@ -6,10 +6,10 @@ Bus Badger is a modern, cross-platform (macOS + Windows + Linux) open-source log
 
 1. **Daily-Driver Polish & Speed:** Saleae Logic 2–class UI ergonomics backed by an `O(bins)` multi-resolution summary pyramid so 100M+ sample captures zoom and pan smoothly at 60–120 fps without hiding 1-sample glitches.
 2. **Blazing Rust Decoders + Instant LLM Decoders:**
-   - **Tier 1 (Native Rust):** Zero-GIL, high-throughput decoders (`uart`, `spi`, `i2c`, and more) emitting structured Saleae FrameV2-style `DecodedFrame` records.
+   - **Tier 1 (Native Rust):** Zero-GIL, high-throughput decoders (`uart`, `spi`, `i2c`, `can`, `onewire`) emitting structured Saleae FrameV2-style `DecodedFrame` records.
    - **Tier 2 (Hot-Reload JS Decoders & HLAs):** Embedded pure-Rust JavaScript runtime (`boa_engine`) executing both raw edge-level protocol decoders and stacked **High-Level Analyzers (HLAs)** in-process with zero external Python/Node installation. An LLM or engineer can inspect raw edges, write a JS decoder, load it via CLI or MCP, and see decoded frames immediately.
    - **Tier 3 (Optional Future Bridge):** Subprocess-isolated `libsigrokdecode` bridge (following the `wavecrux-sigrok-bridge` pattern) for legacy long-tail sigrok Python decoders without license or build coupling.
-3. **True Automation First:** One Rust core powers both the interactive GUI and headless automation (`bus-badger-cli` + `bus-badger-cli mcp`), with a planned local IPC bridge so MCP clients can also drive the live GUI viewport and hot-load decoders onto screen.
+3. **True Automation First:** One Rust core powers both the interactive GUI and headless automation (`bus-badger-cli` + `bus-badger-cli mcp`). The Desktop MCP Control Center receives live MCP tool-call activity from `bus-badger-cli mcp` over an NDJSON activity bridge and controls the shared live-hardware-capture safety policy (`Allow Live Hardware Capture` / `BUS_BADGER_MCP_ALLOW_LIVE_CAPTURE`); synthetic `demo` captures remain allowed when live hardware is disabled.
 4. **Seamless Multi-Driver Hardware Layer:** Hardware drivers implement a clean async `LogicDriver` / `LogicDevice` trait with self-describing `DeviceCapabilities` (channels, Buffer vs. Stream presets, rate tables, adjustable `VTH`, trigger specs, RLE), decoupling hardware quirks from the UI, CLI, and MCP layers.
 
 ## Workspace Layout
@@ -20,15 +20,16 @@ Bus Badger is a modern, cross-platform (macOS + Windows + Linux) open-source log
 ├── docs/
 │   ├── research.md             # Ecosystem & DSLogic U2Basic research dossier
 │   └── architecture.md         # This document
-├── crates/
-│   ├── core/                   # CaptureStore, SummaryPyramid, DecodedFrame, TriggerSpec, .sr / .vcd / .csv I/O
-│   ├── driver-api/             # LogicDriver & LogicDevice traits, DeviceCapabilities, DriverRegistry
-│   ├── drivers/                # Hardware & synthetic drivers (demo now; dslogic nusb in Phase 2; fx2lafw/slogic later)
-│   ├── decoders/               # Tier-1 compiled Rust decoders (uart, spi, i2c) + signal analysis stats/edges
-│   ├── script-runtime/         # Tier-2 embedded JS hot-reload decoder & HLA engine (boa_engine)
-│   ├── mcp/                    # Native JSON-RPC 2.0 MCP stdio server + session manager
-│   └── cli/                    # `bus-badger-cli` binary (devices, capture, info, edges, decode, decoders, mcp)
-└── app/                        # (Phase 3) Tauri v2 + React + TypeScript + WebGL2/Canvas2D desktop UI
+├── apps/
+│   └── desktop/                # Tauri v2 + React + TypeScript + WebGL2/Canvas2D desktop UI
+└── crates/
+    ├── core/                   # CaptureStore, SummaryPyramid, DecodedFrame, TriggerSpec, .sr / .vcd / .csv I/O
+    ├── driver-api/             # LogicDriver & LogicDevice traits, DeviceCapabilities, DriverRegistry
+    ├── drivers/                # Hardware & synthetic drivers (demo, dslogic, fx2lafw)
+    ├── decoders/               # Tier-1 compiled Rust decoders (uart, spi, i2c, can, onewire) + signal analysis stats/edges
+    ├── script-runtime/         # Tier-2 embedded JS hot-reload decoder & HLA engine (boa_engine)
+    ├── mcp/                    # Native JSON-RPC 2.0 MCP stdio server (`bus-badger-mcp`, 17 tools) + session manager
+    └── cli/                    # `bus-badger-cli` binary (devices, capture, info, edges, decoders, decode, glitches, doctor, mcp)
 ```
 
 ## Core Data Model
@@ -53,7 +54,9 @@ Every Tier-1 Rust decoder and Tier-2 JS decoder/HLA emits uniform structured fra
 
 ## Tier-2 Hot-Reload JS Decoder & HLA API (`bus-badger-script-runtime`)
 
-A Tier-2 script is a plain JavaScript snippet defining `meta` and `decode(ctx)`:
+A Tier-2 script is a plain JavaScript snippet defining `meta` and `decode(ctx)`. The enumerable `ctx` members are `sampleRate`, `sampleCount`, `options`, `channels`, `frames` (for HLAs), `edges(ch, start?, end?, max?)`, `sampleAt(ch, idx)`, `sampleMaskAt(idx)` (integer bitmask of all channels at a sample), `emit({...})`, and `log(msg)` (captured into the run's logs).
+
+Execution is sandboxed in Boa with hard safety limits: a 5,000 ms wall-clock deadline, loop-iteration, recursion (128), and stack-size (8 KiB) limits, and caps on emitted frames (25,000), log entries/lengths, frame label/type lengths, and JSON field depth/width — so a script can inspect and annotate a capture but cannot hang the host or reach the filesystem/network.
 
 ### Raw Edge-Level Protocol Decoder
 ```js
@@ -115,7 +118,7 @@ function decode(ctx) {
 ```
 
 ## Roadmap
-- **Phase 1 (Current):** Core engine, `.sr`/`.vcd`/`.csv` I/O, `DriverRegistry` + `DemoDriver`, Tier-1 Rust decoders (`uart`, `spi`, `i2c`), Tier-2 JS/HLA hot-reload runtime, `bus-badger-cli`, and headless MCP stdio server.
-- **Phase 2:** Clean-room pure-Rust `nusb` driver for DreamSourceLab DSLogic U2Basic (`0x2A0E:0x0029`, `0x0031`, `0x0035`) & DSLogic Plus (DSL v2 control packets, MIT `.bin` FPGA bitstreams, `VTH` DAC scaling, Buffer + Stream + RLE, 16-stage hardware triggers, `dsl_secuCheck()`).
-- **Phase 3:** Tauri v2 + React + TypeScript + WebGL2/Canvas2D desktop GUI with Saleae-class dark/light UX, virtualized Protocol Data Table, live JS decoder editor, and MCP live-GUI bridge.
-- **Phase 4:** macOS & Windows CI installers, expanded Tier-1 decoders (`can`, `i2s`, `onewire`, `swd`, `ws2812`), additional hardware drivers (`fx2lafw`, `sipeed-slogic`, `rp2040/rp2350`), and optional `libsigrokdecode` subprocess bridge.
+- **Phase 1 (shipped):** Core engine, `.sr`/`.vcd`/`.csv` I/O, `DriverRegistry` + `demo` driver, Tier-1 Rust decoders (`uart`, `spi`, `i2c`, `can`, `onewire`), Tier-2 JS/HLA hot-reload runtime, `bus-badger-cli` (9 subcommands), and headless MCP stdio server (`bus-badger-mcp`, 17 deterministic tools + resources + prompts).
+- **Phase 2 (shipped):** Clean-room pure-Rust `nusb` drivers for DreamSourceLab DSLogic U2Basic (`0x2A0E:0x0029`, `0x0031`, `0x0035`) & DSLogic Plus and Cypress FX2LP/`fx2lafw` analyzers (DSL v2/FX2 control packets, bundled MIT `.bin`/`.fw` firmware, `VTH` DAC scaling, Buffer + Stream + RLE, 16-stage hardware triggers).
+- **Phase 3 (shipped):** Tauri v2 + React + TypeScript + WebGL2/Canvas2D desktop GUI (`apps/desktop/`) with Saleae-class dark/light UX, virtualized Protocol Data Table, live JS decoder editor (JS Studio), and the Desktop MCP Control Center streaming live MCP activity over the NDJSON bridge.
+- **Phase 4 (future):** Expanded Tier-1 decoders (`i2s`, `swd`, `ws2812`), additional hardware drivers (`sipeed-slogic`, `rp2040/rp2350`), and optional `libsigrokdecode` subprocess bridge.

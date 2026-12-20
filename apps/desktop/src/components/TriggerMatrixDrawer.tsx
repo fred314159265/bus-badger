@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { Plus, Trash2, X } from "lucide-react";
 import type {
   ChannelConfig,
@@ -29,6 +30,19 @@ export function TriggerMatrixDrawer({
   onChange,
   onClose,
 }: TriggerMatrixDrawerProps) {
+  const drawerRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    const focusTarget =
+      drawerRef.current?.querySelector<HTMLElement>("button, input, select, [tabIndex]") ??
+      drawerRef.current;
+    focusTarget?.focus?.();
+    return () => {
+      previouslyFocused?.focus?.();
+    };
+  }, []);
+
   const activeChannels = channels.slice(0, Math.min(channels.length, 16));
 
   const cycleCell = (stageIdx: number, chIdx: number) => {
@@ -88,7 +102,13 @@ export function TriggerMatrixDrawer({
   };
 
   return (
-    <section className="trigger-matrix-drawer" aria-label="16-Stage Hardware Trigger Matrix">
+    <section
+      ref={drawerRef}
+      className="trigger-matrix-drawer"
+      role="dialog"
+      aria-label="16-Stage Hardware Trigger Matrix"
+      tabIndex={-1}
+    >
       <div className="trigger-matrix-header">
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <span style={{ fontWeight: 600, fontSize: 12 }}>
@@ -190,6 +210,7 @@ export function TriggerMatrixDrawer({
                         type="button"
                         className={`trig-cell-btn${cond !== "X" ? " active" : ""}`}
                         onClick={() => cycleCell(sIdx, ch.index)}
+                        aria-label={`Trigger ${st.id} channel D${ch.index} ${ch.name} condition ${cond}`}
                         title={`D${ch.index} (${ch.name}) in ${st.id}: click to cycle – / ↑ / ↓ / 1 / 0 / ↕`}
                       >
                         {COND_GLYPH[cond]}

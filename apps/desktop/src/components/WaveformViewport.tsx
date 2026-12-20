@@ -25,6 +25,7 @@ import {
   visibleGlitchIndexRange,
 } from "../utils/rangeIndex";
 import { computeWheelViewportAction } from "../utils/viewportWheel";
+import { resolveSignalColorForTheme } from "../utils/themeColors";
 import {
   isOverscanCacheFresh,
   planOverscanWindow,
@@ -41,6 +42,7 @@ import {
   type ChannelActivityBounds,
   type ChannelConfig,
   type DecodedFrame,
+  type GlitchPulse,
   type HoverMeasurement,
   type PulseInspection,
   type RadixFormat,
@@ -65,6 +67,7 @@ interface WaveformViewportProps {
   onCycleChannelTrigger: (chIndex: number) => void;
   onCycleAnalyzerRadix: (analyzerId: string) => void;
   onSelectFrame: (frame: DecodedFrame) => void;
+  onSelectGlitch: (glitch: GlitchPulse) => void;
   onZoomToCursors: () => void;
   onAddMarkerAtCursorA: () => void;
   onJumpToSample: (sample: number) => void;
@@ -99,9 +102,23 @@ const COND_GLYPH: Record<string, string> = {
   E: "↕",
 };
 
+const SPI_RADIX_FRAME_TYPES = new Set(["mosi_word", "miso_word", "mosi", "miso", "transfer"]);
+
 export function formatFrameByRadix(frame: DecodedFrame, radix: RadixFormat): string {
-  const val = frame.fields.value;
-  if (typeof val === "number" && (frame.frameType === "data" || frame.frameType === "byte")) {
+  const isSpi =
+    SPI_RADIX_FRAME_TYPES.has(frame.frameType) ||
+    frame.protocol.toUpperCase() === "SPI";
+  const rawVal =
+    frame.fields.value ??
+    (frame.frameType.includes("mosi") ? frame.fields.mosi : undefined) ??
+    (frame.frameType.includes("miso") ? frame.fields.miso : undefined) ??
+    frame.fields.mosi ??
+    frame.fields.miso;
+  const val = typeof rawVal === "number" ? rawVal : undefined;
+  if (
+    val !== undefined &&
+    (frame.frameType === "data" || frame.frameType === "byte" || isSpi)
+  ) {
     let formatted: string;
     if (radix === "ascii") {
       if (val >= 0x20 && val <= 0x7e) formatted = `'${String.fromCharCode(val)}'`;
@@ -165,6 +182,7 @@ export function WaveformViewport({
   onCycleChannelTrigger,
   onCycleAnalyzerRadix,
   onSelectFrame,
+  onSelectGlitch,
   onZoomToCursors,
   onAddMarkerAtCursorA,
   onJumpToSample,
@@ -207,6 +225,9 @@ export function WaveformViewport({
   const panRafRef = useRef<number | null>(null);
   const pendingPanRef = useRef<{ start: number; end: number } | null>(null);
   const dragModeRef = useRef<null | { kind: "pan"; startX: number; startSa: number; endSa: number } | { kind: "cursor"; which: "A" | "B" }>(null);
+  const drawnGlitchBadgesRef = useRef<
+    { glitch: GlitchPulse; x1: number; y1: number; x2: number; y2: number }[]
+  >([]);
   const gutterResizeRef = useRef<{ startX: number; startW: number } | null>(null);
 
   // Cache resolved CSS theme colors per theme change (avoids forced style recalc via getComputedStyle on every frame)
@@ -320,7 +341,21 @@ export function WaveformViewport({
         if (q && !c.name.toLowerCase().includes(q) && !`d${c.index}`.includes(q)) return false;
         return true;
       });
-      if (grpChannels.length === 0) continue;
+      const grpAnalyzers = analyzersByGroup.get(grp.id) ?? [];
+      const matchingAnalyzers = q
+        ? grpAnalyzers.filter(
+            (a) =>
+              a.name.toLowerCase().includes(q) ||
+              a.decoderId.toLowerCase().includes(q) ||
+              a.rowLabels.some((lbl) => lbl.toLowerCase().includes(q))
+          )
+        : grpAnalyzers;
+      if (!q) {
+        // Keep group header + decoder lanes even when all its raw wires are hidden.
+        if (grpChannels.length === 0 && grpAnalyzers.length === 0) continue;
+      } else if (grpChannels.length === 0 && matchingAnalyzers.length === 0) {
+        continue;
+      }
 
       out.push({ kind: "group", group: grp, height: grpRowH, y });
       y += grpRowH;
@@ -332,7 +367,7 @@ export function WaveformViewport({
           out.push({ kind: "channel", channel: ch, groupColor: grp.color, height: chRowH, y });
           y += chRowH;
         }
-        pushDecoderSubRows(analyzersByGroup.get(grp.id) ?? [], grp.color);
+        pushDecoderSubRows(q ? matchingAnalyzers : grpAnalyzers, grp.color);
       }
     }
 
@@ -693,7 +728,7 @@ export function WaveformViewport({
       const mx = sampleToX(m.sample);
       if (mx < -14 || mx > canvasWidth + 14) continue;
       ctx.save();
-      ctx.strokeStyle = m.color;
+      ctx.strokeStyle = resolveSignalColorForTheme(m.color, theme);
       ctx.globalAlpha = 0.45;
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -702,7 +737,7 @@ export function WaveformViewport({
       ctx.stroke();
       ctx.restore();
 
-      ctx.fillStyle = m.color;
+      ctx.fillStyle = resolveSignalColorForTheme(m.color, theme);
       ctx.beginPath();
       ctx.roundRect(mx - 11, 3, 22, 14, 2);
       ctx.fill();
@@ -715,9 +750,13 @@ export function WaveformViewport({
 
     // Cursor A & B ruler tags in top annotation lane + crisp pointer stem down to waveform
     if (tab.cursorsEnabled) {
-      const drawTag = (sample: number, label: string, color: string) => {
+      const axRaw = sampleToX(tab.cursorA.sample);
+      const bxRaw = sampleToX(tab.cursorB.sample);
+      const near = Math.abs(axRaw - bxRaw) < 16;
+      const drawTag = (sample: number, label: string, color: string, tagOffset = 0) => {
         const cx = sampleToX(sample);
         if (cx < -10 || cx > canvasWidth + 10) return;
+        const tagCx = cx + tagOffset;
         ctx.save();
         ctx.strokeStyle = color;
         ctx.globalAlpha = 0.65;
@@ -730,16 +769,17 @@ export function WaveformViewport({
 
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.roundRect(cx - 7, 3, 14, 14, 2);
+        ctx.roundRect(tagCx - 7, 3, 14, 14, 2);
         ctx.fill();
         ctx.fillStyle = "#141416";
         ctx.font = "700 9.5px 'JetBrains Mono', monospace";
         ctx.textAlign = "center";
-        ctx.fillText(label, cx, 13.5);
+        ctx.fillText(label, tagCx, 13.5);
         ctx.textAlign = "left";
       };
-      drawTag(tab.cursorA.sample, "A", curACol);
-      drawTag(tab.cursorB.sample, "B", curBCol);
+      // When A and B nearly coincide, offset their tags apart so both stay visible/clickable.
+      drawTag(tab.cursorA.sample, "A", curACol, near ? -14 : 0);
+      drawTag(tab.cursorB.sample, "B", curBCol, near ? 14 : 0);
     }
   }, [
     tab.viewport.startSample,
@@ -769,6 +809,7 @@ export function WaveformViewport({
     }
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
+    drawnGlitchBadgesRef.current = [];
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const {
@@ -909,7 +950,7 @@ export function WaveformViewport({
           if (startIdx < endIdx) {
             // Very subtle grounding tint under HIGH states (coalesced per contiguous HIGH run
             // to avoid sub-pixel overlap seams and reduce draw calls).
-            ctx.fillStyle = ch.color;
+            ctx.fillStyle = resolveSignalColorForTheme(ch.color, theme);
             ctx.globalAlpha = theme === "dark" ? 0.038 : 0.055;
             let fillRunX0: number | null = null;
             let fillRunX1 = 0;
@@ -959,7 +1000,7 @@ export function WaveformViewport({
 
             // Crisp digital square-wave path (collapses consecutive flat bins into a single
             // horizontal segment so GPU path tessellation never creates uneven thickness artifacts).
-            ctx.strokeStyle = ch.color;
+            ctx.strokeStyle = resolveSignalColorForTheme(ch.color, theme);
             ctx.lineWidth = 1.5;
             ctx.beginPath();
             let prevY = bins[startIdx].first === 1 ? yHigh : yLow;
@@ -985,7 +1026,7 @@ export function WaveformViewport({
                 if (b.edgeCount >= 4) {
                   // High-density toggling band
                   ctx.stroke();
-                  ctx.fillStyle = ch.color;
+                  ctx.fillStyle = resolveSignalColorForTheme(ch.color, theme);
                   ctx.globalAlpha = theme === "dark" ? 0.36 : 0.32;
                   ctx.fillRect(x0, yHigh, Math.max(1.2, x1 - x0), yLow - yHigh);
                   ctx.globalAlpha = 1;
@@ -1029,13 +1070,30 @@ export function WaveformViewport({
           let lastBadgeRightX = -Infinity;
           ctx.font = "600 9.5px 'JetBrains Mono', monospace";
 
+          // Reserve the focused glitch's badge interval FIRST so zoomed-out
+          // neighbor badges never overprint it (e.g. "GLITCH 1.0 µs s").
+          let focusedBadgeInterval: { x1: number; x2: number } | null = null;
+          if (activeGlitchId) {
+            for (let gi = gRange.startIdx; gi < gRange.endIdx; gi++) {
+              const g = chGlitches.items[gi];
+              if (g.id === activeGlitchId) {
+                focusedGlitch = g;
+                const fgx2 = Math.max(sampleToX(g.startSample) + 3, sampleToX(g.endSample));
+                const fText = `GLITCH ${g.widthUs.toFixed(1)} µs`;
+                const fTw = ctx.measureText(fText).width + 10;
+                const fBx = Math.min(canvasWidth - fTw - 4, Math.max(4, fgx2 + 5));
+                focusedBadgeInterval = { x1: fBx - 6, x2: fBx + fTw + 6 };
+                break;
+              }
+            }
+          }
+
           for (let gi = gRange.startIdx; gi < gRange.endIdx; gi++) {
             const g = chGlitches.items[gi];
             const gx1 = sampleToX(g.startSample);
             const gx2 = Math.max(gx1 + 3, sampleToX(g.endSample));
             if (gx2 < -20 || gx1 > canvasWidth + 20) continue;
             if (g.id === activeGlitchId) {
-              focusedGlitch = g;
               continue;
             }
 
@@ -1049,12 +1107,17 @@ export function WaveformViewport({
             }
 
             // Only draw callout badge when it won't pile on top of the previous badge
+            // or intersect the reserved focused badge interval.
             const approxBx = Math.max(4, gx2 + 5);
             if (approxBx > lastBadgeRightX + 8) {
               const badgeText = `GLITCH ${g.widthUs.toFixed(1)} µs`;
               const tw = ctx.measureText(badgeText).width + 10;
               const bx = Math.min(canvasWidth - tw - 4, approxBx);
-              if (bx > lastBadgeRightX + 6) {
+              const intersectsFocused =
+                focusedBadgeInterval !== null &&
+                bx < focusedBadgeInterval.x2 &&
+                bx + tw > focusedBadgeInterval.x1;
+              if (!intersectsFocused && bx > lastBadgeRightX + 6) {
                 const by = row.y + 3;
                 ctx.fillStyle = errCol;
                 ctx.beginPath();
@@ -1062,12 +1125,19 @@ export function WaveformViewport({
                 ctx.fill();
                 ctx.fillStyle = "#ffffff";
                 ctx.fillText(badgeText, bx + 5, by + 10.5);
+                drawnGlitchBadgesRef.current.push({
+                  glitch: g,
+                  x1: bx,
+                  y1: by,
+                  x2: bx + tw,
+                  y2: by + 15,
+                });
                 lastBadgeRightX = bx + tw;
               }
             }
           }
 
-          // Always render the focused glitch on top so stepping through glitches stays prominent
+          // Always render the focused glitch last/on top so it wins hit-tests.
           if (focusedGlitch) {
             const gx1 = sampleToX(focusedGlitch.startSample);
             const gx2 = Math.max(gx1 + 3, sampleToX(focusedGlitch.endSample));
@@ -1087,6 +1157,13 @@ export function WaveformViewport({
             ctx.fill();
             ctx.fillStyle = "#ffffff";
             ctx.fillText(badgeText, bx + 5, by + 10.5);
+            drawnGlitchBadgesRef.current.push({
+              glitch: focusedGlitch,
+              x1: bx,
+              y1: by,
+              x2: bx + tw,
+              y2: by + 15,
+            });
           }
         }
 
@@ -1099,7 +1176,7 @@ export function WaveformViewport({
           const visW = vx2 - vx1;
           if (visW > 0.5) {
             const bracketY = Math.round((yHigh + yLow) * 0.5) + 0.5;
-            const pulseCol = hoverHud.level === 1 ? ch.color : accent;
+            const pulseCol = hoverHud.level === 1 ? resolveSignalColorForTheme(ch.color, theme) : accent;
 
             ctx.save();
             ctx.fillStyle = pulseCol;
@@ -1212,7 +1289,7 @@ export function WaveformViewport({
             } else {
               if (pxCol - lastDenseNormalPx < 2) continue;
               lastDenseNormalPx = pxCol;
-              ctx.fillStyle = row.groupColor ?? accent;
+              ctx.fillStyle = row.groupColor ? resolveSignalColorForTheme(row.groupColor, theme) : accent;
               ctx.fillRect(x1, pillTop, 1.5, pillH);
             }
             continue;
@@ -1221,7 +1298,7 @@ export function WaveformViewport({
           const isSelected = f.id === selectedFrameId;
           const isDataNack = f.frameType === "data" && f.fields.ack === false;
           let fill = pillBg;
-          let stroke = row.groupColor ?? pillBorder;
+          let stroke = row.groupColor ? resolveSignalColorForTheme(row.groupColor, theme) : pillBorder;
           const textCol = textPrimary;
 
           if (isHla) {
@@ -1399,7 +1476,7 @@ export function WaveformViewport({
       if (mx < 0 || mx > canvasWidth) continue;
       const mxAligned = Math.round(mx) + 0.5;
       ctx.save();
-      ctx.strokeStyle = m.color;
+      ctx.strokeStyle = resolveSignalColorForTheme(m.color, theme);
       ctx.lineWidth = 1.2;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
@@ -1561,22 +1638,70 @@ export function WaveformViewport({
     const localX = e.clientX - rect.left;
     const localY = e.clientY - rect.top;
 
-    // Check if grabbing Cursor A or B handle (within 8px)
+    // Check if grabbing Cursor A or B handle (within 8px; nearest cursor wins
+    // so B stays grabbable when A/B are only a few pixels apart at full fit)
     if (tab.cursorsEnabled) {
       const ax = sampleToX(tab.cursorA.sample);
       const bx = sampleToX(tab.cursorB.sample);
-      if (Math.abs(localX - ax) <= 8) {
-        dragModeRef.current = { kind: "cursor", which: "A" };
-        return;
-      }
-      if (Math.abs(localX - bx) <= 8) {
-        dragModeRef.current = { kind: "cursor", which: "B" };
+      const distA = Math.abs(localX - ax);
+      const distB = Math.abs(localX - bx);
+      if (Math.min(distA, distB) <= 8) {
+        let which: "A" | "B";
+        if (distA === distB) {
+          // Exact coincidence (A == B): match the offset visual tags.
+          which = localX >= bx ? "B" : "A";
+        } else {
+          which = distA < distB ? "A" : "B";
+        }
+        dragModeRef.current = { kind: "cursor", which };
         return;
       }
     }
 
+    // Exact drawn glitch badge hit-test first (reverse order: focused/last drawn wins).
+    const badgeHit = [...drawnGlitchBadgesRef.current]
+      .reverse()
+      .find((b) => localX >= b.x1 && localX <= b.x2 && localY >= b.y1 && localY <= b.y2);
+    if (badgeHit) {
+      onSelectGlitch(badgeHit.glitch);
+      return;
+    }
+
     // Check if clicking a decoded protocol pill (including point-event badges S / Sr / P)
     const row = rows.find((r) => localY >= r.y && localY < r.y + r.height);
+
+    // Tight glitch pulse hit on its channel row (badge rects already handled above;
+    // no symmetric 90px left-side tolerance).
+    if (row && row.kind === "channel") {
+      const chGlitches = glitchIndex.byChannel.get(row.channel.index);
+      if (chGlitches && chGlitches.items.length > 0) {
+        const gRange = visibleGlitchIndexRange(
+          chGlitches.items,
+          chGlitches.maxWidth,
+          tab.viewport.startSample,
+          tab.viewport.endSample
+        );
+        let best: GlitchPulse | null = null;
+        let bestDist = Infinity;
+        for (let gi = gRange.startIdx; gi < gRange.endIdx; gi++) {
+          const g = chGlitches.items[gi];
+          const gx1 = sampleToX(g.startSample);
+          const gx2 = Math.max(gx1 + 3, sampleToX(g.endSample));
+          if (localX >= gx1 - 6 && localX <= gx2 + 6 && localY >= row.y && localY <= row.y + row.height) {
+            const dist = Math.abs(localX - gx1);
+            if (dist < bestDist) {
+              best = g;
+              bestDist = dist;
+            }
+          }
+        }
+        if (best) {
+          onSelectGlitch(best);
+          return;
+        }
+      }
+    }
+
     if (row && row.kind === "decoder") {
       const sa = xToSample(localX);
       const maxDur = analyzerMaxDurations.get(row.analyzer.id) ?? 0;
@@ -1757,6 +1882,71 @@ export function WaveformViewport({
     dragModeRef.current = null;
   };
 
+  // Track active pan/cursor drags on window so leaving the canvas mid-drag doesn't abort.
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      const drag = dragModeRef.current;
+      if (!drag) return;
+      const rect = canvasHostRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const localX = e.clientX - rect.left;
+      const localY = e.clientY - rect.top;
+      if (drag.kind === "cursor") {
+        const snapped = snapSample(xToSample(localX), localY);
+        onMoveCursor(drag.which, snapped.sample, snapped.ch, snapped.edge);
+        return;
+      }
+      const dx = e.clientX - drag.startX;
+      const span = drag.endSa - drag.startSa;
+      const deltaSa = -(dx / Math.max(1, canvasWidth)) * span;
+      let ns = drag.startSa + deltaSa;
+      let ne = drag.endSa + deltaSa;
+      if (ns < 0) {
+        ne -= ns;
+        ns = 0;
+      }
+      if (ne > tab.recordedSampleCount) {
+        ns -= ne - tab.recordedSampleCount;
+        ne = tab.recordedSampleCount;
+      }
+      onViewportChange(Math.max(0, ns), Math.min(tab.recordedSampleCount, ne), false);
+    };
+    const onUp = () => {
+      dragModeRef.current = null;
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [snapSample, xToSample, onMoveCursor, canvasWidth, tab.recordedSampleCount, onViewportChange]);
+
+  const handleRulerMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!tab.cursorsEnabled) return;
+    const rect = rulerWrapRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+    if (localY > 20) return;
+    const ax = sampleToX(tab.cursorA.sample);
+    const bx = sampleToX(tab.cursorB.sample);
+    const near = Math.abs(ax - bx) < 16;
+    const tagAx = near ? Math.round(ax) - 14 : ax;
+    const tagBx = near ? Math.round(bx) + 14 : bx;
+    const distA = Math.abs(localX - tagAx);
+    const distB = Math.abs(localX - tagBx);
+    if (Math.min(distA, distB) <= 8) {
+      let which: "A" | "B";
+      if (distA === distB) {
+        which = localX >= bx ? "B" : "A";
+      } else {
+        which = distA < distB ? "A" : "B";
+      }
+      dragModeRef.current = { kind: "cursor", which };
+    }
+  };
+
   const handleJumpToActivity = useCallback(
     (btn: ActivityJumpButtonSpec) => {
       hoverReqSeqRef.current++;
@@ -1799,7 +1989,7 @@ export function WaveformViewport({
           rowY: row.y,
           rowHeight: row.height,
           channelName: row.channel.name,
-          channelColor: row.channel.color,
+          channelColor: resolveSignalColorForTheme(row.channel.color, theme),
         });
       }
     }
@@ -1811,6 +2001,7 @@ export function WaveformViewport({
     tab.viewport.endSample,
     canvasWidth,
     hoveredChannel,
+    theme,
   ]);
 
   // Cursor span pill coordinates & off-screen directional chips
@@ -1834,7 +2025,7 @@ export function WaveformViewport({
             T = {formatTimeUs(tab.triggerSample, tab.recordedSampleRate, 0)}
           </span>
         </div>
-        <div ref={rulerWrapRef} className="ruler-canvas-wrap">
+        <div ref={rulerWrapRef} className="ruler-canvas-wrap" onMouseDown={handleRulerMouseDown}>
           <div style={{ position: "relative", width: canvasWidth, height: "100%" }}>
             <canvas
               ref={rulerCanvasRef}
@@ -1842,7 +2033,7 @@ export function WaveformViewport({
             />
 
             {/* Floating Cursor A–B Measurement Span Pill */}
-            {tab.cursorsEnabled && deltaSamples > 0 && !(aOffLeft && bOffLeft) && !(aOffRight && bOffRight) && (
+            {tab.cursorsEnabled && !(aOffLeft && bOffLeft) && !(aOffRight && bOffRight) && (
               <div className="cursor-span-pill" style={{ left: spanMidX }}>
                 <span style={{ color: "var(--cursor-a)", fontWeight: 700 }}>A↔B</span>
                 <span>Δt: {formatDuration(deltaSamples, tab.recordedSampleRate)}</span>
@@ -1863,6 +2054,7 @@ export function WaveformViewport({
                   type="button"
                   className="span-mini-action"
                   onClick={onAddMarkerAtCursorA}
+                  aria-label="Add marker at Cursor A"
                   title="Drop persistent marker at Cursor A"
                 >
                   +M
@@ -1921,9 +2113,19 @@ export function WaveformViewport({
         <div className="channel-gutter" style={{ width: gutterWidth, height: totalHeight }}>
           {rows.map((row) => {
             if (row.kind === "group") {
-              const gCount = tab.channels.filter(
+              const totalVis = tab.channels.filter(
                 (c) => c.groupId === row.group.id && c.visible
               ).length;
+              const qFilter = channelFilter.trim().toLowerCase();
+              const shownCount = qFilter
+                ? tab.channels.filter(
+                    (c) =>
+                      c.groupId === row.group.id &&
+                      c.visible &&
+                      (c.name.toLowerCase().includes(qFilter) || `d${c.index}`.includes(qFilter))
+                  ).length
+                : totalVis;
+              const gCount = shownCount;
               return (
                 <div
                   key={row.group.id}
@@ -1939,13 +2141,13 @@ export function WaveformViewport({
                         width: 7,
                         height: 7,
                         borderRadius: 2,
-                        background: row.group.color,
+                        background: resolveSignalColorForTheme(row.group.color, theme),
                       }}
                     />
                     <span>{row.group.name}</span>
                   </span>
                   <span className="mono" style={{ fontSize: 10, color: "var(--text-muted)" }}>
-                    {gCount}ch
+                    {channelFilter.trim() ? `${shownCount}/${totalVis}ch` : `${gCount}ch`}
                   </span>
                 </div>
               );
@@ -1964,12 +2166,12 @@ export function WaveformViewport({
                   style={{ height: row.height }}
                 >
                   {row.groupColor && (
-                    <span className="bus-bracket" style={{ background: row.groupColor }} />
+                    <span className="bus-bracket" style={{ background: resolveSignalColorForTheme(row.groupColor, theme) }} />
                   )}
                   <button
                     type="button"
                     className="ch-swatch"
-                    style={{ background: ch.color }}
+                    style={{ background: resolveSignalColorForTheme(ch.color, theme) }}
                     onClick={() => onCycleChannelColor(ch.index)}
                     title={`Cycle D${ch.index} trace color`}
                     aria-label={`Cycle D${ch.index} trace color`}
@@ -2027,6 +2229,7 @@ export function WaveformViewport({
                       type="button"
                       className={`ch-trig-slot${trigBadge ? " active" : ""}`}
                       onClick={() => onCycleChannelTrigger(ch.index)}
+                      aria-label={`Cycle stage 1 hardware trigger on D${ch.index} ${ch.name}`}
                       title={`Click to cycle Stage 1 hardware trigger on D${ch.index} (${ch.name})`}
                     >
                       {trigBadge ?? "–"}
@@ -2064,14 +2267,17 @@ export function WaveformViewport({
                 >
                   {row.label}
                 </span>
-                <button
-                  type="button"
-                  className="radix-mini-btn"
-                  onClick={() => onCycleAnalyzerRadix(row.analyzer.id)}
-                  title="Cycle display radix (HEX / ASC / DEC / BIN)"
-                >
-                  {RADIX_LABEL[row.analyzer.radix]}
-                </button>
+                {row.analyzer.kind === "native" && (
+                  <button
+                    type="button"
+                    className="radix-mini-btn"
+                    onClick={() => onCycleAnalyzerRadix(row.analyzer.id)}
+                    aria-label={`Cycle display radix for ${row.label}`}
+                    title="Cycle display radix (HEX / ASC / DEC / BIN)"
+                  >
+                    {RADIX_LABEL[row.analyzer.radix]}
+                  </button>
+                )}
               </div>
             );
           })}
@@ -2095,7 +2301,7 @@ export function WaveformViewport({
           onMouseMove={handleCanvasMouseMove}
           onMouseUp={handleCanvasMouseUp}
           onMouseLeave={() => {
-            dragModeRef.current = null;
+            if (dragModeRef.current) return;
             hoverReqSeqRef.current++;
             setHoveredChannel(null);
             setHoverHud(null);

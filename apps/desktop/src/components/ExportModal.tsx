@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Camera, Check, Copy, Download, FileCode2, FileSpreadsheet, FileText, Waves, X } from "lucide-react";
 import { isTauriRuntime, pickSavePath, writeTextFile } from "../backend/api";
 import {
@@ -62,6 +62,42 @@ export function ExportModal({
   const [range, setRange] = useState<"viewport" | "cursor_ab">("viewport");
   const [lightSnapshot, setLightSnapshot] = useState(true);
   const [copied, setCopied] = useState(false);
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  // Move focus into the modal on open, trap Tab inside it, restore focus on close.
+  useEffect(() => {
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    const panel = panelRef.current;
+    const focusableSelector =
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabIndex]:not([tabIndex="-1"])';
+    const focusables = () =>
+      panel
+        ? Array.from(panel.querySelectorAll<HTMLElement>(focusableSelector)).filter(
+            (el) => el.offsetParent !== null || el === document.activeElement
+          )
+        : [];
+    const initial = panel?.querySelector<HTMLElement>("[data-autofocus]") ?? focusables()[0];
+    initial?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Tab") return;
+      const items = focusables();
+      if (items.length === 0) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown, true);
+      previouslyFocused?.focus?.();
+    };
+  }, []);
 
   const exportPng = () => {
     const src = canvasRef.current;
@@ -69,15 +105,49 @@ export function ExportModal({
       onNotify("Waveform canvas is not ready yet");
       return;
     }
+    const dpr = window.devicePixelRatio || 1;
     const headerH = 54;
     const footerH = 28;
+
+    // Cursor A–B range: crop strictly to the A–B slice of the current viewport.
+    let crop: { srcX0: number; srcX1: number; cropW: number; outWidth: number } | null = null;
+    if (range === "cursor_ab") {
+      const lo = Math.min(tab.cursorA.sample, tab.cursorB.sample);
+      const hi = Math.max(tab.cursorA.sample, tab.cursorB.sample);
+      if (hi <= lo) {
+        onNotify("Cursors A and B are at the same sample — move one cursor to export an A–B range");
+        return;
+      }
+      const vpStart = tab.viewport.startSample;
+      const vpEnd = tab.viewport.endSample;
+      if (lo < vpStart || hi > vpEnd) {
+        onNotify("Cursor A–B range extends outside the current viewport — click Zoom A–B first");
+        return;
+      }
+      const spanSamples = Math.max(1, vpEnd - vpStart);
+      const srcXFor = (sample: number) =>
+        Math.round(((sample - vpStart) / spanSamples) * src.width);
+      const srcX0 = Math.max(0, Math.min(src.width, srcXFor(lo)));
+      const srcX1 = Math.max(0, Math.min(src.width, srcXFor(hi)));
+      if (srcX1 - srcX0 < 4) {
+        onNotify("Cursor A–B range is outside the current viewport — click Zoom A–B first");
+        return;
+      }
+      const cropW = srcX1 - srcX0;
+      crop = {
+        srcX0,
+        srcX1,
+        cropW,
+        outWidth: Math.max(Math.round(520 * dpr), Math.round(cropW + 28 * dpr)),
+      };
+    }
+
     const out = document.createElement("canvas");
-    out.width = src.width;
-    out.height = src.height + headerH * (window.devicePixelRatio || 1) + footerH * (window.devicePixelRatio || 1);
+    out.width = crop ? crop.outWidth : src.width;
+    out.height = src.height + headerH * dpr + footerH * dpr;
     const ctx = out.getContext("2d");
     if (!ctx) return;
 
-    const dpr = window.devicePixelRatio || 1;
     const w = out.width / dpr;
     const h = out.height / dpr;
 
@@ -101,7 +171,21 @@ export function ExportModal({
       40
     );
 
-    ctx.drawImage(src, 0, headerH, w, src.height / dpr);
+    if (crop) {
+      ctx.drawImage(
+        src,
+        crop.srcX0,
+        0,
+        crop.cropW,
+        src.height,
+        Math.round((w - crop.cropW / dpr) / 2),
+        headerH,
+        crop.cropW / dpr,
+        src.height / dpr
+      );
+    } else {
+      ctx.drawImage(src, 0, headerH, w, src.height / dpr);
+    }
 
     // Footer provenance
     ctx.fillStyle = "#64748b";
@@ -148,16 +232,25 @@ export function ExportModal({
     try {
       await navigator.clipboard.writeText(cliCommand);
     } catch {
-      // ignore
+      onNotify("Clipboard write failed — copy the CLI command manually");
+      return;
     }
     setCopied(true);
-    onNotify("Copied bus-badger CLI command");
+    onNotify(`Copied CLI: ${cliCommand}`);
     setTimeout(() => setCopied(false), 1800);
   };
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Export and Share">
-      <div className="modal-panel">
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Export and Share"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="modal-panel" ref={panelRef} tabIndex={-1}>
         <div className="inspector-header">
           <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             <Camera size={14} style={{ color: "var(--accent)" }} /> Export & Share Capture
@@ -167,6 +260,7 @@ export function ExportModal({
             className="btn-icon ghost"
             onClick={onClose}
             aria-label="Close export modal"
+            data-autofocus
           >
             <X size={14} />
           </button>
@@ -239,6 +333,19 @@ export function ExportModal({
             <pre className="frame-detail-pre" style={{ marginTop: 6 }}>
               {cliCommand}
             </pre>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "flex-end",
+              padding: "10px 14px",
+              borderTop: "1px solid var(--border-subtle)",
+            }}
+          >
+            <button type="button" className="btn-chip" onClick={onClose}>
+              Close
+            </button>
           </div>
         </div>
       </div>

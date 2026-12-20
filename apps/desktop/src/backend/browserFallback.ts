@@ -988,6 +988,18 @@ export function runSyntheticScriptDecoder(params: {
       }) => {
         const s = Number(item.start ?? item.start_sample ?? 0);
         const e = Number(item.end ?? item.end_sample ?? s + 1);
+        if (!Number.isFinite(s) || !Number.isFinite(e) || s < 0 || e < s) {
+          throw new Error(
+            `ctx.emit() requires finite start/end samples with 0 <= start <= end (got start=${item.start ?? item.start_sample}, end=${item.end ?? item.end_sample})`
+          );
+        }
+        try {
+          JSON.stringify(item.fields ?? {});
+        } catch {
+          throw new Error(
+            "ctx.emit() fields must be JSON-serializable (no circular references or BigInt)"
+          );
+        }
         emitted.push({
           id: `${params.analyzerId}-js-${frameIdx++}`,
           analyzerId: params.analyzerId,

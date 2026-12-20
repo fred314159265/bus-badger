@@ -1,20 +1,29 @@
 use bus_badger_core::{
-    export_csv, export_vcd, load_sr, save_sr, CaptureStore, ChannelStats, DecodedFrame, Edge,
-    GlitchMode, GlitchPulse, SummaryBin,
+    export_csv, export_vcd, load_sr_with_session, save_sr_with_session, CaptureStore, ChannelStats,
+    DecodedFrame, Edge, FrameSeverity, GlitchMode, GlitchPulse, PulseMeasurement, SummaryBin,
 };
 use bus_badger_decoders::{DecodeRequest, DecoderMeta, DecoderRegistry};
 use bus_badger_driver_api::{CaptureConfig, DeviceInfo, DriverRegistry, DriverSummary};
-use bus_badger_script_runtime::{ScriptDecoder, ScriptDecoderKind, ScriptDecoderMeta};
+use bus_badger_script_runtime::{
+    ScriptDecoder, ScriptDecoderKind, ScriptDecoderMeta, ScriptDiagnostic,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::BTreeMap;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use thiserror::Error;
+
+pub const DEFAULT_CAPTURE_SLOT: &str = "default";
 
 #[derive(Debug, Error)]
 pub enum SessionError {
     #[error("no active capture loaded; run `capture` or `load_capture` first")]
     NoActiveCapture,
+
+    #[error("capture slot '{0}' not found")]
+    SlotNotFound(String),
 
     #[error("decoder '{0}' not found in native Rust or loaded script decoders")]
     DecoderNotFound(String),
@@ -31,46 +40,356 @@ pub enum SessionError {
     #[error("script error: {0}")]
     Script(#[from] bus_badger_script_runtime::ScriptError),
 
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 }
 
+impl SessionError {
+    /// Format a rich error string, including structured diagnostics and captured `ctx.log()`
+    /// lines when a Tier-2 JS script fails at compile or run time.
+    pub fn to_mcp_error_string(&self) -> String {
+        match self {
+            SessionError::Script(err) => {
+                let diag: ScriptDiagnostic = err.diagnostic();
+                let logs = err.logs();
+                let mut payload = json!({
+                    "error": err.to_string(),
+                    "diagnostic": diag,
+                });
+                if !logs.is_empty() {
+                    payload["logs"] = json!(logs);
+                }
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| self.to_string())
+            }
+            other => other.to_string(),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, SessionError>;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionMarker {
+    pub id: String,
+    pub label: String,
+    pub sample: u64,
+    pub time_us: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelActivitySummary {
+    pub channel: usize,
+    pub first_edge_sample: Option<u64>,
+    pub last_edge_sample: Option<u64>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureSummary {
+    #[serde(default = "default_slot_name")]
+    pub slot: String,
     pub sample_rate: u64,
     pub sample_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_sample: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
     pub duration_seconds: f64,
+    #[serde(default)]
+    pub duration_us: f64,
     pub num_channels: usize,
+    #[serde(default)]
+    pub memory_bytes: u64,
+    #[serde(default)]
+    pub disk_bytes: u64,
+    #[serde(default)]
+    pub compression_ratio: f32,
     pub channels: Vec<ChannelStats>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channel_activity: Vec<ChannelActivitySummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<SessionMarker>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+fn default_slot_name() -> String {
+    DEFAULT_CAPTURE_SLOT.to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureSlotInfo {
+    pub slot: String,
+    pub active: bool,
+    pub source: String,
+    pub sample_rate: u64,
+    pub sample_count: u64,
+    pub num_channels: usize,
+    pub duration_us: f64,
+    pub marker_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimedEdge {
+    pub sample: u64,
+    pub time_us: f64,
+    pub level: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgePageResult {
+    pub channel: usize,
+    pub channel_name: String,
+    pub sample_rate: u64,
+    pub start_sample: u64,
+    pub end_sample: u64,
+    pub initial_level: u8,
+    pub total_in_range: usize,
+    pub offset: usize,
+    pub count: usize,
+    pub truncated: bool,
+    pub edges: Vec<TimedEdge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimedGlitchPulse {
+    pub channel: usize,
+    pub channel_name: String,
+    pub start_sample: u64,
+    pub end_sample: u64,
+    pub start_us: f64,
+    pub width_samples: u64,
+    pub width_us: f64,
+    pub level: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlitchPageResult {
+    pub start_sample: u64,
+    pub end_sample: u64,
+    pub total_matches: usize,
+    pub offset: usize,
+    pub count: usize,
+    pub truncated: bool,
+    pub per_channel_counts: BTreeMap<usize, usize>,
+    pub glitches: Vec<TimedGlitchPulse>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DecodeQuery {
+    pub decoder_id: String,
+    pub channels: BTreeMap<String, usize>,
+    pub options: BTreeMap<String, Value>,
+    pub input_decoder: Option<String>,
+    pub input_channels: Option<BTreeMap<String, usize>>,
+    pub input_options: Option<BTreeMap<String, Value>>,
+    pub start_sample: Option<u64>,
+    pub end_sample: Option<u64>,
+    pub frame_type: Option<String>,
+    pub severities: Option<Vec<FrameSeverity>>,
+    pub query: Option<String>,
+    pub offset: usize,
+    pub limit: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecodeRunResult {
     pub decoder_id: String,
+    #[serde(default)]
+    pub sample_rate: u64,
     pub total_frames: usize,
     pub returned_frames: usize,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub frame_type_counts: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub severity_counts: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uart_text: Option<String>,
     pub frames: Vec<DecodedFrame>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeDecoderInfo {
+    #[serde(flatten)]
+    pub meta: DecoderMeta,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emitted_frame_types: Vec<String>,
+}
+
+impl std::ops::Deref for NativeDecoderInfo {
+    type Target = DecoderMeta;
+
+    fn deref(&self) -> &Self::Target {
+        &self.meta
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AllDecodersInfo {
-    pub native_rust: Vec<DecoderMeta>,
+    pub native_rust: Vec<NativeDecoderInfo>,
     pub script_js: Vec<ScriptDecoderMeta>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BusChange {
+    pub channel: usize,
+    pub name: String,
+    pub level: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BusTransitionEvent {
+    pub sample: u64,
+    pub time_us: f64,
+    pub bus_value: u64,
+    pub bus_hex: String,
+    pub changes: Vec<BusChange>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BusInspectionResult {
+    pub sample_rate: u64,
+    pub start_sample: u64,
+    pub end_sample: u64,
+    pub channels: Vec<BusChannelRef>,
+    pub initial_bus_value: u64,
+    pub initial_bus_hex: String,
+    pub initial_levels: BTreeMap<usize, u8>,
+    pub total_events: usize,
+    pub count: usize,
+    pub truncated: bool,
+    pub events: Vec<BusTransitionEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ascii_diagram: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BusChannelRef {
+    pub channel: usize,
+    pub name: String,
+}
+
+struct CaptureSlot {
+    store: CaptureStore,
+    session_json: Option<String>,
+    markers: Vec<SessionMarker>,
+    source: String,
+    next_marker_seq: u64,
+}
+
+impl CaptureSlot {
+    fn new(store: CaptureStore, source: String, session_json: Option<String>) -> Self {
+        let markers = session_json
+            .as_deref()
+            .map(|raw| extract_markers_from_session_json(raw, store.sample_rate()))
+            .unwrap_or_default();
+        let next_marker_seq = (markers.len() as u64) + 1;
+        Self {
+            store,
+            session_json,
+            markers,
+            source,
+            next_marker_seq,
+        }
+    }
+
+    fn merged_session_json(&self) -> Option<String> {
+        if self.session_json.is_none() && self.markers.is_empty() {
+            return None;
+        }
+        let mut root = self
+            .session_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({ "version": 1 }));
+
+        if let Some(obj) = root.as_object_mut() {
+            if !self.markers.is_empty() {
+                obj.insert(
+                    "markers".into(),
+                    serde_json::to_value(&self.markers).unwrap_or_else(|_| json!([])),
+                );
+            }
+        }
+        serde_json::to_string_pretty(&root).ok()
+    }
+}
+
+fn extract_markers_from_session_json(raw: &str, sample_rate: u64) -> Vec<SessionMarker> {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("markers").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let us_per_sample = if sample_rate > 0 {
+        1_000_000.0 / sample_rate as f64
+    } else {
+        0.0
+    };
+    arr.iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            let sample = m.get("sample").and_then(Value::as_u64)?;
+            let id = m
+                .get("id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("M{}", i + 1));
+            let label = m
+                .get("label")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| id.clone());
+            let color = m.get("color").and_then(Value::as_str).map(ToOwned::to_owned);
+            let note = m.get("note").and_then(Value::as_str).map(ToOwned::to_owned);
+            Some(SessionMarker {
+                id,
+                label,
+                sample,
+                time_us: sample as f64 * us_per_sample,
+                color,
+                note,
+            })
+        })
+        .collect()
+}
+
+pub fn emitted_frame_types_for_native(id: &str) -> Vec<String> {
+    match id {
+        "uart" => vec!["data", "framing_error", "parity_error"],
+        "spi" => vec!["byte", "transaction"],
+        "i2c" => vec!["start", "repeated_start", "address", "data", "stop"],
+        "can" => vec!["frame", "error"],
+        "onewire" => vec!["reset", "rom_command", "byte"],
+        _ => Vec::new(),
+    }
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect()
+}
+
 /// Shared stateful engine backing the headless MCP server, CLI pipelines,
-/// and (in Phase 3) the live Tauri desktop UI.
+/// and live desktop automation workflows.
 pub struct SessionEngine {
     drivers: DriverRegistry,
     decoders: DecoderRegistry,
     script_decoders: BTreeMap<String, ScriptDecoder>,
-    active_capture: Option<CaptureStore>,
+    captures: BTreeMap<String, CaptureSlot>,
+    active_slot: Option<String>,
 }
 
 impl SessionEngine {
@@ -79,7 +398,8 @@ impl SessionEngine {
             drivers,
             decoders,
             script_decoders: BTreeMap::new(),
-            active_capture: None,
+            captures: BTreeMap::new(),
+            active_slot: None,
         }
     }
 
@@ -88,6 +408,34 @@ impl SessionEngine {
             bus_badger_drivers::default_registry(),
             bus_badger_decoders::default_registry(),
         )
+    }
+
+    fn active_slot_ref(&self) -> Result<(&str, &CaptureSlot)> {
+        let name = self
+            .active_slot
+            .as_deref()
+            .ok_or(SessionError::NoActiveCapture)?;
+        let slot = self
+            .captures
+            .get(name)
+            .ok_or(SessionError::NoActiveCapture)?;
+        Ok((name, slot))
+    }
+
+    fn active_slot_mut(&mut self) -> Result<(String, &mut CaptureSlot)> {
+        let name = self
+            .active_slot
+            .clone()
+            .ok_or(SessionError::NoActiveCapture)?;
+        let slot = self
+            .captures
+            .get_mut(&name)
+            .ok_or(SessionError::NoActiveCapture)?;
+        Ok((name, slot))
+    }
+
+    pub fn active_slot_name(&self) -> Option<&str> {
+        self.active_slot.as_deref()
     }
 
     pub fn list_drivers(&self) -> Vec<DriverSummary> {
@@ -103,28 +451,120 @@ impl SessionEngine {
         device_selector: &str,
         config: &CaptureConfig,
     ) -> Result<CaptureSummary> {
+        self.capture_into_slot(DEFAULT_CAPTURE_SLOT, device_selector, config)
+            .await
+    }
+
+    pub async fn capture_into_slot(
+        &mut self,
+        slot_name: &str,
+        device_selector: &str,
+        config: &CaptureConfig,
+    ) -> Result<CaptureSummary> {
+        let slot_key = normalize_slot_name(slot_name)?;
         let mut dev = self.drivers.open_device(device_selector).await?;
+        let dev_info = dev.info().clone();
+
+        // Collect honest warnings for features the selected device cannot honor.
+        let mut warnings = Vec::new();
+        if config.trigger.is_some() && !dev_info.capabilities.triggers.hardware_triggers {
+            warnings.push(format!(
+                "Device '{}' does not support hardware triggers; trigger specification was ignored.",
+                dev_info.id
+            ));
+        }
+        if !config.enabled_channels.is_empty() && dev_info.driver_id == "demo" {
+            warnings.push(format!(
+                "Device '{}' always captures all {} synthetic channels; `enabled_channels` was ignored.",
+                dev_info.id, dev_info.capabilities.max_channels
+            ));
+        }
+        if config.voltage_threshold.is_some() && dev_info.capabilities.voltage_threshold.is_none() {
+            warnings.push(format!(
+                "Device '{}' does not have an adjustable logic threshold; `voltage_threshold` was ignored.",
+                dev_info.id
+            ));
+        }
+        if config.rle_compression && !dev_info.capabilities.supports_rle {
+            warnings.push(format!(
+                "Device '{}' does not support hardware RLE compression; `rle_compression` was ignored.",
+                dev_info.id
+            ));
+        }
+
         let store = dev.capture(config).await?;
-        self.active_capture = Some(store);
+        self.captures.insert(
+            slot_key.clone(),
+            CaptureSlot::new(store, format!("device:{}", dev_info.id), None),
+        );
+        self.active_slot = Some(slot_key);
+        let mut summary = self.capture_summary()?;
+        summary.warnings = warnings;
+        Ok(summary)
+    }
+
+    pub async fn capture_cancellable(
+        &mut self,
+        device_selector: &str,
+        config: &CaptureConfig,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<CaptureSummary> {
+        let mut dev = self.drivers.open_device(device_selector).await?;
+        let dev_id = dev.info().id.clone();
+        let store = dev.capture_streaming(config, None, cancel, None).await?;
+        self.captures.insert(
+            DEFAULT_CAPTURE_SLOT.to_string(),
+            CaptureSlot::new(store, format!("device:{dev_id}"), None),
+        );
+        self.active_slot = Some(DEFAULT_CAPTURE_SLOT.to_string());
         self.capture_summary()
     }
 
     pub fn load_sr_file(&mut self, path: impl AsRef<Path>) -> Result<CaptureSummary> {
-        let mut store = load_sr(path)?;
+        self.load_sr_into_slot(DEFAULT_CAPTURE_SLOT, path)
+    }
+
+    pub fn load_sr_into_slot(
+        &mut self,
+        slot_name: &str,
+        path: impl AsRef<Path>,
+    ) -> Result<CaptureSummary> {
+        let slot_key = normalize_slot_name(slot_name)?;
+        let path_ref = path.as_ref();
+
+        // Give a clear format error instead of leaking a raw ZIP EOCD error for .vcd/.csv.
+        if let Some(ext) = path_ref.extension().and_then(|e| e.to_str()) {
+            let lower = ext.to_ascii_lowercase();
+            if matches!(lower.as_str(), "vcd" | "csv" | "json") {
+                return Err(SessionError::InvalidRequest(format!(
+                    "unsupported capture format '.{lower}': `load_capture` currently supports sigrok `.sr` archives (use `save_capture` for `.vcd`/`.csv` export)"
+                )));
+            }
+        }
+
+        let (mut store, sidecar) = load_sr_with_session(path_ref)?;
         store.build_pyramids();
-        self.active_capture = Some(store);
+        self.captures.insert(
+            slot_key.clone(),
+            CaptureSlot::new(
+                store,
+                format!("file:{}", path_ref.display()),
+                sidecar,
+            ),
+        );
+        self.active_slot = Some(slot_key);
         self.capture_summary()
     }
 
     pub fn save_active(&self, path: impl AsRef<Path>, format: &str) -> Result<()> {
-        let store = self
-            .active_capture
-            .as_ref()
-            .ok_or(SessionError::NoActiveCapture)?;
+        let (_, slot) = self.active_slot_ref()?;
         match format.to_ascii_lowercase().as_str() {
-            "sr" | "sigrok" => save_sr(store, path)?,
-            "vcd" => export_vcd(store, path)?,
-            "csv" => export_csv(store, path)?,
+            "sr" | "sigrok" => {
+                let sidecar = slot.merged_session_json();
+                save_sr_with_session(&slot.store, path, sidecar.as_deref())?;
+            }
+            "vcd" => export_vcd(&slot.store, path)?,
+            "csv" => export_csv(&slot.store, path)?,
             other => {
                 return Err(SessionError::InvalidRequest(format!(
                     "unsupported export format '{other}' (expected sr, vcd, or csv)"
@@ -135,21 +575,40 @@ impl SessionEngine {
     }
 
     pub fn capture_summary(&self) -> Result<CaptureSummary> {
-        let store = self
-            .active_capture
-            .as_ref()
-            .ok_or(SessionError::NoActiveCapture)?;
+        let (slot_name, slot) = self.active_slot_ref()?;
+        let store = &slot.store;
         let mut stats = Vec::with_capacity(store.num_channels());
         for ch in 0..store.num_channels() {
             stats.push(store.channel_stats(ch)?);
         }
+        let activity = store
+            .channel_viewport_activity(&[], 0, store.sample_count())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| ChannelActivitySummary {
+                channel: a.channel,
+                first_edge_sample: a.first_visible_edge,
+                last_edge_sample: a.last_visible_edge,
+            })
+            .collect();
+        let storage = store.storage_stats();
+        let duration_seconds = store.duration_seconds();
         Ok(CaptureSummary {
+            slot: slot_name.to_string(),
             sample_rate: store.sample_rate(),
             sample_count: store.sample_count(),
             trigger_sample: store.trigger_sample(),
-            duration_seconds: store.duration_seconds(),
+            stop_reason: store.stop_reason().map(ToOwned::to_owned),
+            duration_seconds,
+            duration_us: duration_seconds * 1_000_000.0,
             num_channels: store.num_channels(),
+            memory_bytes: storage.ram_bytes,
+            disk_bytes: storage.disk_bytes,
+            compression_ratio: storage.compression_ratio,
             channels: stats,
+            channel_activity: activity,
+            markers: slot.markers.clone(),
+            warnings: Vec::new(),
         })
     }
 
@@ -160,12 +619,58 @@ impl SessionEngine {
         end_sample: Option<u64>,
         limit: usize,
     ) -> Result<Vec<Edge>> {
-        let store = self
-            .active_capture
-            .as_ref()
-            .ok_or(SessionError::NoActiveCapture)?;
-        let end = end_sample.unwrap_or_else(|| store.sample_count());
-        Ok(store.edges_in_range(channel, start_sample, end, Some(limit))?)
+        let (_, slot) = self.active_slot_ref()?;
+        let end = end_sample.unwrap_or_else(|| slot.store.sample_count());
+        Ok(slot.store.edges_in_range(channel, start_sample, end, Some(limit))?)
+    }
+
+    pub fn inspect_edges_paged(
+        &self,
+        channel: usize,
+        start_sample: u64,
+        end_sample: Option<u64>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<EdgePageResult> {
+        let (_, slot) = self.active_slot_ref()?;
+        let store = &slot.store;
+        let info = store.channel_info(channel)?;
+        let s_end = end_sample
+            .unwrap_or_else(|| store.sample_count())
+            .min(store.sample_count());
+        let initial_level = if store.sample_count() > 0 && start_sample < store.sample_count() {
+            store.sample_at(channel, start_sample)?
+        } else {
+            0
+        };
+        let all_edges = store.edges_in_range(channel, start_sample, s_end, None)?;
+        let total_in_range = all_edges.len();
+        let us_per_sample = 1_000_000.0 / store.sample_rate() as f64;
+        let page: Vec<TimedEdge> = all_edges
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|e| TimedEdge {
+                sample: e.sample,
+                time_us: e.sample as f64 * us_per_sample,
+                level: e.level,
+            })
+            .collect();
+        let count = page.len();
+        let truncated = offset.saturating_add(count) < total_in_range;
+        Ok(EdgePageResult {
+            channel,
+            channel_name: info.name.clone(),
+            sample_rate: store.sample_rate(),
+            start_sample,
+            end_sample: s_end,
+            initial_level,
+            total_in_range,
+            offset,
+            count,
+            truncated,
+            edges: page,
+        })
     }
 
     pub fn query_bins(
@@ -175,20 +680,19 @@ impl SessionEngine {
         end_sample: Option<u64>,
         num_bins: usize,
     ) -> Result<Vec<SummaryBin>> {
-        let store = self
-            .active_capture
-            .as_mut()
-            .ok_or(SessionError::NoActiveCapture)?;
-        let end = end_sample.unwrap_or_else(|| store.sample_count());
-        Ok(store.query_bins(channel, start_sample, end, num_bins)?)
+        let (_, slot) = self.active_slot_mut()?;
+        let end = end_sample.unwrap_or_else(|| slot.store.sample_count());
+        Ok(slot.store.query_bins(channel, start_sample, end, num_bins)?)
     }
 
     pub fn active_sample_rate(&self) -> Result<u64> {
-        let store = self
-            .active_capture
-            .as_ref()
-            .ok_or(SessionError::NoActiveCapture)?;
-        Ok(store.sample_rate())
+        let (_, slot) = self.active_slot_ref()?;
+        Ok(slot.store.sample_rate())
+    }
+
+    pub fn active_sample_count(&self) -> Result<u64> {
+        let (_, slot) = self.active_slot_ref()?;
+        Ok(slot.store.sample_count())
     }
 
     pub fn find_glitches(
@@ -197,16 +701,290 @@ impl SessionEngine {
         mode: GlitchMode,
         max_results: usize,
     ) -> Result<Vec<GlitchPulse>> {
-        let store = self
-            .active_capture
-            .as_ref()
-            .ok_or(SessionError::NoActiveCapture)?;
-        Ok(store.find_glitches(channels, mode, max_results)?)
+        let (_, slot) = self.active_slot_ref()?;
+        Ok(slot.store.find_glitches(channels, mode, max_results)?)
+    }
+
+    pub fn find_glitches_paged(
+        &self,
+        channels: &[usize],
+        mode: GlitchMode,
+        start_sample: u64,
+        end_sample: Option<u64>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<GlitchPageResult> {
+        let (_, slot) = self.active_slot_ref()?;
+        let store = &slot.store;
+        let s_end = end_sample
+            .unwrap_or_else(|| store.sample_count())
+            .min(store.sample_count());
+
+        // Scan up to a generous internal cap so total_matches & per_channel_counts are accurate
+        // without allocating unbounded memory on noisy clocks.
+        const SCAN_CAP: usize = 50_000;
+        let all = store.find_glitches_in_range(channels, mode, start_sample, Some(s_end), SCAN_CAP)?;
+        let total_matches = all.len();
+        let mut per_channel_counts: BTreeMap<usize, usize> = BTreeMap::new();
+        for g in &all {
+            *per_channel_counts.entry(g.channel).or_insert(0) += 1;
+        }
+        let us_per_sample = 1_000_000.0 / store.sample_rate() as f64;
+        let page: Vec<TimedGlitchPulse> = all
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|g| TimedGlitchPulse {
+                channel: g.channel,
+                channel_name: g.channel_name,
+                start_sample: g.start_sample,
+                end_sample: g.end_sample,
+                start_us: g.start_sample as f64 * us_per_sample,
+                width_samples: g.width_samples,
+                width_us: g.width_us,
+                level: g.level,
+            })
+            .collect();
+        let count = page.len();
+        let truncated = offset.saturating_add(count) < total_matches || total_matches >= SCAN_CAP;
+
+        Ok(GlitchPageResult {
+            start_sample,
+            end_sample: s_end,
+            total_matches,
+            offset,
+            count,
+            truncated,
+            per_channel_counts,
+            glitches: page,
+        })
+    }
+
+    pub fn inspect_bus(
+        &self,
+        channels: &[usize],
+        start_sample: u64,
+        end_sample: Option<u64>,
+        limit: usize,
+        ascii_width: Option<usize>,
+    ) -> Result<BusInspectionResult> {
+        let (_, slot) = self.active_slot_ref()?;
+        let store = &slot.store;
+        let total_samples = store.sample_count();
+        let s_start = start_sample.min(total_samples);
+        let s_end = end_sample.unwrap_or(total_samples).min(total_samples);
+
+        let target_channels: Vec<usize> = if channels.is_empty() {
+            (0..store.num_channels()).collect()
+        } else {
+            channels.to_vec()
+        };
+        if target_channels.is_empty() {
+            return Err(SessionError::InvalidRequest(
+                "capture has no channels".into(),
+            ));
+        }
+
+        let mut ch_refs = Vec::with_capacity(target_channels.len());
+        let mut initial_levels = BTreeMap::new();
+        let mut initial_bus_value: u64 = 0;
+
+        for (bit_pos, &ch) in target_channels.iter().enumerate() {
+            let info = store.channel_info(ch)?;
+            ch_refs.push(BusChannelRef {
+                channel: ch,
+                name: info.name.clone(),
+            });
+            let lvl = if total_samples > 0 && s_start < total_samples {
+                store.sample_at(ch, s_start)?
+            } else {
+                0
+            };
+            initial_levels.insert(ch, lvl);
+            if lvl != 0 && bit_pos < 64 {
+                initial_bus_value |= 1u64 << bit_pos;
+            }
+        }
+
+        let hex_digits = target_channels.len().div_ceil(4).max(1);
+        let fmt_hex = |v: u64| format!("0x{v:0width$X}", width = hex_digits);
+
+        // Gather transitions per channel and merge by sample timestamp.
+        let mut by_sample: BTreeMap<u64, Vec<BusChange>> = BTreeMap::new();
+        const PER_CH_SCAN_CAP: usize = 50_000;
+        for &ch in &target_channels {
+            let name = store.channel_info(ch)?.name.clone();
+            let edges = store.edges_in_range(ch, s_start, s_end, Some(PER_CH_SCAN_CAP))?;
+            for e in edges {
+                by_sample.entry(e.sample).or_default().push(BusChange {
+                    channel: ch,
+                    name: name.clone(),
+                    level: e.level,
+                });
+            }
+        }
+
+        let total_events = by_sample.len();
+        let us_per_sample = 1_000_000.0 / store.sample_rate() as f64;
+        let mut cur_levels = initial_levels.clone();
+        let mut events = Vec::with_capacity(limit.min(total_events));
+
+        for (sample, changes) in by_sample.into_iter().take(limit) {
+            for c in &changes {
+                cur_levels.insert(c.channel, c.level);
+            }
+            let mut bus_val: u64 = 0;
+            for (bit_pos, &ch) in target_channels.iter().enumerate() {
+                if cur_levels.get(&ch).copied().unwrap_or(0) != 0 && bit_pos < 64 {
+                    bus_val |= 1u64 << bit_pos;
+                }
+            }
+            events.push(BusTransitionEvent {
+                sample,
+                time_us: sample as f64 * us_per_sample,
+                bus_value: bus_val,
+                bus_hex: fmt_hex(bus_val),
+                changes,
+            });
+        }
+        let count = events.len();
+        let truncated = count < total_events;
+
+        let ascii_diagram = if let Some(width) = ascii_width.filter(|&w| w > 0) {
+            let w = width.clamp(16, 160);
+            let span = s_end.saturating_sub(s_start);
+            if span == 0 {
+                None
+            } else {
+                let mut lines = Vec::with_capacity(target_channels.len() + 1);
+                lines.push(format!(
+                    "Window: [{}..{}) ({:.3} us .. {:.3} us, {:.2} samples/col)",
+                    s_start,
+                    s_end,
+                    s_start as f64 * us_per_sample,
+                    s_end as f64 * us_per_sample,
+                    span as f64 / w as f64
+                ));
+                for ch_ref in &ch_refs {
+                    let bins = store.query_bins_readonly(ch_ref.channel, s_start, s_end, w)?;
+                    let mut wave = String::with_capacity(bins.len());
+                    for b in &bins {
+                        let ch_char = if b.edge_count > 0 || b.min != b.max {
+                            'X'
+                        } else if b.max == 1 {
+                            '¯'
+                        } else {
+                            '_'
+                        };
+                        wave.push(ch_char);
+                    }
+                    let label = format!("D{:<2} {:<10}", ch_ref.channel, ch_ref.name);
+                    let short_label: String = label.chars().take(14).collect();
+                    lines.push(format!("{short_label} |{wave}|"));
+                }
+                Some(lines.join("\n"))
+            }
+        } else {
+            None
+        };
+
+        Ok(BusInspectionResult {
+            sample_rate: store.sample_rate(),
+            start_sample: s_start,
+            end_sample: s_end,
+            channels: ch_refs,
+            initial_bus_value,
+            initial_bus_hex: fmt_hex(initial_bus_value),
+            initial_levels,
+            total_events,
+            count,
+            truncated,
+            events,
+            ascii_diagram,
+        })
+    }
+
+    pub fn inspect_pulse_at(
+        &self,
+        channel: usize,
+        sample: u64,
+    ) -> Result<Option<PulseMeasurement>> {
+        let (_, slot) = self.active_slot_ref()?;
+        Ok(slot.store.inspect_pulse_at(channel, sample)?)
+    }
+
+    pub fn find_edge(
+        &self,
+        channel: usize,
+        from_sample: u64,
+        direction: &str,
+        edge_type: Option<&str>,
+    ) -> Result<Option<TimedEdge>> {
+        let (_, slot) = self.active_slot_ref()?;
+        let store = &slot.store;
+        let wanted_level: Option<u8> = match edge_type {
+            None | Some("either") | Some("any") => None,
+            Some("rising") | Some("r") => Some(1),
+            Some("falling") | Some("f") => Some(0),
+            Some(other) => {
+                return Err(SessionError::InvalidRequest(format!(
+                    "invalid edge_type '{other}' (expected rising, falling, or either)"
+                )))
+            }
+        };
+
+        let mut cursor = from_sample;
+        let found = match direction {
+            "next" => loop {
+                let Some(e) = store.find_next_edge(channel, cursor)? else {
+                    break None;
+                };
+                if wanted_level.is_none_or(|lvl| e.level == lvl) {
+                    break Some(e);
+                }
+                cursor = e.sample.saturating_add(1);
+            },
+            "prev" => loop {
+                let Some(e) = store.find_prev_edge(channel, cursor)? else {
+                    break None;
+                };
+                if wanted_level.is_none_or(|lvl| e.level == lvl) {
+                    break Some(e);
+                }
+                if e.sample == 0 {
+                    break None;
+                }
+                cursor = e.sample - 1;
+            },
+            other => {
+                return Err(SessionError::InvalidRequest(format!(
+                    "invalid direction '{other}' (expected 'next' or 'prev')"
+                )))
+            }
+        };
+
+        let us_per_sample = 1_000_000.0 / store.sample_rate() as f64;
+        Ok(found.map(|e| TimedEdge {
+            sample: e.sample,
+            time_us: e.sample as f64 * us_per_sample,
+            level: e.level,
+        }))
     }
 
     pub fn list_decoders(&self) -> AllDecodersInfo {
         AllDecodersInfo {
-            native_rust: self.decoders.list(),
+            native_rust: self
+                .decoders
+                .list()
+                .into_iter()
+                .map(|meta| {
+                    let emitted_frame_types = emitted_frame_types_for_native(&meta.id);
+                    NativeDecoderInfo {
+                        meta,
+                        emitted_frame_types,
+                    }
+                })
+                .collect(),
             script_js: self
                 .script_decoders
                 .values()
@@ -220,6 +998,27 @@ impl SessionEngine {
         let meta = compiled.meta.clone();
         self.script_decoders.insert(meta.id.clone(), compiled);
         Ok(meta)
+    }
+
+    /// Compile a JS decoder/HLA and optionally run it immediately BEFORE registering it.
+    /// If `run_immediately` fails, the broken script is NOT left registered in the session.
+    pub fn load_and_maybe_run_script_decoder(
+        &mut self,
+        source: String,
+        run_query: Option<DecodeQuery>,
+    ) -> Result<(ScriptDecoderMeta, Option<DecodeRunResult>)> {
+        let compiled = ScriptDecoder::compile(source)?;
+        let meta = compiled.meta.clone();
+
+        if let Some(mut query) = run_query {
+            query.decoder_id = meta.id.clone();
+            let res = self.run_decoder_with_candidate(&query, Some(&compiled))?;
+            self.script_decoders.insert(meta.id.clone(), compiled);
+            Ok((meta, Some(res)))
+        } else {
+            self.script_decoders.insert(meta.id.clone(), compiled);
+            Ok((meta, None))
+        }
     }
 
     pub fn delete_script_decoder(&mut self, id: &str) -> bool {
@@ -239,74 +1038,540 @@ impl SessionEngine {
         offset: usize,
         limit: usize,
     ) -> Result<DecodeRunResult> {
-        let store = self
-            .active_capture
-            .as_ref()
-            .ok_or(SessionError::NoActiveCapture)?;
+        self.run_decoder_advanced(&DecodeQuery {
+            decoder_id: decoder_id.to_string(),
+            channels,
+            options,
+            input_decoder: input_decoder.map(ToOwned::to_owned),
+            input_channels,
+            input_options,
+            start_sample: None,
+            end_sample: None,
+            frame_type: frame_type_filter.map(ToOwned::to_owned),
+            severities: None,
+            query: None,
+            offset,
+            limit,
+        })
+    }
 
-        let (all_frames, logs) = if let Some(native) = self.decoders.get(decoder_id) {
-            let req = DecodeRequest {
-                channels,
-                options,
-                start_sample: None,
-                end_sample: None,
-            };
-            (native.decode(store, &req)?, Vec::new())
-        } else if let Some(script) = self.script_decoders.get(decoder_id) {
+    pub fn run_decoder_advanced(&self, query: &DecodeQuery) -> Result<DecodeRunResult> {
+        self.run_decoder_with_candidate(query, None)
+    }
+
+    fn run_decoder_with_candidate(
+        &self,
+        query: &DecodeQuery,
+        candidate: Option<&ScriptDecoder>,
+    ) -> Result<DecodeRunResult> {
+        let (_, slot) = self.active_slot_ref()?;
+        let store = &slot.store;
+
+        let mut visited = HashSet::new();
+        let (mut all_frames, logs) = self.execute_decoder_recursive(
+            store,
+            &query.decoder_id,
+            &query.channels,
+            &query.options,
+            query.input_decoder.as_deref(),
+            query.input_channels.as_ref(),
+            query.input_options.as_ref(),
+            query.start_sample,
+            query.end_sample,
+            candidate,
+            &mut visited,
+        )?;
+
+        // Enforce sample window filtering uniformly (covers JS protocol decoders & HLAs too).
+        if query.start_sample.is_some() || query.end_sample.is_some() {
+            let win_start = query.start_sample.unwrap_or(0);
+            let win_end = query.end_sample.unwrap_or(u64::MAX);
+            all_frames.retain(|f| f.end_sample > win_start && f.start_sample < win_end);
+        }
+
+        // Compute rollups BEFORE frame_type/severity/query filtering? Actually computing on the
+        // post-window matched set (before pagination) is super informative; let's compute
+        // type/severity counts across all windowed frames before filtering, then apply filters.
+        let mut frame_type_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut severity_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for f in &all_frames {
+            *frame_type_counts.entry(f.frame_type.clone()).or_insert(0) += 1;
+            let sev_key = severity_label(f.severity).to_string();
+            *severity_counts.entry(sev_key).or_insert(0) += 1;
+        }
+
+        let query_lower = query.query.as_deref().map(|q| q.to_ascii_lowercase());
+        let filtered: Vec<DecodedFrame> = all_frames
+            .into_iter()
+            .filter(|f| {
+                if let Some(ft) = query.frame_type.as_deref() {
+                    if f.frame_type != ft {
+                        return false;
+                    }
+                }
+                if let Some(ref sevs) = query.severities {
+                    if !sevs.is_empty() && !sevs.contains(&f.severity) {
+                        return false;
+                    }
+                }
+                if let Some(ref needle) = query_lower {
+                    let in_label = f.label.to_ascii_lowercase().contains(needle);
+                    let in_type = f.frame_type.to_ascii_lowercase().contains(needle);
+                    let in_fields = if in_label || in_type {
+                        true
+                    } else {
+                        serde_json::to_string(&f.fields)
+                            .map(|s| s.to_ascii_lowercase().contains(needle))
+                            .unwrap_or(false)
+                    };
+                    if !in_fields {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        // Protocol-aware UART reassembled text summary (capped at 4096 chars).
+        let uart_text = if query.decoder_id == "uart" {
+            let mut buf = String::new();
+            for f in &filtered {
+                if f.frame_type == "data" {
+                    if let Some(v) = f.fields.get("value").and_then(Value::as_u64) {
+                        if v <= 0x7F {
+                            let b = v as u8;
+                            if b.is_ascii_graphic() || matches!(b, b' ' | b'\r' | b'\n' | b'\t') {
+                                buf.push(b as char);
+                            } else {
+                                buf.push('.');
+                            }
+                        }
+                    }
+                }
+                if buf.len() >= 4096 {
+                    break;
+                }
+            }
+            if buf.is_empty() { None } else { Some(buf) }
+        } else {
+            None
+        };
+
+        let total_frames = filtered.len();
+        let page: Vec<DecodedFrame> = filtered
+            .into_iter()
+            .skip(query.offset)
+            .take(query.limit)
+            .collect();
+        let returned_frames = page.len();
+        let has_more = query.offset.saturating_add(returned_frames) < total_frames;
+
+        Ok(DecodeRunResult {
+            decoder_id: query.decoder_id.clone(),
+            sample_rate: store.sample_rate(),
+            total_frames,
+            returned_frames,
+            offset: query.offset,
+            has_more,
+            frame_type_counts,
+            severity_counts,
+            uart_text,
+            frames: page,
+            logs,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_decoder_recursive(
+        &self,
+        store: &CaptureStore,
+        decoder_id: &str,
+        channels: &BTreeMap<String, usize>,
+        options: &BTreeMap<String, Value>,
+        input_decoder: Option<&str>,
+        input_channels: Option<&BTreeMap<String, usize>>,
+        input_options: Option<&BTreeMap<String, Value>>,
+        start_sample: Option<u64>,
+        end_sample: Option<u64>,
+        candidate: Option<&ScriptDecoder>,
+        visited: &mut HashSet<String>,
+    ) -> Result<(Vec<DecodedFrame>, Vec<String>)> {
+        if !visited.insert(decoder_id.to_string()) {
+            return Err(SessionError::InvalidRequest(format!(
+                "decoder stacking cycle detected involving '{decoder_id}'"
+            )));
+        }
+
+        let res = if let Some(script) = candidate
+            .filter(|c| c.meta.id == decoder_id)
+            .or_else(|| self.script_decoders.get(decoder_id))
+        {
+            let mut combined_logs = Vec::new();
             let upstream = if script.meta.kind == ScriptDecoderKind::Hla || input_decoder.is_some()
             {
                 let base_id = input_decoder
                     .or(script.meta.input_decoder.as_deref())
                     .ok_or_else(|| {
                         SessionError::InvalidRequest(
-                            "HLA decoder requires `input_decoder` (either in script `meta` or call args)".into(),
+                            "HLA decoder requires `input_decoder` (either in script `meta` or call args)"
+                                .into(),
                         )
                     })?;
-                let base_channels = input_channels.unwrap_or_else(|| channels.clone());
-                let base_options = input_options.unwrap_or_default();
-                let req = DecodeRequest {
-                    channels: base_channels,
-                    options: base_options,
-                    start_sample: None,
-                    end_sample: None,
-                };
-                if let Some(native_base) = self.decoders.get(base_id) {
-                    native_base.decode(store, &req)?
-                } else if let Some(script_base) = self.script_decoders.get(base_id) {
-                    script_base
-                        .run(store, &req.channels, &req.options, &[])?
-                        .frames
-                } else {
-                    return Err(SessionError::DecoderNotFound(base_id.to_string()));
-                }
+                let base_channels = input_channels.unwrap_or(channels);
+                let empty_opts = BTreeMap::new();
+                let base_options = input_options.unwrap_or(&empty_opts);
+
+                let (up_frames, up_logs) = self.execute_decoder_recursive(
+                    store,
+                    base_id,
+                    base_channels,
+                    base_options,
+                    None,
+                    Some(base_channels),
+                    Some(base_options),
+                    start_sample,
+                    end_sample,
+                    None,
+                    visited,
+                )?;
+                combined_logs.extend(up_logs);
+                up_frames
             } else {
                 Vec::new()
             };
 
-            let out = script.run(store, &channels, &options, &upstream)?;
-            (out.frames, out.logs)
+            let out = script.run(store, channels, options, &upstream)?;
+            combined_logs.extend(out.logs);
+            Ok((out.frames, combined_logs))
+        } else if let Some(native) = self.decoders.get(decoder_id) {
+            let req = DecodeRequest {
+                channels: channels.clone(),
+                options: options.clone(),
+                start_sample,
+                end_sample,
+            };
+            Ok((native.decode(store, &req)?, Vec::new()))
         } else {
-            return Err(SessionError::DecoderNotFound(decoder_id.to_string()));
+            Err(SessionError::DecoderNotFound(decoder_id.to_string()))
         };
 
-        let filtered: Vec<DecodedFrame> = match frame_type_filter {
-            Some(ft) => all_frames
-                .into_iter()
-                .filter(|f| f.frame_type == ft)
-                .collect(),
-            None => all_frames,
+        visited.remove(decoder_id);
+        res
+    }
+
+    pub fn rename_channels(&mut self, renames: &BTreeMap<usize, String>) -> Result<Vec<String>> {
+        let (_, slot) = self.active_slot_mut()?;
+        for (&ch, name) in renames {
+            slot.store.set_channel_name(ch, name.clone())?;
+        }
+        Ok(slot
+            .store
+            .channels()
+            .iter()
+            .map(|c| format!("D{}: {}", c.index, c.name))
+            .collect())
+    }
+
+    pub fn add_marker(
+        &mut self,
+        sample: u64,
+        label: String,
+        color: Option<String>,
+        note: Option<String>,
+    ) -> Result<SessionMarker> {
+        let (_, slot) = self.active_slot_mut()?;
+        let rate = slot.store.sample_rate();
+        let id = format!("M{}", slot.next_marker_seq);
+        slot.next_marker_seq += 1;
+        let marker = SessionMarker {
+            id,
+            label,
+            sample,
+            time_us: sample as f64 * (1_000_000.0 / rate as f64),
+            color,
+            note,
+        };
+        slot.markers.push(marker.clone());
+        Ok(marker)
+    }
+
+    pub fn list_markers(&self) -> Result<Vec<SessionMarker>> {
+        let (_, slot) = self.active_slot_ref()?;
+        Ok(slot.markers.clone())
+    }
+
+    pub fn remove_marker(&mut self, id: &str) -> Result<bool> {
+        let (_, slot) = self.active_slot_mut()?;
+        let before = slot.markers.len();
+        slot.markers.retain(|m| m.id != id);
+        Ok(slot.markers.len() < before)
+    }
+
+    pub fn list_captures(&self) -> Vec<CaptureSlotInfo> {
+        self.captures
+            .iter()
+            .map(|(name, slot)| CaptureSlotInfo {
+                slot: name.clone(),
+                active: self.active_slot.as_deref() == Some(name.as_str()),
+                source: slot.source.clone(),
+                sample_rate: slot.store.sample_rate(),
+                sample_count: slot.store.sample_count(),
+                num_channels: slot.store.num_channels(),
+                duration_us: slot.store.duration_seconds() * 1_000_000.0,
+                marker_count: slot.markers.len(),
+            })
+            .collect()
+    }
+
+    pub fn switch_capture(&mut self, slot_name: &str) -> Result<CaptureSummary> {
+        if !self.captures.contains_key(slot_name) {
+            return Err(SessionError::SlotNotFound(slot_name.to_string()));
+        }
+        self.active_slot = Some(slot_name.to_string());
+        self.capture_summary()
+    }
+
+    pub fn delete_capture(&mut self, slot_name: &str) -> bool {
+        let removed = self.captures.remove(slot_name).is_some();
+        if removed && self.active_slot.as_deref() == Some(slot_name) {
+            self.active_slot = self.captures.keys().next().cloned();
+        }
+        removed
+    }
+
+    pub fn diff_captures(&self, slot_a: &str, slot_b: &str) -> Result<Value> {
+        let a = self
+            .captures
+            .get(slot_a)
+            .ok_or_else(|| SessionError::SlotNotFound(slot_a.to_string()))?;
+        let b = self
+            .captures
+            .get(slot_b)
+            .ok_or_else(|| SessionError::SlotNotFound(slot_b.to_string()))?;
+
+        let shared_ch = a.store.num_channels().min(b.store.num_channels());
+        let mut channel_diffs = Vec::with_capacity(shared_ch);
+        for ch in 0..shared_ch {
+            let sa = a.store.channel_stats(ch)?;
+            let sb = b.store.channel_stats(ch)?;
+            let edge_delta = sb.edge_count as i64 - sa.edge_count as i64;
+            let duty_delta = sb.duty_cycle - sa.duty_cycle;
+            let freq_delta_hz = match (sa.estimated_freq_hz, sb.estimated_freq_hz) {
+                (Some(fa), Some(fb)) => Some(fb - fa),
+                _ => None,
+            };
+            let changed = edge_delta != 0
+                || duty_delta.abs() > 1e-6
+                || sa.min_pulse_samples != sb.min_pulse_samples
+                || sa.max_pulse_samples != sb.max_pulse_samples;
+            channel_diffs.push(json!({
+                "channel": ch,
+                "name_a": sa.name,
+                "name_b": sb.name,
+                "changed": changed,
+                "edges_a": sa.edge_count,
+                "edges_b": sb.edge_count,
+                "edge_delta": edge_delta,
+                "duty_a": sa.duty_cycle,
+                "duty_b": sb.duty_cycle,
+                "duty_delta": duty_delta,
+                "min_pulse_us_a": sa.min_pulse_us,
+                "min_pulse_us_b": sb.min_pulse_us,
+                "freq_hz_a": sa.estimated_freq_hz,
+                "freq_hz_b": sb.estimated_freq_hz,
+                "freq_delta_hz": freq_delta_hz,
+            }));
+        }
+
+        Ok(json!({
+            "slot_a": slot_a,
+            "slot_b": slot_b,
+            "sample_rate_a": a.store.sample_rate(),
+            "sample_rate_b": b.store.sample_rate(),
+            "sample_count_a": a.store.sample_count(),
+            "sample_count_b": b.store.sample_count(),
+            "num_channels_a": a.store.num_channels(),
+            "num_channels_b": b.store.num_channels(),
+            "channels": channel_diffs,
+        }))
+    }
+
+    pub fn export_decoded(
+        &self,
+        query: &DecodeQuery,
+        path: impl AsRef<Path>,
+        format: &str,
+    ) -> Result<Value> {
+        let mut full_query = query.clone();
+        full_query.offset = 0;
+        if full_query.limit == 0 {
+            full_query.limit = usize::MAX;
+        }
+        let res = self.run_decoder_advanced(&full_query)?;
+        let us_per_sample = 1_000_000.0 / res.sample_rate.max(1) as f64;
+        let path_ref = path.as_ref();
+        if let Some(parent) = path_ref.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+
+        let content = match format.to_ascii_lowercase().as_str() {
+            "json" => serde_json::to_string_pretty(&res)
+                .map_err(|e| SessionError::InvalidRequest(e.to_string()))?,
+            "csv" => {
+                let mut out = String::from(
+                    "start_sample,end_sample,start_us,end_us,frame_type,severity,row,label,fields_json\n",
+                );
+                for f in &res.frames {
+                    let fields_str = serde_json::to_string(&f.fields).unwrap_or_default();
+                    out.push_str(&format!(
+                        "{},{},{:.3},{:.3},{},{},{},{},{}\n",
+                        f.start_sample,
+                        f.end_sample,
+                        f.start_sample as f64 * us_per_sample,
+                        f.end_sample as f64 * us_per_sample,
+                        csv_escape(&f.frame_type),
+                        severity_label(f.severity),
+                        f.row,
+                        csv_escape(&f.label),
+                        csv_escape(&fields_str),
+                    ));
+                }
+                out
+            }
+            "md" | "markdown" => {
+                let mut out = format!(
+                    "# Decoded Frames (`{}`)\n\nTotal frames: {}\n\n| Start | End | Start (us) | Type | Severity | Label |\n|---:|---:|---:|---|---|---|\n",
+                    res.decoder_id, res.total_frames
+                );
+                for f in &res.frames {
+                    let safe_label = f.label.replace('|', "\\|");
+                    out.push_str(&format!(
+                        "| {} | {} | {:.3} | `{}` | {} | {} |\n",
+                        f.start_sample,
+                        f.end_sample,
+                        f.start_sample as f64 * us_per_sample,
+                        f.frame_type,
+                        severity_label(f.severity),
+                        safe_label,
+                    ));
+                }
+                out
+            }
+            other => {
+                return Err(SessionError::InvalidRequest(format!(
+                    "unsupported export_decoded format '{other}' (expected csv, json, or md)"
+                )))
+            }
         };
 
-        let total_frames = filtered.len();
-        let page: Vec<DecodedFrame> = filtered.into_iter().skip(offset).take(limit).collect();
-        let returned_frames = page.len();
+        std::fs::write(path_ref, content.as_bytes())?;
+        Ok(json!({
+            "exported": path_ref.to_string_lossy(),
+            "format": format.to_ascii_lowercase(),
+            "decoder_id": res.decoder_id,
+            "total_frames": res.total_frames,
+            "exported_frames": res.returned_frames,
+            "bytes_written": content.len(),
+        }))
+    }
 
-        Ok(DecodeRunResult {
-            decoder_id: decoder_id.to_string(),
-            total_frames,
-            returned_frames,
-            frames: page,
-            logs,
+    pub async fn doctor_report(&self) -> Value {
+        let drivers = self.list_drivers();
+        let devices = self.scan_devices().await;
+        let decoders = self.list_decoders();
+
+        let dslogic_bitstreams: Vec<Value> = bus_badger_drivers::dslogic::profiles::DSLOGIC_PROFILES
+            .iter()
+            .map(|p| {
+                let loaded = bus_badger_drivers::dslogic::profiles::load_bitstream(p.fpga_bitstream);
+                json!({
+                    "vid_pid": format!("{:04x}:{:04x}", p.vid, p.pid),
+                    "model": format!("{} ({})", p.model, p.revision),
+                    "bitstream": p.fpga_bitstream,
+                    "available": loaded.is_ok(),
+                    "size_bytes": loaded.as_ref().map(|b| b.len()).unwrap_or(0)
+                })
+            })
+            .collect();
+
+        let fx2_profiles: Vec<Value> = bus_badger_drivers::fx2lafw::profiles::FX2LAFW_PROFILES
+            .iter()
+            .map(|p| {
+                json!({
+                    "vid_pid": format!("{:04x}:{:04x}", p.vid, p.pid),
+                    "vendor": p.vendor,
+                    "model": p.model,
+                    "max_channels": p.max_channels,
+                    "expects_firmware_upload": p.expects_firmware_upload
+                })
+            })
+            .collect();
+
+        let usb_hint = if cfg!(target_os = "windows") {
+            "Windows: nusb requires WinUSB bound to DSLogic/FX2LP devices (use Zadig if DSView's legacy libusbK/libusb-win32 driver is installed)."
+        } else if cfg!(target_os = "linux") {
+            "Linux: add udev rules granting user access to VID 2a0e (DSLogic) and 0925/1d50/04b4 (FX2LP)."
+        } else {
+            "macOS: native IOKit USB access via nusb requires no extra kernel extensions."
+        };
+
+        let all_bitstreams_ok = dslogic_bitstreams
+            .iter()
+            .all(|b| b.get("available").and_then(Value::as_bool) == Some(true));
+
+        json!({
+            "ok": all_bitstreams_ok,
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "allow_live_hardware_capture": crate::activity::is_live_hardware_capture_allowed(),
+            "drivers": drivers,
+            "native_decoders": decoders.native_rust.iter().map(|d| &d.meta.id).collect::<Vec<_>>(),
+            "script_decoders": decoders.script_js.iter().map(|d| &d.id).collect::<Vec<_>>(),
+            "dslogic_bitstreams": dslogic_bitstreams,
+            "fx2lafw_profiles": fx2_profiles,
+            "detected_devices": devices,
+            "usb_hint": usb_hint
         })
+    }
+}
+
+fn normalize_slot_name(slot: &str) -> Result<String> {
+    let trimmed = slot.trim();
+    if trimmed.is_empty() {
+        return Err(SessionError::InvalidRequest(
+            "capture slot name cannot be empty".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn severity_label(s: FrameSeverity) -> &'static str {
+    match s {
+        FrameSeverity::Normal => "normal",
+        FrameSeverity::Info => "info",
+        FrameSeverity::Warning => "warning",
+        FrameSeverity::Error => "error",
+    }
+}
+
+pub fn parse_severity(s: &str) -> std::result::Result<FrameSeverity, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "normal" => Ok(FrameSeverity::Normal),
+        "info" => Ok(FrameSeverity::Info),
+        "warning" | "warn" => Ok(FrameSeverity::Warning),
+        "error" => Ok(FrameSeverity::Error),
+        other => Err(format!(
+            "invalid severity '{other}' (expected normal, info, warning, or error)"
+        )),
+    }
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
     }
 }

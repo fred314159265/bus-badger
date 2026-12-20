@@ -8,7 +8,11 @@ rust-version.workspace = true
 description = "Core waveform storage, O(bins) summary pyramid, structured decoded frames, and .sr/.vcd/.csv I/O for Bus Badger"
 
 [dependencies]
+lz4_flex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 zip.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

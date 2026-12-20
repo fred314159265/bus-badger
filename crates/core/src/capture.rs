@@ -1,20 +1,70 @@
+use crate::bitplane::{BitChunk, BitPlane, SpillPayload, BITPLANE_CHUNK_SHIFT, BITPLANE_CHUNK_WORDS};
 use crate::error::{CoreError, Result};
-use crate::pyramid::{bit_at, ChannelPyramid, SummaryBin};
+use crate::memory::MIN_DISK_FREE_HEADROOM_BYTES;
+use crate::pyramid::{
+    bit_at, scan_next_edge_raw, scan_prev_edge_raw, summarize_live_bin, ChannelPyramid,
+    ChunkL0Summary, SummaryBin,
+};
+use crate::spool::{ChunkReadCache, ChunkSpool};
 use crate::types::{ChannelActivityBounds, ChannelInfo, ChannelStats, Edge, PulseMeasurement};
+use std::path::Path;
+use std::sync::Arc;
 
-/// Planar bit-packed logic capture store with per-channel multi-resolution summary pyramids.
+/// Snapshot of a [`CaptureStore`]'s tiered RAM + disk storage usage.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CaptureStorageStats {
+    /// Logical uncompressed planar bytes (`total_words * 8 * channels`).
+    pub raw_bytes: u64,
+    /// Live RAM bytes currently occupied (bitplanes + summary pyramids).
+    pub ram_bytes: u64,
+    /// Bytes offloaded to the temporary disk spool file.
+    pub disk_bytes: u64,
+    /// Effective storage compression ratio (`raw_bytes / (bitplane_ram + disk_bytes)`).
+    pub compression_ratio: f32,
+}
+
+/// Planar bit-packed logic capture store with tiered in-RAM compression, optional disk spooling,
+/// and per-channel multi-resolution summary pyramids.
 ///
-/// Each channel is stored as `Vec<u64>` (64 samples per word, LSB = earliest sample).
-/// This layout directly matches DSLogic's `LA_CROSS_DATA` hardware format, consumes only
-/// 1 bit per sample per channel, and enables bit-parallel edge scanning & pyramid queries.
-#[derive(Debug, Clone)]
+/// Each channel is stored as a chunked [`BitPlane`] (64 samples per `u64` word, LSB = earliest
+/// sample, fixed 1 MiB slabs). Constant chunks collapse inline to 0 heap bytes, sealed chunks
+/// can be LZ4-compressed and pre-indexed off the USB hot path by [`crate::CaptureCompactor`],
+/// and oldest sealed chunks can spill to a temporary [`ChunkSpool`] file on disk.
+#[derive(Debug)]
 pub struct CaptureStore {
     sample_rate: u64,
     sample_count: u64,
     trigger_sample: Option<u64>,
+    stop_reason: Option<String>,
     channels: Vec<ChannelInfo>,
-    words: Vec<Vec<u64>>,
+    cache: Arc<ChunkReadCache>,
+    spool: Option<Arc<ChunkSpool>>,
+    planes: Vec<BitPlane>,
     pyramids: Vec<Option<ChannelPyramid>>,
+    precomputed_l0: Vec<Vec<Option<ChunkL0Summary>>>,
+}
+
+impl Clone for CaptureStore {
+    fn clone(&self) -> Self {
+        let fresh_cache = Arc::new(ChunkReadCache::default());
+        let planes = self
+            .planes
+            .iter()
+            .map(|p| p.clone_with_cache(Arc::clone(&fresh_cache)))
+            .collect();
+        Self {
+            sample_rate: self.sample_rate,
+            sample_count: self.sample_count,
+            trigger_sample: self.trigger_sample,
+            stop_reason: self.stop_reason.clone(),
+            channels: self.channels.clone(),
+            cache: fresh_cache,
+            spool: self.spool.clone(),
+            planes,
+            pyramids: self.pyramids.clone(),
+            precomputed_l0: self.precomputed_l0.clone(),
+        }
+    }
 }
 
 impl CaptureStore {
@@ -31,13 +81,21 @@ impl CaptureStore {
             ));
         }
         let n = channels.len();
+        let cache = Arc::new(ChunkReadCache::default());
+        let planes = (0..n)
+            .map(|i| BitPlane::with_shared_cache(i, Arc::clone(&cache)))
+            .collect();
         Ok(Self {
             sample_rate,
             sample_count: 0,
             trigger_sample: None,
+            stop_reason: None,
             channels,
-            words: vec![Vec::new(); n],
+            cache,
+            spool: None,
+            planes,
             pyramids: vec![None; n],
+            precomputed_l0: vec![Vec::new(); n],
         })
     }
 
@@ -53,8 +111,8 @@ impl CaptureStore {
     pub fn allocate(sample_rate: u64, channels: Vec<ChannelInfo>, sample_count: u64) -> Result<Self> {
         let mut store = Self::new(sample_rate, channels)?;
         let word_count = (sample_count as usize).div_ceil(64);
-        for ch_words in &mut store.words {
-            ch_words.resize(word_count, 0);
+        for plane in &mut store.planes {
+            plane.try_resize_zero(word_count)?;
         }
         store.sample_count = sample_count;
         Ok(store)
@@ -74,6 +132,93 @@ impl CaptureStore {
 
     pub fn set_trigger_sample(&mut self, sample: Option<u64>) {
         self.trigger_sample = sample;
+    }
+
+    pub fn stop_reason(&self) -> Option<&str> {
+        self.stop_reason.as_deref()
+    }
+
+    pub fn set_stop_reason(&mut self, reason: Option<impl Into<String>>) {
+        self.stop_reason = reason.map(Into::into);
+    }
+
+    /// Uncompressed planar payload size in bytes across all channels.
+    pub fn raw_bytes(&self) -> u64 {
+        self.planes.iter().map(BitPlane::raw_bytes).sum()
+    }
+
+    /// Live RAM bytes currently occupied across all channel bitplanes (excluding pyramids).
+    pub fn bitplane_ram_bytes(&self) -> u64 {
+        self.planes.iter().map(BitPlane::ram_bytes).sum()
+    }
+
+    /// Live RAM bytes currently occupied by summary pyramids and precomputed L0 chunk summaries.
+    pub fn pyramid_ram_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for ch in 0..self.channels.len() {
+            if let Some(pyr) = &self.pyramids[ch] {
+                total = total.saturating_add(pyr.ram_bytes());
+            } else {
+                for pre in self.precomputed_l0[ch].iter().flatten() {
+                    total = total.saturating_add(pre.ram_bytes());
+                }
+            }
+        }
+        total
+    }
+
+    /// Total live RAM bytes occupied by this capture (bitplanes + summary pyramids).
+    pub fn ram_bytes(&self) -> u64 {
+        self.bitplane_ram_bytes()
+            .saturating_add(self.pyramid_ram_bytes())
+    }
+
+    /// Total live payload RAM bytes currently occupied across all channel bitplanes.
+    pub fn used_bytes(&self) -> u64 {
+        self.bitplane_ram_bytes()
+    }
+
+    /// Total heap capacity reserved across all in-RAM channel bitplane chunks.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.planes.iter().map(BitPlane::allocated_bytes).sum()
+    }
+
+    /// Total bytes offloaded to the temporary disk spool file across all channels.
+    pub fn disk_bytes(&self) -> u64 {
+        self.planes.iter().map(BitPlane::disk_bytes).sum()
+    }
+
+    /// Effective bitplane compression ratio (`raw_bytes / (bitplane_ram_bytes + disk_bytes)`).
+    pub fn compression_ratio(&self) -> f32 {
+        let raw = self.raw_bytes();
+        if raw == 0 {
+            return 1.0;
+        }
+        let stored = self.bitplane_ram_bytes().saturating_add(self.disk_bytes());
+        if stored == 0 {
+            return 999.0;
+        }
+        (raw as f64 / stored as f64).clamp(0.1, 999.0) as f32
+    }
+
+    /// Snapshot of tiered RAM + disk storage usage for UI and telemetry reporting.
+    pub fn storage_stats(&self) -> CaptureStorageStats {
+        CaptureStorageStats {
+            raw_bytes: self.raw_bytes(),
+            ram_bytes: self.ram_bytes(),
+            disk_bytes: self.disk_bytes(),
+            compression_ratio: self.compression_ratio(),
+        }
+    }
+
+    /// Path of the temporary disk spool file if disk spooling has been activated for this capture.
+    pub fn spool_path(&self) -> Option<&Path> {
+        self.spool.as_deref().map(ChunkSpool::path)
+    }
+
+    /// Clear any cached decompressed / disk-faulted 1 MiB slabs in the read LRU cache.
+    pub fn clear_read_cache(&self) {
+        self.cache.clear();
     }
 
     pub fn duration_seconds(&self) -> f64 {
@@ -104,6 +249,29 @@ impl CaptureStore {
         Ok(())
     }
 
+    fn invalidate_precomputed_chunk(&mut self, channel: usize, chunk_idx: usize) {
+        if let Some(slot) = self
+            .precomputed_l0
+            .get_mut(channel)
+            .and_then(|v| v.get_mut(chunk_idx))
+        {
+            *slot = None;
+        }
+    }
+
+    fn sync_precomputed_after_truncate(&mut self) {
+        for (ch, plane) in self.planes.iter().enumerate() {
+            let n_chunks = plane.num_chunks();
+            let pre = &mut self.precomputed_l0[ch];
+            if pre.len() > n_chunks {
+                pre.truncate(n_chunks);
+            }
+            if let Some(last) = pre.last_mut() {
+                *last = None;
+            }
+        }
+    }
+
     /// Set a single sample bit on a channel (grows `sample_count` if `sample >= sample_count`).
     #[inline]
     pub fn set_sample(&mut self, channel: usize, sample: u64, high: bool) -> Result<()> {
@@ -113,20 +281,22 @@ impl CaptureStore {
         let word_idx = (sample / 64) as usize;
         let bit_off = (sample % 64) as u32;
         if sample >= self.sample_count {
-            self.sample_count = sample + 1;
-            let needed = (self.sample_count as usize).div_ceil(64);
-            for w in &mut self.words {
-                if w.len() < needed {
-                    w.resize(needed, 0);
+            let needed = ((sample + 1) as usize).div_ceil(64);
+            let prev_words = self.planes[0].len_words();
+            for (ch, plane) in self.planes.iter_mut().enumerate() {
+                if let Err(e) = plane.try_resize_zero(needed) {
+                    for rollback in &mut self.planes[..=ch] {
+                        rollback.truncate_words(prev_words);
+                    }
+                    self.sync_precomputed_after_truncate();
+                    return Err(e);
                 }
             }
+            self.sample_count = sample + 1;
         }
-        if high {
-            self.words[channel][word_idx] |= 1u64 << bit_off;
-        } else {
-            self.words[channel][word_idx] &= !(1u64 << bit_off);
-        }
+        self.planes[channel].try_set_bit(word_idx, bit_off, high)?;
         self.pyramids[channel] = None;
+        self.invalidate_precomputed_chunk(channel, word_idx >> BITPLANE_CHUNK_SHIFT);
         Ok(())
     }
 
@@ -139,17 +309,40 @@ impl CaptureStore {
             return Ok(());
         }
         if end > self.sample_count {
-            self.sample_count = end;
-            let needed = (self.sample_count as usize).div_ceil(64);
-            for w in &mut self.words {
-                if w.len() < needed {
-                    w.resize(needed, 0);
+            let needed = (end as usize).div_ceil(64);
+            let prev_words = self.planes[0].len_words();
+            for (ch, plane) in self.planes.iter_mut().enumerate() {
+                if let Err(e) = plane.try_resize_zero(needed) {
+                    for rollback in &mut self.planes[..=ch] {
+                        rollback.truncate_words(prev_words);
+                    }
+                    self.sync_precomputed_after_truncate();
+                    return Err(e);
                 }
             }
+            self.sample_count = end;
         }
-        let ch_words = &mut self.words[channel];
+        let chunk_samples = (BITPLANE_CHUNK_WORDS as u64) * 64;
+        let first_chunk = (start / chunk_samples) as usize;
+        let last_chunk = ((end - 1) / chunk_samples) as usize;
+
+        let plane = &mut self.planes[channel];
         let mut pos = start;
         while pos < end {
+            let chunk_idx = (pos / chunk_samples) as usize;
+            let c_start = (chunk_idx as u64) * chunk_samples;
+            let chunk_len_samples = plane
+                .chunk(chunk_idx)
+                .map_or(0, |c| (c.len_words() as u64) * 64);
+            let c_end = c_start + chunk_len_samples;
+
+            // Fast O(1) constant-chunk collapse when filling an entire existing chunk.
+            if pos == c_start && end >= c_end && chunk_len_samples > 0 {
+                plane.set_whole_chunk_const(chunk_idx, high);
+                pos = c_end;
+                continue;
+            }
+
             let word_idx = (pos / 64) as usize;
             let bit_off = (pos % 64) as u32;
             let take = ((64 - bit_off) as u64).min(end - pos) as u32;
@@ -158,26 +351,30 @@ impl CaptureStore {
             } else {
                 ((1u64 << take) - 1) << bit_off
             };
-            if high {
-                ch_words[word_idx] |= mask;
-            } else {
-                ch_words[word_idx] &= !mask;
-            }
+            plane.try_mask_word(word_idx, mask, high)?;
             pos += take as u64;
         }
         self.pyramids[channel] = None;
+        for c in first_chunk..=last_chunk {
+            self.invalidate_precomputed_chunk(channel, c);
+        }
         Ok(())
     }
 
-    /// Pre-allocate planar bitplane storage for at least `additional_samples` more samples.
-    pub fn reserve_samples(&mut self, additional_samples: u64) {
-        let target_samples = self.sample_count.saturating_add(additional_samples);
-        let needed_words = (target_samples as usize).div_ceil(64);
-        for w in &mut self.words {
-            if w.capacity() < needed_words {
-                w.reserve(needed_words - w.len());
-            }
+    /// Fallibly pre-allocate chunk-0 storage for up to one slab (`BITPLANE_CHUNK_WORDS * 64` samples).
+    pub fn try_reserve_samples(&mut self, additional_samples: u64) -> Result<()> {
+        let max_samples = (BITPLANE_CHUNK_WORDS as u64) * 64;
+        let capped = additional_samples.min(max_samples);
+        let needed_words = (capped as usize).div_ceil(64);
+        for plane in &mut self.planes {
+            plane.try_reserve_words(needed_words)?;
         }
+        Ok(())
+    }
+
+    /// Pre-allocate planar bitplane storage in chunk 0 (up to one 1 MiB slab per channel).
+    pub fn reserve_samples(&mut self, additional_samples: u64) {
+        let _ = self.try_reserve_samples(additional_samples);
     }
 
     /// Append interleaved samples where each sample is a bitmask in `u64` (bit `i` = channel `i`).
@@ -188,21 +385,30 @@ impl CaptureStore {
         let start = self.sample_count;
         let new_count = start + samples.len() as u64;
         let needed_words = (new_count as usize).div_ceil(64);
-        for w in &mut self.words {
-            if w.len() < needed_words {
-                w.resize(needed_words, 0);
+        let prev_words = self.planes[0].len_words();
+        for (ch, plane) in self.planes.iter_mut().enumerate() {
+            if plane.try_resize_zero(needed_words).is_err() {
+                for rollback in &mut self.planes[..=ch] {
+                    rollback.truncate_words(prev_words);
+                }
+                self.sync_precomputed_after_truncate();
+                return;
             }
         }
         let n_ch = self.channels.len();
         for (offset, &mask) in samples.iter().enumerate() {
             let idx = start + offset as u64;
             let word_idx = (idx / 64) as usize;
-            let bit = 1u64 << ((idx % 64) as u32);
+            let bit_off = (idx % 64) as u32;
             let mut m = mask;
             while m != 0 {
                 let ch = m.trailing_zeros() as usize;
-                if ch < n_ch {
-                    self.words[ch][word_idx] |= bit;
+                if ch < n_ch && self.planes[ch].try_set_bit(word_idx, bit_off, true).is_err() {
+                    for rollback in &mut self.planes {
+                        rollback.truncate_words(prev_words);
+                    }
+                    self.sync_precomputed_after_truncate();
+                    return;
                 }
                 m &= m - 1;
             }
@@ -217,14 +423,38 @@ impl CaptureStore {
     /// and a 12-op SWAR 8x8 bit-matrix transpose for active blocks on 1-byte (<=8ch) and
     /// 2-byte (<=16ch) captures.
     pub fn push_interleaved_bytes(&mut self, data: &[u8], unit_bytes: usize) {
+        let _ = self.try_push_interleaved_bytes(data, unit_bytes);
+    }
+
+    /// Fallible variant of [`Self::push_interleaved_bytes`] with atomic multi-channel rollback on OOM.
+    pub fn try_push_interleaved_bytes(&mut self, data: &[u8], unit_bytes: usize) -> Result<()> {
         if data.is_empty() || unit_bytes == 0 || unit_bytes > 8 {
-            return;
+            return Ok(());
         }
         let total_samples = data.len() / unit_bytes;
         if total_samples == 0 {
-            return;
+            return Ok(());
         }
 
+        let prev_sample_count = self.sample_count;
+        let prev_words = self.planes[0].len_words();
+        let res = self.try_push_interleaved_bytes_inner(data, unit_bytes, total_samples);
+        if res.is_err() {
+            for plane in &mut self.planes {
+                plane.truncate_words(prev_words);
+            }
+            self.sync_precomputed_after_truncate();
+            self.sample_count = prev_sample_count;
+        }
+        res
+    }
+
+    fn try_push_interleaved_bytes_inner(
+        &mut self,
+        data: &[u8],
+        unit_bytes: usize,
+        total_samples: usize,
+    ) -> Result<()> {
         let n_ch = self.channels.len();
         let mut consumed = 0usize;
 
@@ -232,20 +462,13 @@ impl CaptureStore {
         let head_rem = (self.sample_count % 64) as usize;
         if head_rem != 0 {
             let take = (64 - head_rem).min(total_samples);
-            self.push_interleaved_bytes_scalar(&data[..take * unit_bytes], unit_bytes);
+            self.try_push_interleaved_bytes_scalar(&data[..take * unit_bytes], unit_bytes)?;
             consumed += take;
         }
 
         let aligned_samples = total_samples - consumed;
         let full_blocks = aligned_samples / 64;
         if full_blocks > 0 && (unit_bytes == 1 || unit_bytes == 2) {
-            let target_words = (self.sample_count as usize / 64) + full_blocks;
-            for w in &mut self.words {
-                if w.capacity() < target_words {
-                    w.reserve(target_words - w.len());
-                }
-            }
-
             if unit_bytes == 1 {
                 let ch_limit = n_ch.min(8);
                 let base_slice = &data[consumed..consumed + full_blocks * 64];
@@ -261,12 +484,12 @@ impl CaptureStore {
                     }
 
                     if all_same {
-                        for (ch, words) in self.words.iter_mut().enumerate().take(ch_limit) {
+                        for (ch, plane) in self.planes.iter_mut().enumerate().take(ch_limit) {
                             let word = if ((b0 >> ch) & 1) != 0 { u64::MAX } else { 0 };
-                            words.push(word);
+                            plane.try_push_word(word)?;
                         }
-                        for words in self.words.iter_mut().take(n_ch).skip(ch_limit) {
-                            words.push(0);
+                        for plane in self.planes.iter_mut().take(n_ch).skip(ch_limit) {
+                            plane.try_push_word(0)?;
                         }
                     } else {
                         let mut planar = [0u64; 8];
@@ -279,14 +502,14 @@ impl CaptureStore {
                             }
                         }
                         for (ch, &word) in planar.iter().enumerate().take(ch_limit) {
-                            self.words[ch].push(word);
+                            self.planes[ch].try_push_word(word)?;
                         }
-                        for words in self.words.iter_mut().take(n_ch).skip(ch_limit) {
-                            words.push(0);
+                        for plane in self.planes.iter_mut().take(n_ch).skip(ch_limit) {
+                            plane.try_push_word(0)?;
                         }
                     }
+                    self.sample_count += 64;
                 }
-                self.sample_count += (full_blocks * 64) as u64;
                 consumed += full_blocks * 64;
             } else {
                 // unit_bytes == 2 (up to 16 channels)
@@ -307,12 +530,12 @@ impl CaptureStore {
 
                     if all_same {
                         let mask = u16::from_le_bytes([b0, b1]);
-                        for (ch, words) in self.words.iter_mut().enumerate().take(ch_hi) {
+                        for (ch, plane) in self.planes.iter_mut().enumerate().take(ch_hi) {
                             let word = if ((mask >> ch) & 1) != 0 { u64::MAX } else { 0 };
-                            words.push(word);
+                            plane.try_push_word(word)?;
                         }
-                        for words in self.words.iter_mut().take(n_ch).skip(ch_hi) {
-                            words.push(0);
+                        for plane in self.planes.iter_mut().take(n_ch).skip(ch_hi) {
+                            plane.try_push_word(0)?;
                         }
                     } else {
                         let mut planar = [0u64; 16];
@@ -336,39 +559,45 @@ impl CaptureStore {
                             }
                         }
                         for (ch, &word) in planar.iter().enumerate().take(ch_hi) {
-                            self.words[ch].push(word);
+                            self.planes[ch].try_push_word(word)?;
                         }
-                        for words in self.words.iter_mut().take(n_ch).skip(ch_hi) {
-                            words.push(0);
+                        for plane in self.planes.iter_mut().take(n_ch).skip(ch_hi) {
+                            plane.try_push_word(0)?;
                         }
                     }
+                    self.sample_count += 64;
                 }
-                self.sample_count += (full_blocks * 64) as u64;
                 consumed += full_blocks * 64;
             }
         }
 
         if consumed < total_samples {
-            self.push_interleaved_bytes_scalar(
+            self.try_push_interleaved_bytes_scalar(
                 &data[consumed * unit_bytes..total_samples * unit_bytes],
                 unit_bytes,
-            );
+            )?;
         }
 
         self.pyramids.fill(None);
+        Ok(())
     }
 
-    fn push_interleaved_bytes_scalar(&mut self, data: &[u8], unit_bytes: usize) {
+    fn try_push_interleaved_bytes_scalar(&mut self, data: &[u8], unit_bytes: usize) -> Result<()> {
         let count = data.len() / unit_bytes;
         if count == 0 {
-            return;
+            return Ok(());
         }
         let start = self.sample_count;
         let new_count = start + count as u64;
         let needed_words = (new_count as usize).div_ceil(64);
-        for w in &mut self.words {
-            if w.len() < needed_words {
-                w.resize(needed_words, 0);
+        let prev_words = self.planes[0].len_words();
+        for (ch, plane) in self.planes.iter_mut().enumerate() {
+            if let Err(e) = plane.try_resize_zero(needed_words) {
+                for rollback in &mut self.planes[..=ch] {
+                    rollback.truncate_words(prev_words);
+                }
+                self.sync_precomputed_after_truncate();
+                return Err(e);
             }
         }
         let n_ch = self.channels.len();
@@ -381,16 +610,17 @@ impl CaptureStore {
             }
             let idx = start + offset as u64;
             let word_idx = (idx / 64) as usize;
-            let bit = 1u64 << ((idx % 64) as u32);
+            let bit_off = (idx % 64) as u32;
             while m != 0 {
                 let ch = m.trailing_zeros() as usize;
                 if ch < n_ch {
-                    self.words[ch][word_idx] |= bit;
+                    self.planes[ch].try_set_bit(word_idx, bit_off, true)?;
                 }
                 m &= m - 1;
             }
         }
         self.sample_count = new_count;
+        Ok(())
     }
 
     /// Append a planar 64-sample block across all channels (zero-transpose DSLogic ingest path).
@@ -413,8 +643,15 @@ impl CaptureStore {
             } else {
                 (1u64 << valid_samples) - 1
             };
+            let prev_words = self.planes[0].len_words();
             for (ch, &w) in channel_words.iter().enumerate() {
-                self.words[ch].push(w & mask);
+                if let Err(e) = self.planes[ch].try_push_word(w & mask) {
+                    for rollback in &mut self.planes[..=ch] {
+                        rollback.truncate_words(prev_words);
+                    }
+                    self.sync_precomputed_after_truncate();
+                    return Err(e);
+                }
                 self.pyramids[ch] = None;
             }
             self.sample_count += valid_samples;
@@ -431,6 +668,142 @@ impl CaptureStore {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Compactor & Spooling Hooks
+    // -------------------------------------------------------------------------
+
+    /// Number of completely finalized 1 MiB chunks (`8,388,608` samples each) across all channels.
+    #[inline]
+    pub fn sealed_full_chunks(&self) -> usize {
+        let chunk_samples = (BITPLANE_CHUNK_WORDS as u64) * 64;
+        (self.sample_count / chunk_samples) as usize
+    }
+
+    /// Chronologically promote the earliest sealed full `Raw` chunk across all channels to
+    /// `SealedRaw(Arc<Vec<u64>>)` so [`crate::CaptureCompactor`] can process it lock-free.
+    pub fn seal_next_raw_chunk(&mut self) -> Option<(usize, usize, Arc<Vec<u64>>)> {
+        let max_sealed = self.sealed_full_chunks();
+        if max_sealed == 0 {
+            return None;
+        }
+        let n_ch = self.planes.len();
+        for chunk_idx in 0..max_sealed {
+            for ch in 0..n_ch {
+                let is_raw = matches!(
+                    self.planes[ch].chunk(chunk_idx),
+                    Some(BitChunk::Raw(v)) if v.len() == BITPLANE_CHUNK_WORDS
+                );
+                if is_raw {
+                    if let Some((idx, arc)) = self.planes[ch].seal_next_raw_chunk(chunk_idx + 1) {
+                        return Some((ch, idx, arc));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Install a precomputed Level-0 chunk summary produced by [`crate::CaptureCompactor`].
+    pub fn install_precomputed_l0(
+        &mut self,
+        channel: usize,
+        chunk_idx: usize,
+        summary: ChunkL0Summary,
+    ) {
+        if let Some(vec) = self.precomputed_l0.get_mut(channel) {
+            if vec.len() <= chunk_idx {
+                vec.resize_with(chunk_idx + 1, || None);
+            }
+            vec[chunk_idx] = Some(summary);
+        }
+    }
+
+    /// Install a compacted [`BitChunk`] produced by [`crate::CaptureCompactor`].
+    pub fn apply_compacted_chunk(
+        &mut self,
+        channel: usize,
+        chunk_idx: usize,
+        expected_words: usize,
+        replacement: BitChunk,
+    ) -> bool {
+        self.planes
+            .get_mut(channel)
+            .is_some_and(|p| p.apply_compacted_chunk(chunk_idx, expected_words, replacement))
+    }
+
+    /// Chronologically find the oldest sealed in-RAM chunk (`Lz4` or `SealedRaw`) eligible to be
+    /// spilled to disk across all channels.
+    pub fn oldest_spill_candidate(
+        &self,
+        keep_recent_chunks: usize,
+    ) -> Option<(usize, usize, SpillPayload)> {
+        let mut best: Option<(usize, usize, SpillPayload)> = None;
+        for (ch, plane) in self.planes.iter().enumerate() {
+            if let Some((chunk_idx, payload)) = plane.oldest_spill_candidate(keep_recent_chunks) {
+                let better = match &best {
+                    None => true,
+                    Some((_, best_idx, _)) => chunk_idx < *best_idx,
+                };
+                if better {
+                    best = Some((ch, chunk_idx, payload));
+                    if chunk_idx == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Lazily create (or return) the temporary [`ChunkSpool`] backing this capture and attach it
+    /// to every channel bitplane.
+    pub fn ensure_spool_in(
+        &mut self,
+        dir: Option<&Path>,
+        max_spool_bytes: Option<u64>,
+    ) -> Result<Arc<ChunkSpool>> {
+        if let Some(existing) = &self.spool {
+            return Ok(Arc::clone(existing));
+        }
+        let spool = match dir {
+            Some(d) => ChunkSpool::create_in(
+                d,
+                max_spool_bytes,
+                if max_spool_bytes.is_some() {
+                    0
+                } else {
+                    MIN_DISK_FREE_HEADROOM_BYTES
+                },
+            )?,
+            None => ChunkSpool::create(max_spool_bytes)?,
+        };
+        let arc = Arc::new(spool);
+        for plane in &mut self.planes {
+            plane.attach_spool(Arc::clone(&arc));
+        }
+        self.spool = Some(Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Swap a sealed in-RAM chunk to `BitChunk::Spilled` after writing its payload to disk.
+    pub fn apply_spilled_chunk(
+        &mut self,
+        channel: usize,
+        chunk_idx: usize,
+        expected_words: usize,
+        offset: u64,
+        byte_len: u32,
+        compressed: bool,
+    ) -> bool {
+        self.planes.get_mut(channel).is_some_and(|p| {
+            p.apply_spilled_chunk(chunk_idx, expected_words, offset, byte_len, compressed)
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Queries & Analysis
+    // -------------------------------------------------------------------------
+
     /// Read logic level (`0` or `1`) at `sample` on `channel`.
     #[inline]
     pub fn sample_at(&self, channel: usize, sample: u64) -> Result<u8> {
@@ -440,7 +813,7 @@ impl CaptureStore {
         if sample >= self.sample_count {
             return Ok(0);
         }
-        Ok(bit_at(&self.words[channel], sample))
+        Ok(bit_at(&self.planes[channel], sample))
     }
 
     /// Read all channels at `sample` packed into a `u64` bitmask (bit `i` = channel `i`).
@@ -452,23 +825,42 @@ impl CaptureStore {
         let word_idx = (sample / 64) as usize;
         let bit_off = (sample % 64) as u32;
         let mut mask = 0u64;
-        for (ch, ch_words) in self.words.iter().enumerate().take(64) {
-            if let Some(&w) = ch_words.get(word_idx) {
+        for (ch, plane) in self.planes.iter().enumerate().take(64) {
+            if let Some(w) = plane.get_word(word_idx) {
                 mask |= ((w >> bit_off) & 1) << ch;
             }
         }
         mask
     }
 
-    /// Access raw planar 64-sample words for a channel.
-    pub fn channel_words(&self, channel: usize) -> Result<&[u64]> {
-        self.words
+    /// Copy raw planar 64-sample words for a channel into a contiguous `Vec<u64>`.
+    pub fn channel_words(&self, channel: usize) -> Result<Vec<u64>> {
+        self.planes
             .get(channel)
-            .map(Vec::as_slice)
+            .map(BitPlane::to_vec)
+            .ok_or(CoreError::ChannelOutOfRange(channel, self.channels.len()))
+    }
+
+    /// Access the tiered chunk descriptors for a channel.
+    pub fn channel_chunks(&self, channel: usize) -> Result<&[BitChunk]> {
+        self.planes
+            .get(channel)
+            .map(BitPlane::chunks)
+            .ok_or(CoreError::ChannelOutOfRange(channel, self.channels.len()))
+    }
+
+    /// Number of 1 MiB chunks currently allocated or collapsed on `channel`.
+    pub fn channel_chunk_count(&self, channel: usize) -> Result<usize> {
+        self.planes
+            .get(channel)
+            .map(BitPlane::num_chunks)
             .ok_or(CoreError::ChannelOutOfRange(channel, self.channels.len()))
     }
 
     /// Build or refresh all summary pyramids upfront (parallel across channels for large captures).
+    ///
+    /// Reuses any precomputed chunk L0 summaries built during live streaming without touching
+    /// compressed or disk-spilled slabs.
     pub fn build_pyramids(&mut self) {
         let missing: Vec<usize> = (0..self.channels.len())
             .filter(|&ch| self.pyramids[ch].is_none())
@@ -478,12 +870,22 @@ impl CaptureStore {
         }
         let sample_count = self.sample_count;
         if sample_count >= 500_000 && missing.len() > 1 {
+            let mut taken_pre: Vec<(usize, Vec<Option<ChunkL0Summary>>)> = missing
+                .iter()
+                .map(|&ch| (ch, std::mem::take(&mut self.precomputed_l0[ch])))
+                .collect();
             let built: Vec<(usize, ChannelPyramid)> = std::thread::scope(|s| {
-                let handles: Vec<_> = missing
-                    .iter()
-                    .map(|&ch| {
-                        let words = self.words[ch].as_slice();
-                        s.spawn(move || (ch, ChannelPyramid::build(words, sample_count)))
+                let handles: Vec<_> = taken_pre
+                    .iter_mut()
+                    .map(|(ch, pre)| {
+                        let ch_idx = *ch;
+                        let plane = &self.planes[ch_idx];
+                        s.spawn(move || {
+                            (
+                                ch_idx,
+                                ChannelPyramid::build_with_precomputed(plane, sample_count, pre),
+                            )
+                        })
                     })
                     .collect();
                 handles
@@ -496,13 +898,18 @@ impl CaptureStore {
             }
         } else {
             for ch in missing {
-                self.pyramids[ch] = Some(ChannelPyramid::build(&self.words[ch], sample_count));
+                let mut pre = std::mem::take(&mut self.precomputed_l0[ch]);
+                self.pyramids[ch] = Some(ChannelPyramid::build_with_precomputed(
+                    &self.planes[ch],
+                    sample_count,
+                    &mut pre,
+                ));
             }
         }
     }
 
     /// O(1) channel summary `(initial_level, final_level, exact_edge_count)` when pyramids are built,
-    /// or a zero-allocation bit-parallel pass otherwise.
+    /// or a chunk-aware bit-parallel pass (O(1) per constant chunk) otherwise.
     pub fn quick_channel_summary(&self, channel: usize) -> Result<(u8, u8, u64)> {
         if channel >= self.channels.len() {
             return Err(CoreError::ChannelOutOfRange(channel, self.channels.len()));
@@ -510,24 +917,45 @@ impl CaptureStore {
         if self.sample_count == 0 {
             return Ok((0, 0, 0));
         }
-        let words = &self.words[channel];
-        let initial = bit_at(words, 0);
-        let final_lvl = bit_at(words, self.sample_count - 1);
+        let plane = &self.planes[channel];
+        let initial = bit_at(plane, 0);
+        let final_lvl = bit_at(plane, self.sample_count - 1);
         if let Some(pyr) = &self.pyramids[channel] {
             return Ok((initial, final_lvl, pyr.total_edges()));
         }
-        // Zero-allocation fallback if pyramid hasn't been built yet.
+
         let full_words = (self.sample_count / 64) as usize;
         let rem_bits = (self.sample_count % 64) as u32;
         let mut prev_bit = initial as u64;
         let mut edges = 0u64;
-        for &w in &words[..full_words] {
-            let shifted = (w << 1) | prev_bit;
-            edges += (w ^ shifted).count_ones() as u64;
-            prev_bit = (w >> 63) & 1;
+        let mut seen = 0usize;
+
+        for chunk_idx in 0..plane.num_chunks() {
+            if seen >= full_words {
+                break;
+            }
+            let resolved = plane.resolve_chunk(chunk_idx)?;
+            let take = resolved.len_words().min(full_words - seen);
+            if take == 0 {
+                continue;
+            }
+            if let Some(val) = resolved.const_value() {
+                let bit = val & 1;
+                if bit != prev_bit {
+                    edges += 1;
+                }
+                prev_bit = bit;
+            } else if let Some(slice) = resolved.as_slice() {
+                for &w in &slice[..take] {
+                    let shifted = (w << 1) | prev_bit;
+                    edges += (w ^ shifted).count_ones() as u64;
+                    prev_bit = (w >> 63) & 1;
+                }
+            }
+            seen += take;
         }
         if rem_bits > 0 {
-            let w = words[full_words];
+            let w = plane.word_at(full_words);
             let mask = (1u64 << rem_bits) - 1;
             let shifted = (w << 1) | prev_bit;
             edges += ((w ^ shifted) & mask).count_ones() as u64;
@@ -547,12 +975,16 @@ impl CaptureStore {
             return Err(CoreError::ChannelOutOfRange(channel, self.channels.len()));
         }
         if self.pyramids[channel].is_none() {
-            self.pyramids[channel] =
-                Some(ChannelPyramid::build(&self.words[channel], self.sample_count));
+            let mut pre = std::mem::take(&mut self.precomputed_l0[channel]);
+            self.pyramids[channel] = Some(ChannelPyramid::build_with_precomputed(
+                &self.planes[channel],
+                self.sample_count,
+                &mut pre,
+            ));
         }
         let pyramid = self.pyramids[channel].as_ref().expect("pyramid built");
         Ok(pyramid.query(
-            &self.words[channel],
+            &self.planes[channel],
             self.sample_count,
             start_sample,
             end_sample,
@@ -561,8 +993,8 @@ impl CaptureStore {
     }
 
     /// Read-only `query_bins` usable under a shared `&CaptureStore` lock once `build_pyramids()`
-    /// has run (falls back to a fast O(num_bins) strided preview when pyramids are not yet built
-    /// during live USB streaming so UI queries never stall hardware acquisition).
+    /// has run. During live streaming, uses precomputed chunk L0 summaries and constant-chunk
+    /// metadata so zoomed-out overview rendering never faults spilled chunks off disk.
     pub fn query_bins_readonly(
         &self,
         channel: usize,
@@ -575,7 +1007,7 @@ impl CaptureStore {
         }
         if let Some(pyramid) = &self.pyramids[channel] {
             return Ok(pyramid.query(
-                &self.words[channel],
+                &self.planes[channel],
                 self.sample_count,
                 start_sample,
                 end_sample,
@@ -583,7 +1015,7 @@ impl CaptureStore {
             ));
         }
 
-        let words = &self.words[channel];
+        let plane = &self.planes[channel];
         let start = start_sample.min(self.sample_count);
         let end = end_sample.min(self.sample_count);
         if self.sample_count == 0 || num_bins == 0 || start >= end {
@@ -591,53 +1023,18 @@ impl CaptureStore {
         }
         let span = end - start;
         let actual_bins = (num_bins as u64).min(span) as usize;
-        // Exact raw reduction when zoomed in (< ~512 samples/bin), bounded O(num_bins) strided
-        // sampling when zoomed far out on a live unindexed stream.
         if span / (actual_bins as u64).max(1) <= 512 {
             let empty = ChannelPyramid::default();
-            return Ok(empty.query(words, self.sample_count, start, end, num_bins));
+            return Ok(empty.query(plane, self.sample_count, start, end, num_bins));
         }
 
+        let precomputed = &self.precomputed_l0[channel];
         let mut out = Vec::with_capacity(actual_bins);
         for i in 0..actual_bins {
             let bin_start = start + ((span as u128 * i as u128) / actual_bins as u128) as u64;
             let bin_end = start + ((span as u128 * (i as u128 + 1)) / actual_bins as u128) as u64;
             let bin_end = bin_end.max(bin_start + 1).min(end);
-
-            let first = bit_at(words, bin_start);
-            let last = bit_at(words, bin_end - 1);
-            let w_start = (bin_start / 64) as usize;
-            let w_end = ((bin_end - 1) / 64) as usize;
-            let w_count = w_end.saturating_sub(w_start) + 1;
-            let stride = (w_count / 6).max(1);
-
-            let mut min_val = first.min(last);
-            let mut max_val = first.max(last);
-            let mut transitions = u16::from(first != last);
-            let mut w_idx = w_start;
-            while w_idx <= w_end {
-                let w = words[w_idx];
-                if w != 0 {
-                    max_val = 1;
-                }
-                if w != u64::MAX {
-                    min_val = 0;
-                }
-                if w != 0 && w != u64::MAX {
-                    transitions = transitions.max(1);
-                }
-                if min_val == 0 && max_val == 1 && transitions > 0 {
-                    break;
-                }
-                w_idx = w_idx.saturating_add(stride);
-            }
-            out.push(SummaryBin {
-                min: min_val,
-                max: max_val,
-                first,
-                last,
-                edge_count: transitions,
-            });
+            out.push(summarize_live_bin(plane, precomputed, bin_start, bin_end));
         }
         Ok(out)
     }
@@ -658,7 +1055,7 @@ impl CaptureStore {
             return Ok(Vec::new());
         }
 
-        let words = &self.words[channel];
+        let plane = &self.planes[channel];
         let s_start = start.max(1).min(self.sample_count);
         let s_end = end.min(self.sample_count);
         if s_start >= s_end {
@@ -666,43 +1063,89 @@ impl CaptureStore {
         }
 
         let limit = max_edges.unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut edges = Vec::new();
 
         let first_word = (s_start / 64) as usize;
         let last_word = ((s_end - 1) / 64) as usize;
+        let mut chunk_idx = first_word >> BITPLANE_CHUNK_SHIFT;
+        let last_chunk_idx = last_word >> BITPLANE_CHUNK_SHIFT;
 
-        for w_idx in first_word..=last_word {
-            let word = words[w_idx];
-            let prev_bit = if w_idx == 0 {
-                word & 1
-            } else {
-                (words[w_idx - 1] >> 63) & 1
+        while chunk_idx <= last_chunk_idx {
+            let resolved = plane.resolve_chunk(chunk_idx)?;
+            let chunk_base_word = chunk_idx << BITPLANE_CHUNK_SHIFT;
+            let chunk_start_sample = (chunk_base_word as u64) * 64;
+
+            if let Some(const_val) = resolved.const_value() {
+                let const_bit = (const_val & 1) as u8;
+                if chunk_start_sample >= s_start
+                    && chunk_start_sample < s_end
+                    && bit_at(plane, chunk_start_sample - 1) != const_bit
+                {
+                    edges.push(Edge {
+                        sample: chunk_start_sample,
+                        level: const_bit,
+                    });
+                    if edges.len() >= limit {
+                        return Ok(edges);
+                    }
+                }
+                chunk_idx += 1;
+                continue;
+            }
+
+            let Some(slice) = resolved.as_slice() else {
+                chunk_idx += 1;
+                continue;
             };
-            let shifted = (word << 1) | prev_bit;
-            let mut diff = word ^ shifted;
-
-            let word_base = (w_idx as u64) * 64;
-            if w_idx == first_word {
-                let low_bit = (s_start - word_base) as u32;
-                diff &= !((1u64 << low_bit) - 1);
-            }
-            if w_idx == last_word {
-                let valid_bits = (s_end - word_base) as u32;
-                if valid_bits < 64 {
-                    diff &= (1u64 << valid_bits) - 1;
-                }
+            let lo_off = first_word.saturating_sub(chunk_base_word);
+            let hi_off = (last_word - chunk_base_word).min(slice.len().saturating_sub(1));
+            if slice.is_empty() || lo_off > hi_off {
+                chunk_idx += 1;
+                continue;
             }
 
-            while diff != 0 {
-                let tz = diff.trailing_zeros() as u64;
-                let sample = word_base + tz;
-                let level = ((word >> tz) & 1) as u8;
-                edges.push(Edge { sample, level });
-                if edges.len() >= limit {
-                    return Ok(edges);
+            let first_w_idx = chunk_base_word + lo_off;
+            let mut prev_bit = if first_w_idx == 0 {
+                slice[lo_off] & 1
+            } else if lo_off > 0 {
+                (slice[lo_off - 1] >> 63) & 1
+            } else {
+                (plane.word_at(first_w_idx - 1) >> 63) & 1
+            };
+
+            for (rel, &word) in slice[lo_off..=hi_off].iter().enumerate() {
+                let w_idx = first_w_idx + rel;
+                let shifted = (word << 1) | prev_bit;
+                let mut diff = word ^ shifted;
+                prev_bit = (word >> 63) & 1;
+
+                let word_base = (w_idx as u64) * 64;
+                if w_idx == first_word {
+                    let low_bit = (s_start - word_base) as u32;
+                    diff &= !((1u64 << low_bit) - 1);
                 }
-                diff &= diff - 1;
+                if w_idx == last_word {
+                    let valid_bits = (s_end - word_base) as u32;
+                    if valid_bits < 64 {
+                        diff &= (1u64 << valid_bits) - 1;
+                    }
+                }
+
+                while diff != 0 {
+                    let tz = diff.trailing_zeros() as u64;
+                    let sample = word_base + tz;
+                    let level = ((word >> tz) & 1) as u8;
+                    edges.push(Edge { sample, level });
+                    if edges.len() >= limit {
+                        return Ok(edges);
+                    }
+                    diff &= diff - 1;
+                }
             }
+            chunk_idx += 1;
         }
 
         Ok(edges)
@@ -722,42 +1165,15 @@ impl CaptureStore {
             return Ok(None);
         }
 
-        let words = &self.words[channel];
+        let plane = &self.planes[channel];
         if let Some(pyr) = &self.pyramids[channel] {
             return Ok(pyr
-                .find_prev_edge(words, self.sample_count, max_sample_inclusive)
+                .find_prev_edge(plane, self.sample_count, max_sample_inclusive)
                 .map(|(sample, level)| Edge { sample, level }));
         }
 
         let limit = max_sample_inclusive.min(self.sample_count - 1);
-        let last_word = (limit / 64) as usize;
-
-        for w_idx in (0..=last_word).rev() {
-            let word = words[w_idx];
-            let prev_bit = if w_idx == 0 {
-                word & 1
-            } else {
-                (words[w_idx - 1] >> 63) & 1
-            };
-            let shifted = (word << 1) | prev_bit;
-            let mut diff = word ^ shifted;
-
-            if w_idx == last_word {
-                let max_bit = (limit % 64) as u32;
-                if max_bit < 63 {
-                    diff &= (1u64 << (max_bit + 1)) - 1;
-                }
-            }
-
-            if diff != 0 {
-                let bit = 63 - diff.leading_zeros() as u64;
-                let sample = (w_idx as u64) * 64 + bit;
-                let level = ((word >> bit) & 1) as u8;
-                return Ok(Some(Edge { sample, level }));
-            }
-        }
-
-        Ok(None)
+        Ok(scan_prev_edge_raw(plane, 1, limit).map(|(sample, level)| Edge { sample, level }))
     }
 
     /// Bit-parallel forward scan returning the earliest edge on `channel` with `sample >= min_sample_inclusive`.
@@ -774,48 +1190,16 @@ impl CaptureStore {
             return Ok(None);
         }
 
-        let words = &self.words[channel];
+        let plane = &self.planes[channel];
         if let Some(pyr) = &self.pyramids[channel] {
             return Ok(pyr
-                .find_next_edge(words, self.sample_count, min_sample_inclusive)
+                .find_next_edge(plane, self.sample_count, min_sample_inclusive)
                 .map(|(sample, level)| Edge { sample, level }));
         }
 
         let s_start = min_sample_inclusive.max(1);
-        let first_word = (s_start / 64) as usize;
-        let last_word = ((self.sample_count - 1) / 64) as usize;
-
-        for w_idx in first_word..=last_word {
-            let word = words[w_idx];
-            let prev_bit = if w_idx == 0 {
-                word & 1
-            } else {
-                (words[w_idx - 1] >> 63) & 1
-            };
-            let shifted = (word << 1) | prev_bit;
-            let mut diff = word ^ shifted;
-
-            let word_base = (w_idx as u64) * 64;
-            if w_idx == first_word {
-                let low_bit = (s_start - word_base) as u32;
-                diff &= !((1u64 << low_bit) - 1);
-            }
-            if w_idx == last_word {
-                let valid_bits = (self.sample_count - word_base) as u32;
-                if valid_bits < 64 {
-                    diff &= (1u64 << valid_bits) - 1;
-                }
-            }
-
-            if diff != 0 {
-                let tz = diff.trailing_zeros() as u64;
-                let sample = word_base + tz;
-                let level = ((word >> tz) & 1) as u8;
-                return Ok(Some(Edge { sample, level }));
-            }
-        }
-
-        Ok(None)
+        Ok(scan_next_edge_raw(plane, s_start, self.sample_count)
+            .map(|(sample, level)| Edge { sample, level }))
     }
 
     /// Inspect the contiguous HIGH or LOW pulse containing `sample` on `channel`.
@@ -958,16 +1342,31 @@ impl CaptureStore {
             });
         }
 
-        let words = &self.words[channel];
+        let plane = &self.planes[channel];
         let full_words = (self.sample_count / 64) as usize;
         let rem_bits = (self.sample_count % 64) as u32;
         let mut high_samples: u64 = 0;
-        for &w in &words[..full_words] {
-            high_samples += w.count_ones() as u64;
+        let mut seen = 0usize;
+        for chunk_idx in 0..plane.num_chunks() {
+            if seen >= full_words {
+                break;
+            }
+            let resolved = plane.resolve_chunk(chunk_idx)?;
+            let take = resolved.len_words().min(full_words - seen);
+            if let Some(val) = resolved.const_value() {
+                if val != 0 {
+                    high_samples += (take as u64) * 64;
+                }
+            } else if let Some(slice) = resolved.as_slice() {
+                for &w in &slice[..take] {
+                    high_samples += w.count_ones() as u64;
+                }
+            }
+            seen += take;
         }
         if rem_bits > 0 {
             let mask = (1u64 << rem_bits) - 1;
-            high_samples += (words[full_words] & mask).count_ones() as u64;
+            high_samples += (plane.word_at(full_words) & mask).count_ones() as u64;
         }
 
         let edges = self.edges_in_range(channel, 0, self.sample_count, None)?;
@@ -1008,8 +1407,8 @@ impl CaptureStore {
             channel,
             name: info.name.clone(),
             sample_count: self.sample_count,
-            initial_level: bit_at(words, 0),
-            final_level: bit_at(words, self.sample_count - 1),
+            initial_level: bit_at(plane, 0),
+            final_level: bit_at(plane, self.sample_count - 1),
             edge_count: edges.len() as u64,
             rising_edges: rising,
             falling_edges: falling,
@@ -1035,9 +1434,24 @@ impl CaptureStore {
         mode: crate::types::GlitchMode,
         max_results: usize,
     ) -> Result<Vec<crate::types::GlitchPulse>> {
+        self.find_glitches_in_range(channels, mode, 0, None, max_results)
+    }
+
+    pub fn find_glitches_in_range(
+        &self,
+        channels: &[usize],
+        mode: crate::types::GlitchMode,
+        start_sample: u64,
+        end_sample: Option<u64>,
+        max_results: usize,
+    ) -> Result<Vec<crate::types::GlitchPulse>> {
         use crate::types::{GlitchMode, GlitchPulse};
 
         const MEDIAN_SAMPLE_LIMIT: usize = 32_768;
+
+        let s_end = end_sample
+            .unwrap_or(self.sample_count)
+            .min(self.sample_count);
 
         let sample_us = 1_000_000.0 / self.sample_rate as f64;
         let mut results = Vec::new();
@@ -1046,6 +1460,15 @@ impl CaptureStore {
         } else {
             channels.to_vec()
         };
+
+        if start_sample >= s_end {
+            for &ch in &target_channels {
+                if ch >= self.channels.len() {
+                    return Err(CoreError::ChannelOutOfRange(ch, self.channels.len()));
+                }
+            }
+            return Ok(Vec::new());
+        }
 
         for ch in target_channels {
             let info = self
@@ -1060,6 +1483,8 @@ impl CaptureStore {
                 }
             }
 
+            // First edge on the whole channel: used for the full-channel median
+            // so narrow zoom windows still know the true median pulse width.
             let Some(first_edge) = self.find_next_edge(ch, 1)? else {
                 continue;
             };
@@ -1080,8 +1505,7 @@ impl CaptureStore {
                     if widths.is_empty() {
                         continue;
                     }
-                    if widths.len() < 3 {
-                        // Too few pulses to compute a meaningful median; fall back to 1-sample spike.
+                    if widths.len() < 6 {
                         1.0
                     } else {
                         widths.sort_unstable();
@@ -1096,27 +1520,33 @@ impl CaptureStore {
                 continue;
             }
 
-            let mut prev = first_edge;
-            while let Some(next) = self.find_next_edge(ch, prev.sample + 1)? {
+            let Some(mut prev) = self.find_next_edge(ch, start_sample.max(1))? else {
+                continue;
+            };
+            while prev.sample < s_end {
+                let Some(next) = self.find_next_edge(ch, prev.sample + 1)? else {
+                    break;
+                };
+                if next.sample > s_end {
+                    break;
+                }
                 let width = next.sample.saturating_sub(prev.sample);
-                if width > 0 && (width as f64) <= threshold_samples {
-                    // For RuntRatio, require the pulse to be strictly narrower than the median
-                    // (avoid flagging uniform 1-sample square waves as glitches).
-                    if !(matches!(mode, GlitchMode::RuntRatio { .. })
+                if width > 0
+                    && (width as f64) <= threshold_samples
+                    && !(matches!(mode, GlitchMode::RuntRatio { .. })
                         && (width as f64) >= threshold_samples + 0.5)
-                    {
-                        results.push(GlitchPulse {
-                            channel: ch,
-                            channel_name: info.name.clone(),
-                            start_sample: prev.sample,
-                            end_sample: next.sample,
-                            width_samples: width,
-                            width_us: width as f64 * sample_us,
-                            level: prev.level,
-                        });
-                        if max_results > 0 && results.len() >= max_results {
-                            break;
-                        }
+                {
+                    results.push(GlitchPulse {
+                        channel: ch,
+                        channel_name: info.name.clone(),
+                        start_sample: prev.sample,
+                        end_sample: next.sample,
+                        width_samples: width,
+                        width_us: width as f64 * sample_us,
+                        level: prev.level,
+                    });
+                    if max_results > 0 && results.len() >= max_results {
+                        break;
                     }
                 }
                 prev = next;
@@ -1147,4 +1577,65 @@ fn transpose_8x8(mut x: u64) -> u64 {
     x
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::GlitchMode;
 
+    #[test]
+    fn edges_in_range_zero_limit_returns_empty() {
+        let mut store = CaptureStore::with_default_channels(1_000_000, 1).unwrap();
+        store.fill_range(0, 0, 200, false).unwrap();
+        store.fill_range(0, 64, 100, true).unwrap();
+        assert!(store.edges_in_range(0, 0, 200, Some(0)).unwrap().is_empty());
+        // Sanity: without the zero limit the edges are present.
+        assert!(!store.edges_in_range(0, 0, 200, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn runt_ratio_does_not_false_flag_three_pulse_cs_channel() {
+        // Widths [375, 40, 195]: a 40-wide inter-transaction gap must not be
+        // flagged as a runt (median-based detection needs >= 6 pulses).
+        let mut store =
+            CaptureStore::new(1_000_000, vec![ChannelInfo::new(0, "SPI_CS")]).unwrap();
+        store.fill_range(0, 0, 1_000, false).unwrap();
+        store.fill_range(0, 10, 385, true).unwrap(); // 375 high
+        store.fill_range(0, 425, 620, true).unwrap(); // 40 low gap, then 195 high
+
+        let glitches = store
+            .find_glitches(&[0], GlitchMode::RuntRatio { ratio: 0.25 }, 100)
+            .unwrap();
+        assert!(glitches.is_empty(), "unexpected glitches: {glitches:?}");
+    }
+
+    #[test]
+    fn find_glitches_in_range_restricts_window_and_validates_channels() {
+        let mut store =
+            CaptureStore::new(1_000_000, vec![ChannelInfo::new(0, "SIG")]).unwrap();
+        store.fill_range(0, 0, 2_000, false).unwrap();
+        for s in [100u64, 500, 1_100] {
+            store.set_sample(0, s, true).unwrap();
+        }
+
+        let glitches = store
+            .find_glitches_in_range(&[0], GlitchMode::SingleSample, 300, Some(1_000), 0)
+            .unwrap();
+        assert_eq!(glitches.len(), 1);
+        assert_eq!(glitches[0].start_sample, 500);
+        assert_eq!(glitches[0].width_samples, 1);
+        assert!(glitches
+            .iter()
+            .all(|g| g.start_sample >= 300 && g.start_sample < 1_000));
+
+        // Invalid channel is rejected even for an empty range.
+        assert!(matches!(
+            store.find_glitches_in_range(&[99], GlitchMode::SingleSample, 500, Some(500), 0),
+            Err(CoreError::ChannelOutOfRange(99, 1))
+        ));
+        // Empty range with a valid channel returns no glitches.
+        assert!(store
+            .find_glitches_in_range(&[0], GlitchMode::SingleSample, 500, Some(500), 0)
+            .unwrap()
+            .is_empty());
+    }
+}

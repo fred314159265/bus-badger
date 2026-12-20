@@ -1,7 +1,9 @@
 use bus_badger_core::{
-    export_csv, export_vcd, load_sr_bytes_with_session_progress, load_sr_with_session_progress,
-    pack_bins, save_sr_with_session, CaptureStore, ChannelActivityBounds, ChannelStats,
-    DecodedFrame, Edge, GlitchMode, GlitchPulse, PulseMeasurement, SrLoadProgress, TriggerSpec,
+    cleanup_stale_spool_files, default_spool_dir, disk_available_bytes, export_csv, export_vcd,
+    host_memory_info, load_sr_bytes_with_session_progress, load_sr_with_session_progress,
+    pack_bins, recommended_capture_budget_bytes, recommended_disk_spool_budget_bytes,
+    save_sr_with_session, CaptureStore, ChannelActivityBounds, ChannelStats, DecodedFrame, Edge,
+    GlitchMode, GlitchPulse, PulseMeasurement, SrLoadProgress, TriggerSpec,
 };
 use bus_badger_decoders::{DecodeRequest, DecoderMeta, DecoderRegistry};
 use bus_badger_driver_api::{
@@ -102,6 +104,8 @@ impl Default for DesktopState {
 
 impl DesktopState {
     pub fn new() -> Self {
+        // Best-effort cleanup of any orphaned temporary spool files left behind by a prior crash.
+        cleanup_stale_spool_files();
         Self {
             drivers: bus_badger_drivers::default_registry(),
             decoders: Arc::new(bus_badger_decoders::default_registry()),
@@ -134,6 +138,28 @@ impl DesktopState {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct HostMemorySnapshot {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub recommended_budget_bytes: u64,
+    pub available_disk_bytes: u64,
+    pub recommended_disk_budget_bytes: u64,
+}
+
+#[tauri::command]
+fn get_host_memory_info() -> HostMemorySnapshot {
+    let info = host_memory_info();
+    let spool_dir = default_spool_dir();
+    HostMemorySnapshot {
+        total_bytes: info.total_bytes,
+        available_bytes: info.available_bytes,
+        recommended_budget_bytes: recommended_capture_budget_bytes(info),
+        available_disk_bytes: disk_available_bytes(&spool_dir).unwrap_or(0),
+        recommended_disk_budget_bytes: recommended_disk_spool_budget_bytes(&spool_dir),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureSessionInfo {
     pub session_id: String,
@@ -141,8 +167,11 @@ pub struct CaptureSessionInfo {
     pub sample_count: u64,
     pub duration_ms: f64,
     pub trigger_sample: Option<u64>,
+    pub stop_reason: Option<String>,
     pub channels: Vec<ChannelDescriptor>,
-    pub memory_bytes: usize,
+    pub memory_bytes: u64,
+    pub disk_bytes: u64,
+    pub compression_ratio: f32,
     pub session_json: Option<String>,
 }
 
@@ -164,6 +193,14 @@ pub struct RunCaptureRequest {
     pub sample_count: u64,
     #[serde(default)]
     pub mode: Option<CaptureMode>,
+    #[serde(default)]
+    pub continuous: bool,
+    #[serde(default)]
+    pub memory_limit_bytes: Option<u64>,
+    #[serde(default)]
+    pub allow_disk_spool: Option<bool>,
+    #[serde(default)]
+    pub disk_spool_limit_bytes: Option<u64>,
     #[serde(default)]
     pub rle_enabled: bool,
     #[serde(default)]
@@ -228,7 +265,7 @@ fn summarize_capture(
             stuck_level,
         });
     }
-    let memory_bytes = (store.sample_count() as usize).div_ceil(8) * store.num_channels();
+    let storage = store.storage_stats();
     let duration_ms = if store.sample_rate() > 0 {
         (store.sample_count() as f64 / store.sample_rate() as f64) * 1000.0
     } else {
@@ -240,8 +277,11 @@ fn summarize_capture(
         sample_count: store.sample_count(),
         duration_ms,
         trigger_sample: store.trigger_sample(),
+        stop_reason: store.stop_reason().map(ToOwned::to_owned),
         channels,
-        memory_bytes,
+        memory_bytes: storage.ram_bytes,
+        disk_bytes: storage.disk_bytes,
+        compression_ratio: storage.compression_ratio,
         session_json,
     }
 }
@@ -264,6 +304,11 @@ pub struct CaptureProgressEvent {
     pub samples_captured: u64,
     pub target_samples: u64,
     pub percent: u8,
+    pub continuous: bool,
+    pub memory_bytes: u64,
+    pub memory_limit_bytes: u64,
+    pub disk_bytes: u64,
+    pub compression_ratio: f32,
 }
 
 #[tauri::command]
@@ -297,11 +342,13 @@ async fn run_capture(
         "INFO",
         "backend:run_capture",
         &format!(
-            "device={} rate={} samples={} mode={:?} rle={} vth={:?} chs={} trig={}",
+            "device={} rate={} samples={} mode={:?} continuous={} mem_limit={:?} rle={} vth={:?} chs={} trig={}",
             request.device,
             request.sample_rate,
             request.sample_count,
             request.mode,
+            request.continuous,
+            request.memory_limit_bytes,
             request.rle_enabled,
             request.voltage_threshold_v,
             request.enabled_channels.len(),
@@ -331,11 +378,20 @@ async fn run_capture(
             append_desktop_log("ERROR", "backend:open_device", &msg);
             msg
         })?;
+    let mode = request.mode.unwrap_or(CaptureMode::Stream);
+    let allow_disk_spool = request
+        .allow_disk_spool
+        .unwrap_or(mode == CaptureMode::Stream && request.memory_limit_bytes.is_none());
     let mut cfg = CaptureConfig {
         sample_rate: request.sample_rate,
         sample_count: request.sample_count,
         enabled_channels: request.enabled_channels,
-        mode: request.mode.unwrap_or(CaptureMode::Stream),
+        mode,
+        continuous: request.continuous,
+        memory_limit_bytes: request.memory_limit_bytes,
+        compress_stream: true,
+        allow_disk_spool,
+        disk_spool_limit_bytes: request.disk_spool_limit_bytes,
         voltage_threshold: request.voltage_threshold_v,
         rle_compression: request.rle_enabled,
         trigger: request.trigger,
@@ -378,6 +434,11 @@ async fn run_capture(
                 samples_captured: p.samples_captured,
                 target_samples: p.target_samples,
                 percent: p.percent,
+                continuous: p.continuous,
+                memory_bytes: p.memory_bytes,
+                memory_limit_bytes: p.memory_limit_bytes,
+                disk_bytes: p.disk_bytes,
+                compression_ratio: p.compression_ratio,
             },
         );
     });
@@ -420,6 +481,11 @@ async fn run_capture(
             samples_captured: info.sample_count,
             target_samples: info.sample_count,
             percent: 100,
+            continuous: request.continuous,
+            memory_bytes: info.memory_bytes,
+            memory_limit_bytes: 0,
+            disk_bytes: info.disk_bytes,
+            compression_ratio: info.compression_ratio,
         },
     );
     Ok(info)
@@ -725,6 +791,14 @@ async fn query_channel_activity(
     start_sample: u64,
     end_sample: u64,
 ) -> Result<Vec<ChannelActivityBounds>, String> {
+    if state
+        .active_captures
+        .lock()
+        .map(|m| m.contains_key(&session_id))
+        .unwrap_or(false)
+    {
+        return Ok(Vec::new());
+    }
     let session = state.get_session(&session_id)?;
     tokio::task::spawn_blocking(move || {
         let store = session
@@ -1009,6 +1083,40 @@ fn get_recent_mcp_activity(limit: Option<usize>) -> Vec<bus_badger_mcp::McpActiv
     events
 }
 
+#[tauri::command]
+fn get_mcp_allow_live_capture() -> bool {
+    bus_badger_mcp::is_live_hardware_capture_allowed()
+}
+
+#[tauri::command]
+fn set_mcp_allow_live_capture(allow: bool) -> Result<bool, String> {
+    bus_badger_mcp::write_live_hardware_capture_policy(allow)
+        .map_err(|e| format!("failed to persist MCP policy: {e}"))?;
+    Ok(allow)
+}
+
+/// Append a genuine `get_capture_info` activity event to the shared NDJSON log so
+/// the "Test Tool Call" button exercises the live tailer end-to-end in Tauri.
+#[tauri::command]
+fn record_test_mcp_activity() -> Result<bool, String> {
+    let Some(path) = bus_badger_mcp::activity::default_activity_log_path() else {
+        return Ok(false);
+    };
+    let event = bus_badger_mcp::activity::build_activity_event(
+        "get_capture_info",
+        &serde_json::json!({}),
+        &Ok(serde_json::json!({
+            "sample_rate": 1_000_000u64,
+            "sample_count": 40_000u64,
+            "source": "desktop-test-tool-call",
+        })),
+        0.42,
+    );
+    bus_badger_mcp::activity::append_activity_event(&path, &event)
+        .map_err(|e| format!("failed to record test MCP activity: {e}"))?;
+    Ok(true)
+}
+
 async fn run_mcp_activity_tailer<F>(
     path: PathBuf,
     initial_offset: u64,
@@ -1053,6 +1161,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_devices,
             list_native_decoders,
+            get_host_memory_info,
             run_capture,
             stop_capture,
             load_sr_file,
@@ -1074,6 +1183,9 @@ pub fn run() {
             watch_js_file,
             unwatch_js_file,
             get_recent_mcp_activity,
+            get_mcp_allow_live_capture,
+            set_mcp_allow_live_capture,
+            record_test_mcp_activity,
             log_frontend_event,
             get_desktop_log_path,
         ])

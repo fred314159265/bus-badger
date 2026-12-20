@@ -123,7 +123,11 @@ async function readZipEntryBytes(bytes: Uint8Array, ref: ZipEntryRef): Promise<U
     return compData;
   }
   if (ref.method === 8) {
-    return inflateRawBytes(compData);
+    try {
+      return await inflateRawBytes(compData);
+    } catch {
+      throw new Error(`Invalid .sr archive: corrupt deflate data in ${ref.name}`);
+    }
   }
   throw new Error(`Unsupported ZIP compression method ${ref.method} for ${ref.name}`);
 }

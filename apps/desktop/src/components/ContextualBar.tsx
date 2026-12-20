@@ -14,7 +14,9 @@ import {
 } from "lucide-react";
 import type { BackendDeviceInfo, CaptureProgressEvent } from "../backend/api";
 import {
+  formatBytes,
   formatDuration,
+  formatPresetDuration,
   formatSampleCount,
   formatSampleRate,
   type AcquisitionMode,
@@ -23,18 +25,25 @@ import {
   type HardwareAcquisitionSettings,
 } from "../types/studio";
 import {
+  alignSampleCountUp,
+  DEFAULT_STREAM_MEMORY_BUDGET_BYTES,
+  estimateCaptureBytes,
   getHardwareMemoryBits,
+  getMaxSamplesForConfig,
   getSupportedAcqModes,
   getSupportedChannelTiers,
   getSupportedSampleCounts,
   getSupportedSampleRates,
   getSupportedVthPresets,
+  STREAM_DURATION_PRESETS_SEC,
+  supportsContinuousStreaming,
   VTH_PRESETS,
 } from "../utils/hardwareLimits";
 
 interface ContextualBarProps {
   tab: CaptureTab;
   availableDevices: BackendDeviceInfo[];
+  hostMemoryBudgetBytes?: number;
   isCapturing: boolean;
   captureProgress?: CaptureProgressEvent | null;
   triggerDrawerOpen: boolean;
@@ -45,7 +54,7 @@ interface ContextualBarProps {
   onToggleTriggerEnabled: () => void;
   onClearTrigger: () => void;
   onStartCapture: (mode?: CaptureRunMode) => void;
-  onStopCapture: () => void;
+  onStopCapture: (detail?: number) => void;
   onForceTrigger: () => void;
   onSaveSr: () => void;
   onOpenSr: () => void;
@@ -80,6 +89,7 @@ function summarizeTrigger(tab: CaptureTab): string {
 export function ContextualBar({
   tab,
   availableDevices,
+  hostMemoryBudgetBytes,
   isCapturing,
   captureProgress,
   triggerDrawerOpen,
@@ -135,20 +145,38 @@ export function ContextualBar({
     [activeDevice, tab.hardware.acqMode]
   );
 
+  const canContinuous = useMemo(
+    () => supportsContinuousStreaming(activeDevice, tab.hardware.acqMode, tab.hardware.channelTier),
+    [activeDevice, tab.hardware.acqMode, tab.hardware.channelTier]
+  );
+
   const supportedSampleCounts = useMemo(
     () =>
       getSupportedSampleCounts(
         activeDevice,
         tab.hardware.acqMode,
         tab.hardware.channelTier,
-        tab.hardware.sampleRateHz
+        tab.hardware.sampleRateHz,
+        hostMemoryBudgetBytes
       ),
     [
       activeDevice,
       tab.hardware.acqMode,
       tab.hardware.channelTier,
       tab.hardware.sampleRateHz,
+      hostMemoryBudgetBytes,
     ]
+  );
+
+  const maxConfigSamples = useMemo(
+    () =>
+      getMaxSamplesForConfig(
+        activeDevice,
+        tab.hardware.acqMode,
+        tab.hardware.channelTier,
+        hostMemoryBudgetBytes
+      ),
+    [activeDevice, tab.hardware.acqMode, tab.hardware.channelTier, hostMemoryBudgetBytes]
   );
 
   useEffect(() => {
@@ -158,8 +186,15 @@ export function ContextualBar({
         setOpenMenu(null);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenMenu(null);
+    };
     window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [openMenu]);
 
   if (tab.kind === "file") {
@@ -215,9 +250,17 @@ export function ContextualBar({
   }
 
   const hw = tab.hardware;
+  const isContinuous = Boolean(hw.continuous && canContinuous);
   const ratePending = hw.sampleRateHz !== tab.recordedSampleRate;
-  const depthPending = hw.sampleCount !== tab.recordedSampleCount;
-  const durationStr = formatDuration(hw.sampleCount, hw.sampleRateHz);
+  const depthPending = !isContinuous && hw.sampleCount !== tab.recordedSampleCount;
+  const durationStr = isContinuous
+    ? "∞ Continuous"
+    : formatPresetDuration(hw.sampleCount, hw.sampleRateHz);
+  const thirtyMinSamples = alignSampleCountUp(
+    STREAM_DURATION_PRESETS_SEC[STREAM_DURATION_PRESETS_SEC.length - 1] * hw.sampleRateHz
+  );
+  const thirtyMinCappedByRam = canContinuous && thirtyMinSamples > maxConfigSamples;
+  const effectiveBudgetBytes = hostMemoryBudgetBytes ?? DEFAULT_STREAM_MEMORY_BUDGET_BYTES;
   const triggerText = summarizeTrigger(tab);
   const hasAnyTriggerCond = hw.trigger.stages.some(
     (s) => Object.keys(s.conditions).length > 0
@@ -235,8 +278,8 @@ export function ContextualBar({
           >
             <SlidersHorizontal size={12} />
             <span className="mono">
-              {hw.channelTier}ch · {formatSampleRate(hw.sampleRateHz)} · {durationStr} ·{" "}
-              {hw.vthVolts}V
+              {hw.channelTier}ch · {formatSampleRate(hw.sampleRateHz)} · {durationStr}
+              {activeDevice?.capabilities.voltage_threshold ? ` · ${hw.vthVolts}V` : ""}
             </span>
             <ChevronDown size={11} />
           </button>
@@ -261,37 +304,53 @@ export function ContextualBar({
                 <label style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
                   <span>Samples</span>
                   <select
-                    value={hw.sampleCount}
-                    onChange={(e) => onUpdateHardware({ sampleCount: Number(e.target.value) })}
-                    className="config-inline-chip"
-                  >
-                    {supportedSampleCounts.map((c) => (
-                      <option key={c} value={c}>
-                        {formatDuration(c, hw.sampleRateHz)} ({formatSampleCount(c)})
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
-                  <span>VTH Threshold</span>
-                  <select
-                    value={hw.vthVolts}
+                    value={isContinuous ? "continuous" : String(hw.sampleCount)}
                     onChange={(e) => {
-                      const preset = VTH_PRESETS.find((p) => p.volts === Number(e.target.value));
-                      onUpdateHardware({
-                        vthVolts: Number(e.target.value),
-                        vthLabel: preset ? preset.label : `${e.target.value}V`,
-                      });
+                      if (e.target.value === "continuous") {
+                        onUpdateHardware({ continuous: true });
+                      } else {
+                        onUpdateHardware({
+                          sampleCount: Number(e.target.value),
+                          continuous: false,
+                        });
+                      }
                     }}
                     className="config-inline-chip"
                   >
-                    {supportedVthPresets.map((p) => (
-                      <option key={p.label} value={p.volts}>
-                        {p.volts}V ({p.label})
-                      </option>
-                    ))}
+                    {[...new Set([...supportedSampleCounts, hw.sampleCount])]
+                      .sort((a, b) => a - b)
+                      .map((c) => (
+                        <option key={c} value={String(c)}>
+                          {formatPresetDuration(c, hw.sampleRateHz)} ({formatSampleCount(c)})
+                        </option>
+                      ))}
+                    {canContinuous && (
+                      <option value="continuous">∞ Continuous (Until Stop / RAM)</option>
+                    )}
                   </select>
                 </label>
+                {activeDevice?.capabilities.voltage_threshold && (
+                  <label style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
+                    <span>VTH Threshold</span>
+                    <select
+                      value={hw.vthVolts}
+                      onChange={(e) => {
+                        const preset = VTH_PRESETS.find((p) => p.volts === Number(e.target.value));
+                        onUpdateHardware({
+                          vthVolts: Number(e.target.value),
+                          vthLabel: preset ? preset.label : `${e.target.value}V`,
+                        });
+                      }}
+                      className="config-inline-chip"
+                    >
+                      {supportedVthPresets.map((p) => (
+                        <option key={p.label} value={p.volts}>
+                          {p.volts}V ({p.label})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
               </div>
             </div>
           )}
@@ -346,6 +405,7 @@ export function ContextualBar({
                   type="button"
                   className="popover-item"
                   onClick={() => {
+                    setOpenMenu(null);
                     onRescanDevices();
                   }}
                 >
@@ -421,75 +481,118 @@ export function ContextualBar({
               className={`btn-chip${depthPending ? " pending" : ""}`}
               onClick={() => setOpenMenu(openMenu === "depth" ? null : "depth")}
               title={
-                depthPending
-                  ? `Pending next capture (current data has ${formatSampleCount(tab.recordedSampleCount)} samples)`
-                  : "Capture duration & sample depth"
+                isContinuous
+                  ? "Continuous streaming until Stop is pressed or host RAM guard triggers"
+                  : depthPending
+                    ? `Pending next capture (current data has ${formatSampleCount(tab.recordedSampleCount)} samples)`
+                    : "Capture duration & sample depth"
               }
             >
               <span className="mono">
-                {durationStr} ({formatSampleCount(hw.sampleCount)})
+                {isContinuous
+                  ? "∞ Continuous"
+                  : `${durationStr} (${formatSampleCount(hw.sampleCount)})`}
               </span>
               {depthPending && <span style={{ color: "var(--status-warn)" }}>•</span>}
               <ChevronDown size={11} style={{ color: "var(--text-muted)" }} />
             </button>
             {openMenu === "depth" && (
-              <div className="popover-menu" style={{ minWidth: 210, maxHeight: 300, overflowY: "auto" }}>
+              <div className="popover-menu" style={{ minWidth: 256 }}>
                 <div className="popover-section-label">Capture range</div>
-                {supportedSampleCounts.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    className={`popover-item mono${hw.sampleCount === c ? " selected" : ""}`}
-                    onClick={() => {
-                      onUpdateHardware({ sampleCount: c });
-                      setOpenMenu(null);
+                <div style={{ maxHeight: 270, overflowY: "auto" }}>
+                  {supportedSampleCounts.map((c) => {
+                    const estBytes = estimateCaptureBytes(c, hw.channelTier);
+                    const showRam = estBytes >= 64 * 1024 * 1024;
+                    return (
+                      <button
+                        key={c}
+                        type="button"
+                        className={`popover-item mono${!isContinuous && hw.sampleCount === c ? " selected" : ""}`}
+                        onClick={() => {
+                          onUpdateHardware({ sampleCount: c, continuous: false });
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <span>{formatPresetDuration(c, hw.sampleRateHz)}</span>
+                        <span className="kbd-hint">
+                          {formatSampleCount(c)} Sa
+                          {showRam ? ` · ${formatBytes(estBytes)}` : ""}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {thirtyMinCappedByRam && (
+                  <div
+                    style={{
+                      fontSize: 10.5,
+                      color: "var(--text-muted)",
+                      padding: "4px 7px",
+                      lineHeight: 1.35,
                     }}
                   >
-                    <span>{formatDuration(c, hw.sampleRateHz)}</span>
-                    <span className="kbd-hint">{formatSampleCount(c)} Sa</span>
-                  </button>
-                ))}
+                    Limited to ~{formatBytes(effectiveBudgetBytes)} RAM + disk budget — lower sample rate for 30 min.
+                  </div>
+                )}
+                {canContinuous && (
+                  <>
+                    <div className="popover-divider" />
+                    <button
+                      type="button"
+                      className={`popover-item mono${isContinuous ? " selected" : ""}`}
+                      onClick={() => {
+                        onUpdateHardware({ continuous: true });
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <span>∞ Continuous</span>
+                      <span className="kbd-hint">Until Stop / RAM+Disk</span>
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>
 
           <span className="toolbar-sep" aria-hidden="true" />
 
-          {/* VTH Threshold */}
-          <div className="popover-anchor">
-            <button
-              type="button"
-              className="btn-chip"
-              onClick={() => setOpenMenu(openMenu === "vth" ? null : "vth")}
-              title="Adjustable DSLogic logic input threshold voltage (VTH)"
-            >
-              <span style={{ color: "var(--text-muted)" }}>VTH</span>
-              <span className="mono">{hw.vthVolts}V</span>
-              <span style={{ color: "var(--text-secondary)", fontSize: 11 }}>
-                {hw.vthLabel.split(" ")[0]}
-              </span>
-              <ChevronDown size={11} style={{ color: "var(--text-muted)" }} />
-            </button>
-            {openMenu === "vth" && (
-              <div className="popover-menu" style={{ minWidth: 200 }}>
-                <div className="popover-section-label">Logic family VTH</div>
-                {supportedVthPresets.map((p) => (
-                  <button
-                    key={p.label}
-                    type="button"
-                    className={`popover-item${hw.vthVolts === p.volts ? " selected" : ""}`}
-                    onClick={() => {
-                      onUpdateHardware({ vthVolts: p.volts, vthLabel: p.label });
-                      setOpenMenu(null);
-                    }}
-                  >
-                    <span>{p.label}</span>
-                    <span className="kbd-hint">{p.volts.toFixed(2)} V</span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+          {/* VTH Threshold (only shown for hardware with programmable VTH DAC, e.g. DSLogic) */}
+          {activeDevice?.capabilities.voltage_threshold && (
+            <div className="popover-anchor">
+              <button
+                type="button"
+                className="btn-chip"
+                onClick={() => setOpenMenu(openMenu === "vth" ? null : "vth")}
+                title="Adjustable logic input threshold voltage (VTH)"
+              >
+                <span style={{ color: "var(--text-muted)" }}>VTH</span>
+                <span className="mono">{hw.vthVolts}V</span>
+                <span style={{ color: "var(--text-secondary)", fontSize: 11 }}>
+                  {hw.vthLabel.split(" ")[0]}
+                </span>
+                <ChevronDown size={11} style={{ color: "var(--text-muted)" }} />
+              </button>
+              {openMenu === "vth" && (
+                <div className="popover-menu" style={{ minWidth: 200 }}>
+                  <div className="popover-section-label">Logic family VTH</div>
+                  {supportedVthPresets.map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      className={`popover-item${hw.vthVolts === p.volts ? " selected" : ""}`}
+                      onClick={() => {
+                        onUpdateHardware({ vthVolts: p.volts, vthLabel: p.label });
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <span>{p.label}</span>
+                      <span className="kbd-hint">{p.volts.toFixed(2)} V</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Acquisition Mode */}
           <div className="popover-anchor">
@@ -544,6 +647,8 @@ export function ContextualBar({
             className={`btn-chip${hw.trigger.enabled ? " active" : " ghost"}`}
             style={{ padding: "0 6px", fontSize: 11 }}
             onClick={onToggleTriggerEnabled}
+            aria-label={hw.trigger.enabled ? "Trigger ON — click to disable trigger" : "Trigger OFF — click to enable trigger"}
+            aria-pressed={hw.trigger.enabled}
             title="Toggle trigger armed / free-run"
           >
             {hw.trigger.enabled ? "ON" : "OFF"}
@@ -581,7 +686,34 @@ export function ContextualBar({
             <span className="armed-pill mono">
               <span className="status-dot warn" />
               {captureProgress && captureProgress.phase === "streaming"
-                ? `Streaming ${formatSampleCount(captureProgress.samplesCaptured)} / ${formatSampleCount(captureProgress.targetSamples)} (${captureProgress.percent}%)`
+                ? captureProgress.continuous
+                  ? (() => {
+                      const memPct =
+                        captureProgress.memoryLimitBytes > 0
+                          ? Math.round(
+                              (captureProgress.memoryBytes / captureProgress.memoryLimitBytes) * 100
+                            )
+                          : 0;
+                      const rate = captureProgress.sampleRate || hw.sampleRateHz;
+                      const diskPart =
+                        captureProgress.diskBytes > 0
+                          ? ` + ${formatBytes(captureProgress.diskBytes)} disk`
+                          : "";
+                      const ratio = captureProgress.compressionRatio;
+                      const ratioPart =
+                        ratio >= 1.15
+                          ? ` (${ratio >= 999 ? ">999" : ratio.toFixed(1)}×)`
+                          : "";
+                      return `Streaming ${formatDuration(captureProgress.samplesCaptured, rate)} · ${formatSampleCount(captureProgress.samplesCaptured)} Sa · ${formatBytes(captureProgress.memoryBytes)}${diskPart}${ratioPart}${memPct >= 80 ? ` · ${memPct}% RAM` : ""}`;
+                    })()
+                  : (() => {
+                      const rate = captureProgress.sampleRate || hw.sampleRateHz;
+                      const diskPart =
+                        captureProgress.diskBytes > 0
+                          ? ` · ${formatBytes(captureProgress.diskBytes)} disk`
+                          : "";
+                      return `Streaming ${formatDuration(captureProgress.samplesCaptured, rate)} / ${formatDuration(captureProgress.targetSamples, rate)} (${captureProgress.percent}%)${diskPart}`;
+                    })()
                 : captureProgress && captureProgress.phase === "acquiring"
                   ? `Acquiring ${captureProgress.percent}%`
                   : captureProgress && captureProgress.phase === "downloading"
@@ -598,7 +730,10 @@ export function ContextualBar({
             <button
               type="button"
               className="btn-danger"
-              onClick={onStopCapture}
+              onClick={(e) => {
+                if (e.detail > 1) return;
+                onStopCapture(e.detail);
+              }}
               title="Stop capture and keep captured samples (Space)"
             >
               <Square size={11} fill="currentColor" /> Stop
@@ -615,11 +750,13 @@ export function ContextualBar({
               >
                 <Play size={12} fill="currentColor" />
                 <span>
-                  {hw.runMode === "single"
-                    ? "Single"
-                    : hw.runMode === "repeat"
-                      ? "Repeat"
-                      : "Immediate"}
+                  {isContinuous
+                    ? "Stream"
+                    : hw.runMode === "single"
+                      ? "Single"
+                      : hw.runMode === "repeat"
+                        ? "Repeat"
+                        : "Immediate"}
                 </span>
               </button>
               <button

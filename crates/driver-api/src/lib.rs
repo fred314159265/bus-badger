@@ -47,6 +47,10 @@ pub struct ChannelModePreset {
     pub supported_rates: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware_memory_bits: Option<u64>,
+    #[serde(default)]
+    pub supports_continuous: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_samples: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -100,6 +104,21 @@ pub struct CaptureConfig {
     pub sample_count: u64,
     #[serde(default = "default_capture_mode")]
     pub mode: CaptureMode,
+    /// Acquire continuously until cancelled or the host memory guard stops the capture.
+    #[serde(default)]
+    pub continuous: bool,
+    /// Optional explicit byte cap for host-RAM-backed streaming captures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit_bytes: Option<u64>,
+    /// Compress sealed 1 MiB bitplane chunks in the background during streaming (LZ4 + constant collapse).
+    #[serde(default = "default_true")]
+    pub compress_stream: bool,
+    /// Allow offloading oldest sealed chunks to a temporary disk spool when live RAM exceeds the trigger watermark.
+    #[serde(default)]
+    pub allow_disk_spool: bool,
+    /// Optional explicit byte cap for temporary disk spooling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_spool_limit_bytes: Option<u64>,
     /// Optional explicit channel list (defaults to all available channels for the preset).
     #[serde(default)]
     pub enabled_channels: Vec<usize>,
@@ -120,12 +139,25 @@ fn default_capture_mode() -> CaptureMode {
     CaptureMode::Stream
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_compression_ratio() -> f32 {
+    1.0
+}
+
 impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
             sample_rate: 1_000_000,
             sample_count: 200_000,
             mode: CaptureMode::Stream,
+            continuous: false,
+            memory_limit_bytes: None,
+            compress_stream: true,
+            allow_disk_spool: false,
+            disk_spool_limit_bytes: None,
             enabled_channels: Vec::new(),
             voltage_threshold: None,
             rle_compression: false,
@@ -143,6 +175,16 @@ pub struct CaptureProgress {
     pub samples_captured: u64,
     pub target_samples: u64,
     pub percent: u8,
+    #[serde(default)]
+    pub continuous: bool,
+    #[serde(default)]
+    pub memory_bytes: u64,
+    #[serde(default)]
+    pub memory_limit_bytes: u64,
+    #[serde(default)]
+    pub disk_bytes: u64,
+    #[serde(default = "default_compression_ratio")]
+    pub compression_ratio: f32,
 }
 
 /// Callback invoked periodically while a capture is in flight.

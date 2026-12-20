@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -30,6 +30,8 @@ export interface JsStudioSyncSnapshot {
   triggerSample: number;
   autoRunJs: boolean;
   activeJsId: string;
+  ackedRev?: number;
+  sourceForced?: boolean;
   scripts: {
     id: string;
     name: string;
@@ -39,17 +41,37 @@ export interface JsStudioSyncSnapshot {
     logs: string[];
     frames: DecodedFrame[];
     diagnostic: ScriptDiagnostic | null;
+    watching: boolean;
+    filePath?: string;
   }[];
   upstreamFrames: DecodedFrame[];
 }
 
 export const JS_STUDIO_CHANNEL = "bus-badger-js-studio";
 
+function safeStringify(val: unknown, space?: number): string {
+  try {
+    return JSON.stringify(val, null, space) ?? "[Unserializable]";
+  } catch {
+    return "[Unserializable]";
+  }
+}
+
 export function StandaloneJsStudio() {
   const [snapshot, setSnapshot] = useState<JsStudioSyncSnapshot | null>(null);
   const [debugTab, setDebugTab] = useState<"console" | "output" | "input">("console");
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [connected, setConnected] = useState(false);
+  const [localSource, setLocalSource] = useState<{ key: string; source: string }>({
+    key: "",
+    source: "",
+  });
+  const localRevRef = useRef(0);
+  const prevSyncKeyRef = useRef("");
+  const bcRef = useRef<BroadcastChannel | null>(null);
+  const lastSeenRef = useRef(0);
+  const templateAnchorRef = useRef<HTMLDivElement>(null);
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -57,20 +79,84 @@ export function StandaloneJsStudio() {
   };
 
   useEffect(() => {
+    if (!templateMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (templateAnchorRef.current && !templateAnchorRef.current.contains(e.target as Node)) {
+        setTemplateMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setTemplateMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [templateMenuOpen]);
+
+  useEffect(() => {
     document.title = "Bus Badger — JS Studio";
     const bc = new BroadcastChannel(JS_STUDIO_CHANNEL);
+    bcRef.current = bc;
     bc.onmessage = (ev) => {
-      if (ev.data?.type === "state_sync" && ev.data.snapshot) {
-        const snap = ev.data.snapshot as JsStudioSyncSnapshot;
+      const data = ev.data as Record<string, unknown> | undefined;
+      if (!data || typeof data.type !== "string") return;
+      if (data.type === "pong") {
+        lastSeenRef.current = Date.now();
+        setConnected(true);
+        return;
+      }
+      if (data.type === "host_disconnected") {
+        setConnected(false);
+        return;
+      }
+      if (data.type === "state_sync" && data.snapshot) {
+        const snap = data.snapshot as JsStudioSyncSnapshot;
+        lastSeenRef.current = Date.now();
+        setConnected(true);
+        const activeSnap =
+          snap.scripts.find((s) => s.id === snap.activeJsId) ?? snap.scripts[0];
+        const key = `${snap.tabId}:${activeSnap?.id ?? ""}`;
+        const changed = prevSyncKeyRef.current !== key;
+        const shouldSync =
+          changed ||
+          snap.sourceForced === true ||
+          (snap.ackedRev ?? 0) >= localRevRef.current;
+        if (shouldSync && activeSnap) {
+          setLocalSource({ key, source: activeSnap.source });
+        }
+        prevSyncKeyRef.current = key;
         setSnapshot(snap);
         document.documentElement.setAttribute("data-theme", snap.theme);
       }
     };
     bc.postMessage({ type: "state_request" });
-    return () => bc.close();
+    bc.postMessage({ type: "ping" });
+
+    const heartbeat = window.setInterval(() => {
+      const sentAt = Date.now();
+      bc.postMessage({ type: "ping" });
+      window.setTimeout(() => {
+        if (lastSeenRef.current < sentAt) {
+          setConnected(false);
+        }
+      }, 1500);
+    }, 2500);
+
+    return () => {
+      window.clearInterval(heartbeat);
+      bcRef.current = null;
+      bc.close();
+    };
   }, []);
 
   const post = (payload: Record<string, unknown>) => {
+    if (bcRef.current) {
+      bcRef.current.postMessage(payload);
+      return;
+    }
     const bc = new BroadcastChannel(JS_STUDIO_CHANNEL);
     bc.postMessage(payload);
     bc.close();
@@ -145,9 +231,33 @@ export function StandaloneJsStudio() {
 
         <div style={{ flex: 1 }} />
 
+        {!connected && (
+          <>
+            <span
+              className="provenance-badge mono"
+              style={{ height: 22, color: "var(--status-err)", borderColor: "var(--status-err)" }}
+              role="alert"
+            >
+              Disconnected from main window
+            </span>
+            <button
+              type="button"
+              className="btn-chip"
+              style={{ height: 24 }}
+              onClick={() => {
+                post({ type: "state_request" });
+                post({ type: "ping" });
+              }}
+            >
+              Reconnect
+            </button>
+          </>
+        )}
         <button
           type="button"
           className="btn-chip"
+          disabled={!active || !connected}
+          title={!active ? "No active JS decoder script" : !connected ? "Disconnected from main window" : undefined}
           onClick={() => {
             post({ type: "copy_llm_prompt", scope: "cursor_ab" });
             notify("Requested LLM prompt copy from main window");
@@ -165,6 +275,33 @@ export function StandaloneJsStudio() {
           {snapshot.theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
         </button>
       </header>
+
+      {!active && (
+        <div
+          style={{
+            flex: 1,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 10,
+            padding: 20,
+            color: "var(--text-secondary)",
+            fontSize: 12.5,
+          }}
+        >
+          <span>No JavaScript decoder scripts in the active capture tab</span>
+          <button
+            type="button"
+            className="btn-chip"
+            disabled={!connected}
+            title={!connected ? "Disconnected from main window" : undefined}
+            onClick={() => post({ type: "add_js_analyzer", kind: "js_hla" })}
+          >
+            + Add JS HLA
+          </button>
+        </div>
+      )}
 
       {active && (
         <>
@@ -187,6 +324,8 @@ export function StandaloneJsStudio() {
                 type="button"
                 className="btn-primary"
                 style={{ height: 25 }}
+                disabled={!connected}
+                title={!connected ? "Disconnected from main window" : undefined}
                 onClick={() => post({ type: "run_script", analyzerId: active.id })}
               >
                 <Play size={11} fill="currentColor" /> Run Ctrl+S
@@ -211,12 +350,14 @@ export function StandaloneJsStudio() {
                 )}
               </span>
 
-              <span className="filter-chip">
-                <ExternalLink size={10} /> Watching File
-              </span>
+              {active.watching && (
+                <span className="filter-chip" title={active.filePath}>
+                  <ExternalLink size={10} /> Watching File
+                </span>
+              )}
             </div>
 
-            <div className="popover-anchor">
+            <div className="popover-anchor" ref={templateAnchorRef}>
               <button
                 type="button"
                 className="btn-chip"
@@ -257,12 +398,18 @@ export function StandaloneJsStudio() {
                 }
               >
                 <LazyCodeEditor
-                  value={active.source}
+                  value={
+                    localSource.key === `${snapshot.tabId}:${active.id}`
+                      ? localSource.source
+                      : active.source
+                  }
                   theme={snapshot.theme}
                   errorLine={active.diagnostic?.line ?? null}
-                  onChange={(source) =>
-                    post({ type: "update_source", analyzerId: active.id, source })
-                  }
+                  onChange={(source) => {
+                    setLocalSource({ key: `${snapshot.tabId}:${active.id}`, source });
+                    const rev = ++localRevRef.current;
+                    post({ type: "update_source", analyzerId: active.id, source, rev });
+                  }}
                   onRun={() => post({ type: "run_script", analyzerId: active.id })}
                 />
               </Suspense>
@@ -347,7 +494,7 @@ export function StandaloneJsStudio() {
                   ))}
                 {debugTab === "input" && (
                   <pre style={{ margin: 0, whiteSpace: "pre-wrap", color: "var(--text-secondary)" }}>
-                    {JSON.stringify(snapshot.upstreamFrames.slice(0, 24), null, 2)}
+                    {safeStringify(snapshot.upstreamFrames.slice(0, 24), 2)}
                   </pre>
                 )}
               </div>

@@ -151,6 +151,7 @@ mod tests {
                 pre_trigger_ratio: 0.2,
             }),
             options: BTreeMap::new(),
+            ..CaptureConfig::default()
         };
 
         let plan = DsLogicCapturePlan::build(u2, &cfg).unwrap();

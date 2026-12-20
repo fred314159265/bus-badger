@@ -21,7 +21,7 @@
   /* High-Contrast Neutral Foreground Typography (>= 4.5:1) */
   --text-primary: #e8e8ec;
   --text-secondary: #a2a2ac;
-  --text-muted: #767680;
+  --text-muted: #9494a0;
   --text-inverse: #0c1413;
 
   /* Disciplined Accent: Teal ONLY for primary actions & active selections */
@@ -100,12 +100,12 @@
   /* Foreground Typography (>= 4.5:1) */
   --text-primary: #18181b;
   --text-secondary: #4a4a54;
-  --text-muted: #6c6c78;
+  --text-muted: #585864;
   --text-inverse: #ffffff;
 
   /* Disciplined Teal Accent */
-  --accent: #0d9488;
-  --accent-hover: #0f766e;
+  --accent: #0f766e;
+  --accent-hover: #115e59;
   --accent-soft: rgba(13, 148, 136, 0.1);
   --accent-border: rgba(13, 148, 136, 0.42);
 

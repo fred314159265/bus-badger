@@ -39,12 +39,19 @@ export function StatusBar({
           {formatSampleCount(tab.recordedSampleCount)} Sa ·{" "}
           {formatSampleRate(tab.recordedSampleRate)} · {visibleChannels}/{tab.channels.length}ch ·{" "}
           {formatBytes(tab.memoryBytes)}
-          {tab.rleRatio ? ` (RLE ${tab.rleRatio.toFixed(1)}×)` : ""}
+          {tab.diskBytes && tab.diskBytes > 0 ? ` + ${formatBytes(tab.diskBytes)} disk` : ""}
+          {tab.compressionRatio && tab.compressionRatio >= 1.15
+            ? ` (${tab.compressionRatio >= 999 ? ">999" : tab.compressionRatio.toFixed(1)}×)`
+            : tab.rleRatio
+              ? ` (RLE ${tab.rleRatio.toFixed(1)}×)`
+              : ""}
         </span>
-        {tab.cursorsEnabled && deltaSamples > 0 && (
+        {tab.cursorsEnabled && (
           <span style={{ color: "var(--text-primary)" }}>
-            | A↔B: {formatDuration(deltaSamples, tab.recordedSampleRate)} (
-            {formatFrequency(1 / deltaSec)})
+            | A↔B: {deltaSamples === 0 ? "0.0 ns" : formatDuration(deltaSamples, tab.recordedSampleRate)}
+            {deltaSamples > 0 && (
+              <> ({formatFrequency(1 / deltaSec)})</>
+            )}
           </span>
         )}
       </div>

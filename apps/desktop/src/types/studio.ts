@@ -24,6 +24,7 @@ export interface HardwareAcquisitionSettings {
   channelTier: number;
   sampleRateHz: number;
   sampleCount: number;
+  continuous: boolean;
   vthVolts: number;
   vthLabel: string;
   acqMode: AcquisitionMode;
@@ -141,6 +142,8 @@ export interface CaptureTab {
   recordedSampleCount: number;
   triggerSample: number;
   memoryBytes: number;
+  diskBytes?: number;
+  compressionRatio?: number;
   rleRatio?: number;
   hardware: HardwareAcquisitionSettings;
   channels: ChannelConfig[];
@@ -173,6 +176,28 @@ export interface McpActivityEntry {
 export type InspectorTab = "analyzers" | "device" | "timing" | "mcp" | "settings" | null;
 export type WorkbenchTab = "frames" | "terminal" | "js_studio";
 export type WorkbenchDock = "bottom" | "right";
+
+export interface WorkbenchFilterState {
+  frameSearch: string;
+  regexMode: boolean;
+  protoFilter: string;
+  onlyErrors: boolean;
+  onlyCursorsRange: boolean;
+  termHex: boolean;
+  termTimestamps: boolean;
+  jsDebugTab: "console" | "output" | "input";
+}
+
+export const DEFAULT_WORKBENCH_FILTER_STATE: WorkbenchFilterState = {
+  frameSearch: "",
+  regexMode: false,
+  protoFilter: "ALL",
+  onlyErrors: false,
+  onlyCursorsRange: false,
+  termHex: false,
+  termTimestamps: true,
+  jsDebugTab: "console",
+};
 
 export interface PulseInspection {
   channel: number;
@@ -274,7 +299,50 @@ export function formatDuration(deltaSamples: number, sampleRate: number): string
   if (sec < 1e-6) return `${(sec * 1e9).toFixed(1)} ns`;
   if (sec < 1e-3) return `${(sec * 1e6).toFixed(sec < 1e-5 ? 2 : 1)} µs`;
   if (sec < 1) return `${(sec * 1e3).toFixed(2)} ms`;
-  return `${sec.toFixed(3)} s`;
+  if (sec < 60) return `${sec.toFixed(3)} s`;
+  if (sec < 3600) {
+    const m = Math.floor(sec / 60);
+    const rem = sec - m * 60;
+    return `${m}m ${rem < 10 ? "0" : ""}${rem.toFixed(1)}s`;
+  }
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec - h * 3600) / 60);
+  const rem = sec - h * 3600 - m * 60;
+  return `${h}h ${String(m).padStart(2, "0")}m ${rem < 10 ? "0" : ""}${Math.floor(rem)}s`;
+}
+
+export function formatPresetDuration(samples: number, sampleRate: number): string {
+  const sec = Math.abs(samples) / Math.max(1, sampleRate);
+  const cleanNumber = (v: number, digits = 1): string => {
+    const rounded = Math.round(v);
+    if (Math.abs(v - rounded) < 0.02 * Math.max(1, rounded)) return String(rounded);
+    const fixed = v.toFixed(digits);
+    return fixed.replace(/\.0+$/, "");
+  };
+
+  if (sec < 1e-6) return `${cleanNumber(sec * 1e9)} ns`;
+  if (sec < 1e-3) return `${cleanNumber(sec * 1e6)} µs`;
+  if (sec < 1) return `${cleanNumber(sec * 1e3)} ms`;
+  if (sec < 60) {
+    const rounded = Math.round(sec);
+    if (Math.abs(sec - rounded) <= Math.max(0.05, rounded * 0.02)) {
+      return `${rounded} s`;
+    }
+    return `${sec.toFixed(sec < 10 ? 2 : 1)} s`;
+  }
+  if (sec < 3600) {
+    const mins = sec / 60;
+    const roundedMins = Math.round(mins);
+    if (Math.abs(mins - roundedMins) <= Math.max(0.02, roundedMins * 0.015)) {
+      return `${roundedMins} min`;
+    }
+    const m = Math.floor(sec / 60);
+    const rem = Math.round(sec - m * 60);
+    return `${m}m ${String(rem).padStart(2, "0")}s`;
+  }
+  const h = Math.floor(sec / 3600);
+  const m = Math.round((sec - h * 3600) / 60);
+  return m === 0 ? `${h} h` : `${h}h ${String(m).padStart(2, "0")}m`;
 }
 
 export function formatFrequency(hz: number): string {
@@ -297,12 +365,17 @@ export function formatSampleRate(hz: number): string {
 }
 
 export function formatSampleCount(n: number): string {
+  if (n >= 1_000_000_000) {
+    const g = n / 1_000_000_000;
+    return `${Math.abs(g - Math.round(g)) < 0.005 ? Math.round(g) : g.toFixed(g >= 10 ? 1 : 2)}G`;
+  }
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(n % 1_000 === 0 ? 0 : 1)}k`;
   return `${n}`;
 }
 
 export function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
   return `${bytes} B`;

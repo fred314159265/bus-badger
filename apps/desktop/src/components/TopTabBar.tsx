@@ -49,8 +49,15 @@ export function TopTabBar({
         setPlusOpen(false);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPlusOpen(false);
+    };
     window.addEventListener("mousedown", onDocClick);
-    return () => window.removeEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [plusOpen]);
 
   return (
@@ -106,6 +113,8 @@ export function TopTabBar({
                 <button
                   type="button"
                   className="tab-close-slot"
+                  disabled={tabs.length <= 1}
+                  title={tabs.length <= 1 ? "Last tab cannot be closed" : undefined}
                   aria-label={`Close ${tab.title}`}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -167,7 +176,7 @@ export function TopTabBar({
                 }}
               >
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-                  <FolderOpen size={13} /> Open .sr / .vcd File…
+                  <FolderOpen size={13} /> Open .sr Archive…
                 </span>
                 <span className="kbd-hint">Ctrl+O</span>
               </button>
@@ -196,7 +205,7 @@ export function TopTabBar({
           type="button"
           className="btn-chip"
           onClick={onOpenExport}
-          title="Export PNG/SVG Snapshot, .sr, .vcd, .csv, or CLI"
+          title="Export Annotated PNG, .sr, .vcd, .csv, Session JSON, or CLI"
         >
           <Download size={13} />
           <span>Export</span>

@@ -1,3 +1,4 @@
+use crate::dslogic::protocol::MAX_DSLOGIC_STREAM_SAMPLES;
 use bus_badger_driver_api::{
     CaptureMode, ChannelModePreset, DeviceCapabilities, DriverError, Result, TriggerCapabilities,
     VoltageThresholdSpec,
@@ -375,6 +376,12 @@ impl DsLogicProfile {
                         None
                     } else {
                         Some(self.hw_depth_bits)
+                    },
+                    supports_continuous: m.stream,
+                    max_samples: if m.stream {
+                        Some(MAX_DSLOGIC_STREAM_SAMPLES)
+                    } else {
+                        None
                     },
                 }
             })

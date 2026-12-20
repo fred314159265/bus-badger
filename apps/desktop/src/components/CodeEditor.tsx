@@ -1,6 +1,14 @@
 import { useEffect, useRef } from "react";
-import { EditorState } from "@codemirror/state";
-import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter } from "@codemirror/view";
+import { EditorState, StateEffect, StateField } from "@codemirror/state";
+import {
+  Decoration,
+  EditorView,
+  keymap,
+  lineNumbers,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  type DecorationSet,
+} from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { javascript } from "@codemirror/lang-javascript";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
@@ -23,6 +31,35 @@ const darkHighlight = HighlightStyle.define([
   { tag: [tags.propertyName], color: "#93c5fd" },
   { tag: [tags.comment], color: "#64748b", fontStyle: "italic" },
 ]);
+
+const setErrorLineEffect = StateEffect.define<number | null>();
+
+const errorLineField = StateField.define<DecorationSet>({
+  create() {
+    return Decoration.none;
+  },
+  update(decorations, tr) {
+    let next = decorations;
+    for (const effect of tr.effects) {
+      if (effect.is(setErrorLineEffect)) {
+        if (effect.value === null) {
+          next = Decoration.none;
+        } else {
+          const lineNo = Math.max(1, Math.min(tr.state.doc.lines, effect.value));
+          const line = tr.state.doc.line(lineNo);
+          next = Decoration.set([
+            Decoration.line({ class: "cm-error-line" }).range(line.from),
+          ]);
+        }
+      }
+    }
+    if (next === decorations && tr.changes) {
+      next = next.map(tr.changes);
+    }
+    return next;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
 
 const lightHighlight = HighlightStyle.define([
   { tag: [tags.keyword, tags.operatorKeyword], color: "#7c3aed" },
@@ -80,6 +117,10 @@ export function CodeEditor({ value, theme, errorLine, onChange, onRun }: CodeEdi
           backgroundColor:
             theme === "dark" ? "rgba(20, 184, 166, 0.25) !important" : "rgba(13, 148, 136, 0.22) !important",
         },
+        ".cm-error-line": {
+          backgroundColor: theme === "dark" ? "rgba(220, 38, 38, 0.22)" : "rgba(220, 38, 38, 0.14)",
+          boxShadow: "inset 3px 0 0 #dc2626",
+        },
       },
       { dark: theme === "dark" }
     );
@@ -91,6 +132,7 @@ export function CodeEditor({ value, theme, errorLine, onChange, onRun }: CodeEdi
         highlightActiveLine(),
         highlightActiveLineGutter(),
         history(),
+        errorLineField,
         javascript(),
         syntaxHighlighting(theme === "dark" ? darkHighlight : lightHighlight),
         cmTheme,
@@ -134,14 +176,19 @@ export function CodeEditor({ value, theme, errorLine, onChange, onRun }: CodeEdi
     }
   }, [value]);
 
-  // Jump editor cursor when errorLine changes
+  // Jump editor cursor when errorLine changes and keep the error line highlighted
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || !errorLine) return;
+    if (!view) return;
+    if (!errorLine) {
+      view.dispatch({ effects: setErrorLineEffect.of(null) });
+      return;
+    }
     const lineCount = view.state.doc.lines;
     const clamped = Math.max(1, Math.min(lineCount, errorLine));
     const line = view.state.doc.line(clamped);
     view.dispatch({
+      effects: setErrorLineEffect.of(clamped),
       selection: { anchor: line.from },
       scrollIntoView: true,
     });

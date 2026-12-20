@@ -11,6 +11,9 @@ pub enum CoreError {
     #[error("invalid .sr archive: {0}")]
     InvalidSrArchive(String),
 
+    #[error("host memory limit reached: {0}")]
+    OutOfMemory(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

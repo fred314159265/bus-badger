@@ -1,112 +1,157 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <img src="assets/icon.svg" width="72" height="72" alt="Bus Badger logo">
+</p>
 
-# Bus Badger
+<h1 align="center">Bus Badger</h1>
 
-[![CI](https://github.com/fred314159265/bus-badger/actions/workflows/ci.yml/badge.svg)](https://github.com/fred314159265/bus-badger/actions/workflows/ci.yml)
-[![Release](https://github.com/fred314159265/bus-badger/actions/workflows/release.yml/badge.svg)](https://github.com/fred314159265/bus-badger/releases)
+<p align="center">
+  <strong>A fast, modern open-source logic analyzer for Windows, macOS, and Linux.</strong><br>
+  Capture signals, hunt glitches, decode protocols, write live JavaScript analyzers, and automate your bench with CLI &amp; AI tools.
+</p>
 
-A modern, cross-platform open-source logic analyzer suite built in **Rust**, **Tauri v2**, and **React 19**, engineered for high-speed native protocol decoding, instant LLM-writable JavaScript decoders & High-Level Analyzers (HLAs), pure-Rust USB hardware drivers, and first-class CLI & MCP automation.
+<p align="center">
+  <a href="https://github.com/fred314159265/bus-badger/releases/latest"><img src="https://img.shields.io/github/v/release/fred314159265/bus-badger?label=Download" alt="Download Latest Release"></a>
+  <a href="https://github.com/fred314159265/bus-badger/actions/workflows/ci.yml"><img src="https://github.com/fred314159265/bus-badger/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
+</p>
 
-Licensed under **MIT OR Apache-2.0**.
+<p align="center">
+  <img src="assets/screenshot-ui.png" alt="Bus Badger desktop UI showing UART, SPI, I2C, stacked JavaScript High-Level Analyzers, and glitch detection" width="100%">
+</p>
 
-## Download Pre-Built Binaries
+---
 
-Download ready-to-run installers and standalone CLI binaries from [**GitHub Releases**](https://github.com/fred314159265/bus-badger/releases/latest):
+## Why Bus Badger?
+
+Open-source logic analyzer tools have long forced a trade-off between aging, sluggish interfaces or closed-source vendor ecosystems. **Bus Badger** gives embedded engineers and hardware hobbyists a fast, modern workbench with no vendor lock-in:
+
+- **Smooth zooming that never hides a glitch** — Pan and zoom effortlessly across millions of samples without lag. Even when zoomed all the way out, single-sample spikes and runt pulses stay visible, and the built-in **Glitch Hunter** automatically flags and jumps straight to signal anomalies.
+- **Built-in protocol decoding + live JavaScript analyzers** — Decode **UART, SPI, I2C, CAN, and 1-Wire** right out of the box, or stack custom **High-Level Analyzers (HLAs)** written in plain JavaScript (for example, turning raw I2C bytes into sensor temperatures or SPI transfers into flash commands). Edit scripts inside the built-in **JS Studio** or your favorite IDE (VS Code, Cursor, etc.) and see waveforms update automatically on save.
+- **Built for AI assistants & test automation** — Every capture, decode, and glitch scan works identically from the desktop app, the command line, and a built-in **MCP server**. Point an AI coding assistant at Bus Badger to trigger captures, inspect waveforms, hunt glitches, and iterate on custom protocol decoders automatically.
+- **Keep your existing captures & workflows** — Fully compatible with standard sigrok/PulseView `.sr` capture files (while preserving your channel groups, markers, cursors, and decoders), plus one-click export to **VCD**, **CSV**, and annotated **PNG** screenshots.
+- **Ready to try with or without hardware** — Includes light and dark themes, multi-tab captures, 16-stage triggers, edge-snapping timing cursors, and a built-in **Demo Simulator** so you can explore the full UI before plugging anything in.
+
+---
+
+## Supported Hardware
+
+Bus Badger connects directly to USB logic analyzers without requiring separate sigrok/libusb runtime installs:
+
+| Hardware | Channels | Max Sample Rate | Notes |
+|---|---|---|---|
+| **DreamSourceLab DSLogic Plus** *(Rev 1, 2 & 3)* | 16 ch | Up to 400 MHz (buffer) / 100 MHz (stream) | 256 Mbit on-board memory, adjustable logic threshold (VTH), 16-stage hardware triggers. Firmware bundled. |
+| **DreamSourceLab DSLogic U2Basic** *(Rev 1, 2 & 3)* | 16 ch | Up to 100 MHz (buffer & stream) | 64 Mbit on-board memory, adjustable logic threshold (VTH), 16-stage hardware triggers. Firmware bundled. |
+| **Cypress FX2LP / `fx2lafw` Analyzers** *(8-ch & 16-ch)* | 8 ch / 16 ch | Up to 24 MHz (8 ch) / 12 MHz (16 ch) | Supports inexpensive Saleae Logic clones, generic CY7C68013A boards, sigrok `fx2lafw` boards, and CWAV USBee AX/SX/DX. |
+| **Built-in Demo Simulator** | 8–16 ch | Configurable | No hardware needed — generates live UART, SPI, I2C, and PWM traffic with injected glitches for instant testing. |
+
+> **More hardware coming:** Bus Badger uses a clean pluggable driver interface. Want support for another logic analyzer? [Open an issue](https://github.com/fred314159265/bus-badger/issues) or check [TODO.md](TODO.md).
+
+---
+
+## Download & Install
+
+Grab pre-built installers and standalone CLI binaries from [**GitHub Releases**](https://github.com/fred314159265/bus-badger/releases/latest):
 
 | Platform | Desktop App | Standalone CLI + MCP |
 |---|---|---|
-| **Windows (x64)** | `.exe` (NSIS installer) / `.msi` | `bus-badger-cli-windows-x64.zip` |
+| **Windows (x64)** | `.exe` installer / `.msi` | `bus-badger-cli-windows-x64.zip` |
 | **macOS (Apple Silicon)** | `.dmg` (`aarch64`) | `bus-badger-cli-macos-arm64.tar.gz` |
 | **macOS (Intel)** | `.dmg` (`x64`) | `bus-badger-cli-macos-x64.tar.gz` |
 | **Linux (x64)** | `.AppImage` / `.deb` | `bus-badger-cli-linux-x64.tar.gz` |
 
-> To cut a new release automatically, push a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or run the **Release Binaries** workflow manually from the GitHub Actions tab.
+> **macOS Gatekeeper note:** macOS builds are not yet signed or notarized with an Apple Developer ID. On Apple Silicon (and newer macOS versions), macOS may display *"Bus Badger is damaged and can't be opened. You should move it to the Bin."* after dragging the app into `/Applications`. Remove the quarantine flag in Terminal once after installing:
+>
+> ```bash
+> xattr -cr "/Applications/Bus Badger.app"
+> ```
+>
+> *(If macOS blocks the standalone CLI binary, run `xattr -d com.apple.quarantine bus-badger-cli` on it as well.)*
 
-## Highlights
+### USB Driver Setup
 
-- **Bit-Packed Planar Storage, `O(bins)` Summary Pyramids & Glitch Detection (`bus-badger-core`):**
-  - Peak- and glitch-preserving multi-resolution waveform pyramids built on ingest for smooth 60 FPS zooming over millions of samples.
-  - Built-in glitch & runt-pulse scanner (`single_sample`, `max_width_samples`, and `runt_ratio` relative to channel median pulse width).
-  - Full sigrok `.sr` ZIP v2 read/write (with PulseView-compatible `bus-badger-session.json` sidecar restoring channels, markers, cursors, and decoders) plus `.vcd` and `.csv` export.
-- **Pure-Rust USB Hardware Drivers (`bus-badger-driver-api` & `bus-badger-drivers`):**
-  - Clean async `LogicDriver` / `LogicDevice` traits with self-describing device capabilities.
-  - **`demo`:** Synthetic mixed-protocol generator (UART + SPI + I2C + PWM with injected runt pulses) for hardware-free testing.
-  - **`dslogic`:** Pure-Rust `nusb` driver for **DreamSourceLab DSLogic U2Basic** (`2A0E:0029/0031/0035`) and **DSLogic Plus** (`2A0E:0020/0030/0034`) with bundled MIT-licensed FPGA bitstreams (overrideable via `BUS_BADGER_FIRMWARE_DIR`).
-  - **`fx2lafw`:** Pure-Rust `nusb` driver for Cypress FX2LP logic analyzers (Saleae Logic 8ch / Lcsoft / Sigrok FX2 clones — 8ch up to 24 MHz and 16ch wide mode up to 12 MHz) with Cypress `0xA0` Intel HEX firmware upload support.
-- **Two-Tier Protocol Decoding:**
-  - **Tier 1 (`bus-badger-decoders`):** Compiled native Rust decoders (`uart`, `spi`, `i2c`, `can`, `onewire`) emitting structured frames.
-  - **Tier 2 (`bus-badger-script-runtime`):** Zero-dependency embedded JavaScript engine (`boa_engine`) for instant hot-reload protocol decoders and Saleae-style stacked High-Level Analyzers (HLAs) with `ctx.log` and line/column diagnostics.
-- **Desktop Workbench (`apps/desktop` — Tauri v2 + React 19 + Canvas 2D):**
-  - Light and dark instrument themes, multi-tab captures, 16-stage trigger matrix, cursor edge snapping, Glitch Hunter, and live USB device discovery.
-  - Native `.sr` open/save (with `bus-badger-session.json` sidecar restore), `.vcd` / `.csv` export, and annotated PNG snapshots.
-  - Lazy-loaded CodeMirror 6 **JS Studio** (minimised by default, pop-out synced window, and live `.js` external file watcher so edits in VS Code / Cursor / Claude Code hot-reload waveforms automatically).
-  - Live **MCP Control Center** that streams tool calls from `bus-badger mcp` in real time over an NDJSON activity bridge.
-- **CLI & Headless MCP (`bus-badger-cli` & `bus-badger-mcp`):**
-  - Scriptable CLI (`devices`, `doctor`, `capture`, `info`, `glitches`, `decode`, `eval-js`, `export`, `mcp`).
-  - Native JSON-RPC 2.0 stdio MCP server exposing **12 tools** (`list_devices`, `capture`, `load_capture`, `save_capture`, `export_capture`, `get_capture_info`, `get_waveform_summary`, `find_edges`, `find_glitches`, `list_decoders`, `decode`, `eval_js_decoder`) so AI agents can capture waveforms, detect glitches, and iterate on custom decoders automatically.
+- **macOS:** Works out of the box — no extra drivers required.
+- **Windows:** Uses Windows' built-in WinUSB driver. If your device is currently bound to a vendor driver or `libusbK`/`libusb-win32`, use [Zadig](https://zadig.akeo.ie/) once to switch it to **WinUSB**:
+  - DSLogic U2Basic / Plus: VID `2A0E`
+  - FX2LP / Saleae Logic clones: VID `0925` (`3881`/`3882`), `04B4` (`8613`), `1D50` (`608C`/`608D`), `08A9` (`0009`/`0014`/`0015`)
+- **Linux:** Add a udev rule granting user access (`MODE="0666"`) for your analyzer's USB Vendor ID (e.g. `2a0e` for DSLogic or `0925` / `04b4` / `1d50` for FX2LP) and reload udev.
+- **FX2 Firmware (FX2LP clones only):** DSLogic bitstreams are bundled automatically. If your FX2LP analyzer needs firmware uploaded on connect, Bus Badger automatically checks standard PulseView/sigrok firmware directories (`/usr/share/sigrok-firmware`, `%LOCALAPPDATA%\sigrok-firmware`), or you can point `BUS_BADGER_FIRMWARE_DIR` to a folder containing `fx2lafw-*.fw`.
 
-## Quick Start
+---
 
-### CLI & Workspace Tests
+## Built-in Protocol Decoders & Custom JS Analyzers
+
+### Built-in Decoders
+- **UART** — Configurable baud rate, data bits, parity, bit order, polarity, and framing/parity error highlighting.
+- **SPI** — All 4 clock modes (CPOL/CPHA), arbitrary word sizes, active-low/high CS, MOSI/MISO transaction grouping.
+- **I2C** — START/Repeated START/STOP detection, 7-bit addressing, read/write direction, and ACK/NACK warnings.
+- **CAN** — Standard (11-bit) and Extended (29-bit) frames, RTR, bit-stuffing validation, CRC-15 verification, and ACK checks.
+- **1-Wire** — Reset/presence detection and bit/byte decoding.
+
+### Custom JavaScript Decoders & High-Level Analyzers (HLAs)
+Need to decode a proprietary sensor, custom RF packet, or application-layer protocol on top of SPI/I2C/UART? Write a small JavaScript file — no compiler or SDK setup required. See [`examples/decoders/tmp102_hla.js`](examples/decoders/tmp102_hla.js) for a complete example, or use the built-in **JS Studio** in the desktop app (which can even generate a ready-to-paste prompt for your favorite LLM).
+
+---
+
+## CLI & AI (MCP) Automation
+
+The standalone `bus-badger-cli` binary gives you headless access to hardware capture, glitch scanning, and protocol decoding — great for automated hardware-in-the-loop testing or quick bench checks. Its nine subcommands are `devices`, `capture`, `info`, `edges`, `decoders`, `decode`, `glitches`, `doctor`, and `mcp`:
 
 ```bash
-# Build workspace & run all tests
+# Check connected analyzers, firmware, and decoders
+bus-badger-cli doctor
+bus-badger-cli devices
+
+# Capture from a DSLogic or FX2 analyzer (or use --device demo without hardware)
+bus-badger-cli capture --device dslogic --mode buffer --rate 100000000 --samples 1000000 --vth 1.65 --channels 0,1,2,3 --trigger 0=r -o capture.sr
+bus-badger-cli capture --device fx2lafw --rate 24000000 --samples 500000 -o capture.sr
+
+# Scan for glitches and decode protocols
+bus-badger-cli glitches capture.sr --mode single-sample
+bus-badger-cli decode capture.sr --decoder uart --channel rx=0 --option baud=115200
+
+# Launch the MCP server for AI assistants (Claude Desktop, Cursor, etc.)
+bus-badger-cli mcp
+```
+
+The MCP server (`bus-badger-mcp`, launched via `bus-badger-cli mcp`) exposes 17 deterministic tools: `list_devices`, `doctor`, `capture`, `load_capture`, `save_capture`, `get_capture_info`, `inspect_edges`, `query_waveform_bins`, `inspect_bus`, `measure_timing`, `find_glitches`, `list_decoders`, `run_decoder`, `export_decoded`, `load_script_decoder`, `delete_script_decoder`, and `manage_session`. It also provides the `bus-badger://docs/script-api` and `bus-badger://session/summary` resources, the `reverse_engineer_capture`, `write_js_decoder`, and `diagnose_hardware` prompts, and `initialize.instructions` with tool annotations — including recursive HLA-on-HLA stacking under sandboxed Boa JS execution limits.
+
+When the desktop app is open alongside `bus-badger-cli mcp`, the built-in **Desktop MCP Control Center** streams live tool calls from the MCP server over an NDJSON activity bridge, and controls the shared live-hardware-capture safety policy: enable **Allow Live Hardware Capture** there (or set `BUS_BADGER_MCP_ALLOW_LIVE_CAPTURE`) before an MCP client may arm physical USB hardware. Synthetic `demo` captures remain allowed either way.
+
+---
+
+## Building from Source
+
+Requires the [Rust toolchain](https://rustup.rs/) and [Node.js](https://nodejs.org/) (for the desktop UI).
+
+```bash
+# Build & test all Rust crates (core, drivers, decoders, CLI, MCP)
 cargo test --workspace
 
-# Run environment, driver, firmware & decoder diagnostics
+# Run the CLI directly from source
 cargo run -p bus-badger-cli -- doctor
 
-# List available drivers & connected USB logic analyzers
-cargo run -p bus-badger-cli -- devices
-
-# Capture from a connected DSLogic or FX2 analyzer
-cargo run -p bus-badger-cli -- capture --device dslogic --mode buffer --rate 100000000 --samples 1000000 --vth 1.65 --channels 0,1,2,3 --trigger 0=r -o hw.sr
-cargo run -p bus-badger-cli -- capture --device fx2lafw --rate 24000000 --samples 500000 -o fx2.sr
-
-# Or capture synthetic mixed-protocol traffic without hardware
-cargo run -p bus-badger-cli -- capture --device demo --rate 1000000 --samples 200000 -o capture.sr
-
-# Inspect channels, scan for glitches, and decode protocols
-cargo run -p bus-badger-cli -- info capture.sr
-cargo run -p bus-badger-cli -- glitches capture.sr --mode single-sample
-cargo run -p bus-badger-cli -- decode capture.sr --decoder uart --channel rx=0 --option baud=115200
-cargo run -p bus-badger-cli -- decode capture.sr --decoder spi --channel clk=1 --channel mosi=2 --channel miso=3 --channel cs=4
-cargo run -p bus-badger-cli -- decode capture.sr --decoder i2c --channel scl=5 --channel sda=6
-
-# Export to VCD or CSV
-cargo run -p bus-badger-cli -- export capture.sr --format vcd -o capture.vcd
-
-# Start the headless MCP server over stdio
-cargo run -p bus-badger-cli -- mcp
-```
-
-### Desktop Application (`apps/desktop`)
-
-```bash
+# Run the desktop app
 cd apps/desktop
 npm install
-
-# Run automated frontend unit tests (Vitest)
-npm test
-
-# Browser UI preview (uses synthetic fallback when outside Tauri)
-npm run dev
-
-# Full native Tauri v2 desktop app (live USB, native file dialogs, JS file watcher)
-npx tauri dev
+npx tauri dev          # Full desktop app (USB hardware, native dialogs, JS file watcher)
+# or: npm run dev      # Browser-only UI preview using the built-in Demo Simulator
 ```
 
-## USB Hardware Setup Notes
+<details>
+<summary>Cutting a release</summary>
 
-- **macOS:** Works out of the box via native IOKit (zero kernel drivers required).
-- **Windows:** Uses native WinUSB via `nusb`. If a vendor driver or `libusbK`/`libusb-win32` is bound, use [Zadig](https://zadig.akeo.ie/) once to bind **WinUSB** to your device:
-  - DSLogic U2Basic / Plus: VID `2A0E`
-  - FX2LP / Saleae Logic clones: VID `0925` (PID `3881`), `04B4` (`8613`), `1D50` (`608C`), `21A9` (`1001`)
-- **Linux:** Add udev rules for VID `2a0e` (DSLogic) and/or your FX2 VID (`0925`, `04b4`, `1d50`, `21a9`) with `MODE="0666"` and reload udev.
-- **FX2 Firmware:** Place `fx2lafw-*.fw` files in `BUS_BADGER_FIRMWARE_DIR` (or standard sigrok firmware paths such as `/usr/share/sigrok-firmware` or `%LOCALAPPDATA%\sigrok-firmware`) if your FX2 clone enumerates unprogrammed. DSLogic FPGA bitstreams are bundled automatically.
+Push a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or run the **Release Binaries** workflow manually from the GitHub Actions tab to build installers and CLI archives for Windows, macOS, and Linux automatically.
 
-## Documentation
+</details>
 
-- [Roadmap & TODO (including Bug Reporting / Crash Diagnostics)](TODO.md)
+---
+
+## More Documentation
+
+- [Roadmap & TODO](TODO.md)
 - [Architecture Overview](docs/architecture.md)
-- [Sigrok & Logic Analyzer Ecosystem Research Dossier](docs/research.md)
+- [Logic Analyzer Ecosystem Research](docs/research.md)
+
+## License
+
+Dual-licensed under **MIT** or **Apache-2.0**, at your option.

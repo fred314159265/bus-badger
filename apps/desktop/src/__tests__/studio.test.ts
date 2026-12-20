@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  getMcpAllowLiveCapture,
   getRecentMcpActivity,
   inspectPulseAt,
+  isMcpBridgeAvailable,
   isTauriRuntime,
   listDevices,
   loadSrBytes,
   onMcpActivity,
   queryChannelActivity,
+  setMcpAllowLiveCapture,
+  triggerTestMcpActivity,
   runNativeDecoder,
   unpackBinsBatch,
   type SrLoadProgressEvent,
@@ -33,6 +37,7 @@ import {
   formatBytes,
   formatDuration,
   formatFrequency,
+  formatPresetDuration,
   formatRulerTick,
   formatSampleCount,
   formatSampleRate,
@@ -44,10 +49,14 @@ import {
   type HardwareAcquisitionSettings,
 } from "../types/studio";
 import {
+  alignSampleCountDown,
+  alignSampleCountUp,
   getSupportedChannelTiers,
   getSupportedSampleCounts,
   getSupportedSampleRates,
   sanitizeHardwareSettings,
+  STREAM_DURATION_PRESETS_SEC,
+  supportsContinuousStreaming,
 } from "../utils/hardwareLimits";
 import {
   computeActivityJumpViewport,
@@ -68,8 +77,10 @@ import {
   visibleGlitchIndexRange,
 } from "../utils/rangeIndex";
 import { parseSrArchiveBytes } from "../utils/srParser";
+import { buildSrArchiveBytes } from "../utils/srWriter";
 import { computeWheelViewportAction } from "../utils/viewportWheel";
 import { isOverscanCacheFresh, planOverscanWindow } from "../utils/waveformCache";
+import { resolveSignalColorForTheme } from "../utils/themeColors";
 
 function makeMinimalTab(overrides: Partial<CaptureTab> = {}): CaptureTab {
   return {
@@ -87,6 +98,7 @@ function makeMinimalTab(overrides: Partial<CaptureTab> = {}): CaptureTab {
       channelTier: 8,
       sampleRateHz: 1_000_000,
       sampleCount: 40_000,
+      continuous: false,
       vthVolts: 1.65,
       vthLabel: "3.3V CMOS",
       acqMode: "stream",
@@ -434,6 +446,11 @@ describe("non-Tauri backend API bridge guards", () => {
 
     const recent = await getRecentMcpActivity(10);
     expect(recent).toEqual([]);
+    expect(isMcpBridgeAvailable()).toBe(false);
+    expect(await getMcpAllowLiveCapture()).toBe(false);
+    expect(await setMcpAllowLiveCapture(true)).toBe(true);
+    expect(await setMcpAllowLiveCapture(false)).toBe(false);
+    expect(await triggerTestMcpActivity()).toBe(false);
     const unlisten = await onMcpActivity(() => {});
     expect(typeof unlisten).toBe("function");
     unlisten();
@@ -1243,6 +1260,7 @@ describe("hardwareLimits — DSLogic operating envelope constraints", () => {
     channelTier: 16,
     sampleRateHz: 10_000_000,
     sampleCount: 10_000_384,
+    continuous: false,
     vthVolts: 1.65,
     vthLabel: "3.3V CMOS",
     acqMode: "stream",
@@ -1308,6 +1326,319 @@ describe("hardwareLimits — DSLogic operating envelope constraints", () => {
     expect(rates[rates.length - 1]).toBe(100_000_000);
     const counts = getSupportedSampleCounts(u2Basic, "buffer", 16, 100_000_000);
     expect(counts[counts.length - 1]).toBe(4_194_304);
+  });
+
+  it("aligns sample counts above 2^31 without int32 overflow (30 s @ 100 MHz)", () => {
+    // Bitwise alignment `(n + 1023) & ~1023` turned 3.0 B into a negative int32,
+    // which then passed the `aligned > ceiling` filter and was offered in the UI.
+    expect(alignSampleCountUp(3_000_000_000)).toBe(3_000_000_512);
+    expect(alignSampleCountDown(3_000_000_000)).toBe(2_999_999_488);
+
+    const counts = getSupportedSampleCounts(null, "stream", 16, 100_000_000);
+    expect(counts.every((c) => c > 0 && c <= 200_000_000)).toBe(true);
+    expect(counts[counts.length - 1]).toBe(100_000_768);
+  });
+
+  it("constrains fx2lafw 8ch devices to Stream mode, 20 kHz..24 MHz, and <= 8 channels", () => {
+    const fx2 = {
+      id: "fx2lafw:0925:3881:usb-addr15",
+      driver_id: "fx2lafw",
+      vendor: "Saleae / Generic FX2LP",
+      model: "Logic 8ch (fx2lafw)",
+      capabilities: {
+        max_channels: 8,
+        presets: [
+          {
+            id: "stream_24m_8ch",
+            label: "Stream 24 MHz × 8 ch",
+            mode: "stream" as const,
+            max_channels: 8,
+            max_sample_rate: 24_000_000,
+            supported_rates: [
+              20_000, 25_000, 50_000, 100_000, 1_000_000, 12_000_000, 16_000_000, 24_000_000,
+            ],
+          },
+        ],
+        voltage_threshold: null,
+        supports_rle: false,
+        supports_external_clock: false,
+        supports_glitch_filter: false,
+        triggers: { hardware_triggers: false, max_stages: 16, supports_pre_trigger_ratio: true },
+      },
+    };
+
+    const rates = getSupportedSampleRates(fx2, "stream", 8);
+    expect(rates[0]).toBe(20_000);
+    expect(rates[1]).toBe(25_000);
+    expect(rates[rates.length - 1]).toBe(24_000_000);
+
+    const sanitized = sanitizeHardwareSettings(
+      { ...baseHw, acqMode: "buffer", channelTier: 16, sampleRateHz: 100_000_000 },
+      fx2
+    );
+    expect(sanitized.acqMode).toBe("stream");
+    expect(sanitized.channelTier).toBe(8);
+    expect(sanitized.sampleRateHz).toBe(24_000_000);
+  });
+
+  it("offers logarithmic presets up to 30 min and continuous mode for streaming-capable hardware", () => {
+    const gib = 1024 * 1024 * 1024;
+    const fx2Stream = {
+      id: "fx2lafw:0925:3881:usb-addr15",
+      driver_id: "fx2lafw",
+      vendor: "Saleae / Generic FX2LP",
+      model: "Logic 8ch (fx2lafw)",
+      capabilities: {
+        max_channels: 8,
+        presets: [
+          {
+            id: "stream_24m_8ch",
+            label: "Stream 24 MHz × 8 ch",
+            mode: "stream" as const,
+            max_channels: 8,
+            max_sample_rate: 24_000_000,
+            supported_rates: [100_000, 1_000_000, 12_000_000, 24_000_000],
+            supports_continuous: true,
+            max_samples: null,
+          },
+        ],
+        voltage_threshold: null,
+        supports_rle: false,
+        supports_external_clock: false,
+        supports_glitch_filter: false,
+        triggers: { hardware_triggers: false, max_stages: 16, supports_pre_trigger_ratio: true },
+      },
+    };
+    const u2WithContinuous = {
+      ...u2Basic,
+      capabilities: {
+        ...u2Basic.capabilities,
+        presets: u2Basic.capabilities.presets.map((p) =>
+          p.mode === "stream"
+            ? { ...p, supports_continuous: true, max_samples: 68_719_475_712 }
+            : { ...p, supports_continuous: false }
+        ),
+      },
+    };
+    const demoDev = {
+      ...fx2Stream,
+      id: "demo:default",
+      driver_id: "demo",
+      capabilities: {
+        ...fx2Stream.capabilities,
+        presets: [{ ...fx2Stream.capabilities.presets[0], supports_continuous: false }],
+      },
+    };
+
+    expect(supportsContinuousStreaming(fx2Stream, "stream", 8)).toBe(true);
+    expect(supportsContinuousStreaming(u2WithContinuous, "stream", 16)).toBe(true);
+    expect(supportsContinuousStreaming(u2WithContinuous, "buffer", 16)).toBe(false);
+    expect(supportsContinuousStreaming(demoDev, "stream", 8)).toBe(false);
+
+    // At 1 MHz × 8ch (1 MB/s), 30 min = 1.8 GB fits easily inside an 8 GB RAM budget.
+    const counts1M = getSupportedSampleCounts(fx2Stream, "stream", 8, 1_000_000, 8 * gib);
+    expect(counts1M).toHaveLength(STREAM_DURATION_PRESETS_SEC.length);
+    expect(counts1M[counts1M.length - 1]).toBe(alignSampleCountUp(1800 * 1_000_000));
+
+    // At 24 MHz × 8ch (24 MB/s), 30 min = 43.2 GB is capped by 8 GB budget (~300s) but fits 64 GB
+    // combined RAM + disk spool budget while DSLogic stays bounded by its hardware max_samples.
+    const counts24M_8GB = getSupportedSampleCounts(fx2Stream, "stream", 8, 24_000_000, 8 * gib);
+    expect(counts24M_8GB[counts24M_8GB.length - 1]).toBe(alignSampleCountUp(300 * 24_000_000));
+    const counts24M_64GB = getSupportedSampleCounts(fx2Stream, "stream", 8, 24_000_000, 64 * gib);
+    expect(counts24M_64GB[counts24M_64GB.length - 1]).toBe(alignSampleCountUp(1800 * 24_000_000));
+    const dsLogic100M_256GB = getSupportedSampleCounts(u2WithContinuous, "stream", 3, 100_000_000, 256 * gib);
+    expect(dsLogic100M_256GB[dsLogic100M_256GB.length - 1]).toBeLessThanOrEqual(68_719_475_712);
+
+    // sanitizeHardwareSettings preserves continuous across rate changes on stream hardware,
+    // and clears it when switching to Buffer or Demo.
+    const keptContinuous = sanitizeHardwareSettings(
+      { ...baseHw, deviceId: u2WithContinuous.id, acqMode: "stream", channelTier: 16, sampleRateHz: 1_000_000, continuous: true },
+      u2WithContinuous,
+      { prevRateHz: 10_000_000, hostMemoryBudgetBytes: 8 * gib }
+    );
+    expect(keptContinuous.continuous).toBe(true);
+
+    const clearedBuffer = sanitizeHardwareSettings(
+      { ...baseHw, deviceId: u2WithContinuous.id, acqMode: "buffer", channelTier: 16, continuous: true },
+      u2WithContinuous
+    );
+    expect(clearedBuffer.continuous).toBe(false);
+
+    const clearedDemo = sanitizeHardwareSettings(
+      { ...baseHw, deviceId: demoDev.id, acqMode: "stream", channelTier: 8, continuous: true },
+      demoDev
+    );
+    expect(clearedDemo.continuous).toBe(false);
+
+    // Formatting for long durations, preset labels, G-scale sample counts, and GB sizes.
+    expect(formatDuration(90_000_000, 1_000_000)).toBe("1m 30.0s");
+    expect(formatDuration(3_725_000_000, 1_000_000)).toBe("1h 02m 05s");
+    expect(formatPresetDuration(1_800_000_000, 1_000_000)).toBe("30 min");
+    expect(formatPresetDuration(10_000_000, 1_000_000)).toBe("10 s");
+    expect(formatPresetDuration(2_000, 1_000_000)).toBe("2 ms");
+    expect(formatPresetDuration(41_984, 1_000_000)).toBe("42 ms");
+    expect(formatSampleCount(1_800_000_000)).toBe("1.80G");
+    expect(formatSampleCount(2_000_000_000)).toBe("2G");
+    expect(formatBytes(2.5 * gib)).toBe("2.50 GB");
+  });
+});
+
+describe("Round-2 regression: SPI radix, ctx.emit validation, .sr ZIP round-trip", () => {
+  const spiFrame = (overrides: Partial<DecodedFrame>): DecodedFrame => ({
+    id: "spi-1",
+    analyzerId: "an-spi",
+    protocol: "SPI",
+    layer: "ll",
+    startSample: 100,
+    endSample: 200,
+    frameType: "mosi_word",
+    label: "MOSI 0x9F",
+    row: 0,
+    severity: "normal",
+    fields: { value: 0x9f, dir: "MOSI" },
+    ...overrides,
+  });
+
+  it("formats SPI mosi_word/miso_word frames across hex/ascii/dec/bin", () => {
+    const mosi = spiFrame({});
+    expect(formatFrameByRadix(mosi, "hex")).toBe("0x9F");
+    expect(formatFrameByRadix(mosi, "dec")).toBe("159");
+    expect(formatFrameByRadix(mosi, "bin")).toBe("10011111");
+    expect(formatFrameByRadix(mosi, "ascii")).toBe("0x9F");
+
+    const miso = spiFrame({
+      id: "spi-2",
+      frameType: "miso_word",
+      label: "MISO 0xEF",
+      fields: { value: 0xef, dir: "MISO" },
+    });
+    expect(formatFrameByRadix(miso, "hex")).toBe("0xEF");
+    expect(formatFrameByRadix(miso, "dec")).toBe("239");
+    expect(formatFrameByRadix(miso, "bin")).toBe("11101111");
+
+    const asciiMosi = spiFrame({ fields: { mosi: 0x41 } });
+    expect(formatFrameByRadix(asciiMosi, "ascii")).toBe("'A'");
+    expect(formatFrameByRadix(asciiMosi, "hex")).toBe("0x41");
+  });
+
+  it("rejects circular/BigInt fields and invalid emit ranges with a clean diagnostic", () => {
+    const sid = "vitest-r2-emit";
+    createDemoCapture(sid, 8, 1_000_000, 4_000);
+    const run = (body: string) =>
+      runSyntheticScriptDecoder({
+        sessionId: sid,
+        analyzerId: `an-r2-${body.length}-${Math.random()}`,
+        source: `export const meta = { id: "t${body.length}", name: "T", kind: "protocol" };\nexport function decode(ctx) { ${body} }`,
+        channels: { sig: 7 },
+        options: {},
+        upstreamFrames: [],
+      });
+
+    const circular = run(
+      `const f = {}; f.self = f; ctx.emit({ start: 0, end: 1, type: "x", fields: f });`
+    );
+    expect(circular.ok).toBe(false);
+    expect(circular.diagnostic?.message).toContain("JSON-serializable");
+
+    const bigInt = run(`ctx.emit({ start: 0, end: 1, type: "x", fields: { v: 10n } });`);
+    expect(bigInt.ok).toBe(false);
+    expect(bigInt.diagnostic?.message).toContain("JSON-serializable");
+
+    const nanStart = run(`ctx.emit({ start: NaN, end: 10, type: "x" });`);
+    expect(nanStart.ok).toBe(false);
+    expect(nanStart.diagnostic?.message).toContain("finite start/end");
+
+    const inverted = run(`ctx.emit({ start: 10, end: 5, type: "x" });`);
+    expect(inverted.ok).toBe(false);
+    expect(inverted.diagnostic?.message).toContain("0 <= start <= end");
+  });
+
+  it("round-trips buildSrArchiveBytes -> parseSrArchiveBytes with embedded session sidecar", async () => {
+    const sampleCount = 16;
+    const planes = [new Uint32Array(1), new Uint32Array(1), new Uint32Array(1)];
+    // ch0: alternating 0,1,0,1... => bits at odd samples
+    planes[0][0] = 0xaaaa;
+    // ch1: first 4 samples high
+    planes[1][0] = 0x000f;
+    // ch2: stuck high
+    planes[2][0] = 0xffff;
+    const sessionJson = JSON.stringify({ schema: "bus-badger-session/v1", title: "rt.sr" });
+
+    const bytes = buildSrArchiveBytes({
+      sampleRate: 2_000_000,
+      sampleCount,
+      channelNames: ["SCL", "SDA", "CS_N"],
+      planes,
+      sessionJson,
+    });
+    const parsed = await parseSrArchiveBytes(bytes);
+    expect(parsed.sampleRate).toBe(2_000_000);
+    expect(parsed.sampleCount).toBe(sampleCount);
+    expect(parsed.channelNames).toEqual(["SCL", "SDA", "CS_N"]);
+    expect(parsed.sessionJson).toBe(sessionJson);
+    expect(parsed.planes[0][0]).toBe(0xaaaa);
+    expect(parsed.planes[1][0]).toBe(0x000f);
+    expect(parsed.planes[2][0]).toBe(0xffff);
+
+    const summary = await loadSrBytes("vitest-sr-roundtrip", bytes);
+    expect(summary.channels[0].edgeCount).toBe(15);
+    expect(summary.channels[2].edgeCount).toBe(0);
+    expect(summary.channels[2].stuckLevel).toBe(1);
+  });
+
+  it("throws a descriptive error for corrupt deflate entry data", async () => {
+    const bytes = buildSrArchiveBytes({
+      sampleRate: 1_000_000,
+      sampleCount: 8,
+      channelNames: ["D0"],
+      planes: [new Uint32Array(1)],
+    });
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    // Second local header is `metadata` at offset 30+7+1=38; patch its method to deflate (8)
+    // and overwrite its data with 0xFF bytes (reserved deflate BTYPE) so inflate fails.
+    expect(view.getUint32(38, true)).toBe(0x04034b50);
+    view.setUint16(38 + 8, 8, true);
+    const metaDataStart = 38 + 30 + "metadata".length;
+    for (let i = 0; i < 16; i++) bytes[metaDataStart + i] = 0xff;
+    // Patch the matching central-directory method too (second CD record).
+    let seen = 0;
+    for (let i = 0; i + 4 <= bytes.byteLength; i++) {
+      if (view.getUint32(i, true) === 0x02014b50) {
+        seen++;
+        if (seen === 2) {
+          view.setUint16(i + 10, 8, true);
+          break;
+        }
+      }
+    }
+    await expect(parseSrArchiveBytes(bytes)).rejects.toThrowError(/corrupt deflate data/);
+  });
+});
+
+describe("light-theme signal/marker colors meet WCAG AA contrast", () => {
+  const SIGNAL_PALETTE = ["#38bdf8", "#34d399", "#fbbf24", "#f472b6", "#60a5fa", "#4ade80", "#22d3ee", "#fb923c"];
+  const MARKER_PALETTE = ["#0ea5e9", "#10b981", "#f59e0b", "#6366f1"];
+
+  function relativeLuminance(hex: string): number {
+    const channel = (start: number) => {
+      const v = parseInt(hex.slice(start, start + 2), 16) / 255;
+      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5);
+  }
+
+  function contrastRatio(a: string, b: string): number {
+    const la = relativeLuminance(a);
+    const lb = relativeLuminance(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  }
+
+  it("resolves every SIGNAL_PALETTE and MARKER_PALETTE entry to >= 4.5 contrast on #ffffff and #eaecef in light theme", () => {
+    for (const hex of [...SIGNAL_PALETTE, ...MARKER_PALETTE]) {
+      const resolved = resolveSignalColorForTheme(hex, "light");
+      expect(contrastRatio(resolved, "#ffffff"), `${hex} -> ${resolved} vs #ffffff`).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(resolved, "#eaecef"), `${hex} -> ${resolved} vs #eaecef`).toBeGreaterThanOrEqual(4.5);
+    }
   });
 });
 

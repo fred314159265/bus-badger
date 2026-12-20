@@ -37,6 +37,8 @@ impl DemoDriver {
                         100_000_000,
                     ],
                     hardware_memory_bits: None,
+                    supports_continuous: false,
+                    max_samples: None,
                 }],
                 voltage_threshold: None,
                 supports_rle: false,
@@ -92,6 +94,11 @@ impl LogicDevice for DemoDevice {
     }
 
     async fn capture(&mut self, config: &CaptureConfig) -> Result<CaptureStore> {
+        if config.continuous {
+            return Err(DriverError::InvalidConfig(
+                "demo generator does not support continuous streaming".into(),
+            ));
+        }
         let rate = config.sample_rate;
         let samples = config.sample_count;
         if rate == 0 || samples == 0 {

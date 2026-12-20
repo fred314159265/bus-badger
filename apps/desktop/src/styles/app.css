@@ -624,6 +624,7 @@
    ============================================================================ */
 .waveform-section {
   flex: 1;
+  min-width: 280px;
   min-height: 140px;
   display: flex;
   flex-direction: column;
@@ -983,7 +984,7 @@
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  opacity: 0.45;
+  opacity: 0.78;
   transition:
     opacity 110ms ease,
     gap 110ms ease,
@@ -1053,14 +1054,48 @@
   flex-direction: column;
   min-height: 150px;
   background: var(--bg-surface);
-  overflow: hidden;
+  /* Visible so upward-opening toolbar popovers (Templates / LLM Prompt) are not
+     clipped by the workbench bounds; inner panes manage their own overflow. */
+  overflow: visible;
 }
 
 .bottom-workbench.docked-right {
   width: 560px;
-  min-width: 440px;
+  min-width: 280px;
+  max-width: min(640px, 48vw);
   height: 100%;
   border-left: 1px solid var(--border-subtle);
+  position: relative;
+}
+
+.workbench-resizer-vertical {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 5;
+}
+
+.workbench-resizer-vertical:hover {
+  background: var(--border-strong);
+}
+
+.waveform-stage {
+  min-width: 280px;
+}
+
+.bottom-workbench.dock-right .frames-split {
+  flex-direction: column;
+}
+
+.bottom-workbench.dock-right .frame-detail-pane {
+  width: auto;
+  min-width: 0;
+  max-height: 165px;
+  border-left: none;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .workbench-tier-a {
@@ -1335,6 +1370,8 @@
   font-family: var(--font-mono);
   font-size: 12px;
   user-select: text;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 /* JS Studio Split Body */
@@ -1890,5 +1927,46 @@
   }
   .acq-compact-summary {
     display: inline-flex;
+  }
+}
+
+@media (max-width: 700px) {
+  /* Narrow screens: let the status bar wrap instead of overlapping/clipping,
+     and make the fixed control strips horizontally scrollable so every
+     control stays reachable. */
+  .status-bar {
+    height: auto;
+    min-height: 24px;
+    flex-wrap: wrap;
+    padding: 3px 8px;
+    row-gap: 2px;
+  }
+  .status-group {
+    flex-wrap: wrap;
+    white-space: normal;
+  }
+  .minimap-strip {
+    height: auto;
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding: 4px 8px;
+    overflow-x: visible;
+  }
+  .contextual-bar {
+    height: auto;
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding: 4px 8px;
+    overflow-x: visible;
+  }
+  .contextual-left,
+  .contextual-right,
+  .minimap-right-controls {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+  .minimap-canvas-wrap {
+    min-width: 120px;
+    flex: 1 1 140px;
   }
 }

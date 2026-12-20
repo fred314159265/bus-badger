@@ -43,9 +43,25 @@ enum Commands {
         #[arg(short, long, default_value_t = 1_000_000)]
         rate: u64,
 
-        /// Number of samples to acquire
+        /// Number of samples to acquire (ignored when `--continuous` is set)
         #[arg(short = 'n', long, default_value_t = 200_000)]
         samples: u64,
+
+        /// Stream continuously until Ctrl+C or host memory limit is reached
+        #[arg(long)]
+        continuous: bool,
+
+        /// Maximum host RAM (in MiB) allowed for streaming captures
+        #[arg(long = "max-memory-mb")]
+        max_memory_mb: Option<u64>,
+
+        /// Allow spilling oldest compressed chunks to a temporary disk spool (auto-enabled with `--continuous`)
+        #[arg(long)]
+        spool: bool,
+
+        /// Maximum temporary disk spool size in MiB (implies `--spool`)
+        #[arg(long = "max-disk-mb")]
+        max_disk_mb: Option<u64>,
 
         /// Acquisition mode (stream or buffer)
         #[arg(long, value_enum, default_value_t = ModeArg::Stream)]
@@ -270,6 +286,10 @@ async fn main() -> Result<()> {
             device,
             rate,
             samples,
+            continuous,
+            max_memory_mb,
+            spool,
+            max_disk_mb,
             mode,
             vth,
             channels,
@@ -282,13 +302,21 @@ async fn main() -> Result<()> {
             json,
         } => {
             let trigger = parse_cli_triggers(&triggers, pre_trigger)?;
+            let capture_mode = match mode {
+                ModeArg::Stream => CaptureMode::Stream,
+                ModeArg::Buffer => CaptureMode::Buffer,
+            };
+            let allow_disk_spool =
+                capture_mode == CaptureMode::Stream && (spool || continuous || max_disk_mb.is_some());
             let cfg = CaptureConfig {
                 sample_rate: rate,
                 sample_count: samples,
-                mode: match mode {
-                    ModeArg::Stream => CaptureMode::Stream,
-                    ModeArg::Buffer => CaptureMode::Buffer,
-                },
+                mode: capture_mode,
+                continuous,
+                memory_limit_bytes: max_memory_mb.map(|mb| mb.saturating_mul(1024 * 1024)),
+                compress_stream: true,
+                allow_disk_spool,
+                disk_spool_limit_bytes: max_disk_mb.map(|mb| mb.saturating_mul(1024 * 1024)),
                 enabled_channels: channels,
                 voltage_threshold: vth,
                 rle_compression: rle,
@@ -296,7 +324,20 @@ async fn main() -> Result<()> {
                 options: parse_kv_options(&options)?,
             };
 
-            let summary = engine.capture(&device, &cfg).await?;
+            let summary = if continuous {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let cancel_flag = std::sync::Arc::clone(&cancel);
+                tokio::spawn(async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        eprintln!("\nStopping continuous stream...");
+                        cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+                eprintln!("Streaming continuously — press Ctrl+C to stop and save...");
+                engine.capture_cancellable(&device, &cfg, cancel).await?
+            } else {
+                engine.capture(&device, &cfg).await?
+            };
 
             if let Some(ref out_path) = output {
                 let fmt = format.unwrap_or_else(|| {
@@ -629,13 +670,19 @@ fn print_capture_summary(summary: &bus_badger_mcp::CaptureSummary) {
         .trigger_sample
         .map(|s| format!(" | Trigger: sample {s}"))
         .unwrap_or_default();
+    let stop_str = summary
+        .stop_reason
+        .as_deref()
+        .map(|r| format!(" | Stop reason: {r}"))
+        .unwrap_or_default();
     println!(
-        "Rate: {} | Samples: {} | Duration: {:.3} ms | Channels: {}{}",
+        "Rate: {} | Samples: {} | Duration: {:.3} ms | Channels: {}{}{}",
         format_sr_samplerate(summary.sample_rate),
         summary.sample_count,
         summary.duration_seconds * 1_000.0,
         summary.num_channels,
-        trig_str
+        trig_str,
+        stop_str
     );
     println!(
         "\n{:<4} {:<14} {:<8} {:<10} {:<14} EST FREQ(Hz)",
@@ -855,6 +902,38 @@ mod tests {
                 assert!(rle);
                 assert_eq!(triggers, vec!["0=r,1=0", "2=f"]);
                 assert!((pre_trigger - 0.2).abs() < 1e-6);
+            }
+            _ => panic!("expected Capture subcommand"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_continuous_and_max_memory_flags() {
+        let cli = Cli::try_parse_from([
+            "bus-badger-cli",
+            "capture",
+            "--device",
+            "fx2lafw",
+            "--rate",
+            "1000000",
+            "--continuous",
+            "--max-memory-mb",
+            "2048",
+        ])
+        .unwrap();
+
+        match cli.command {
+            Commands::Capture {
+                device,
+                rate,
+                continuous,
+                max_memory_mb,
+                ..
+            } => {
+                assert_eq!(device, "fx2lafw");
+                assert_eq!(rate, 1_000_000);
+                assert!(continuous);
+                assert_eq!(max_memory_mb, Some(2048));
             }
             _ => panic!("expected Capture subcommand"),
         }

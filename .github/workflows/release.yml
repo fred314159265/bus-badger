@@ -90,6 +90,11 @@ jobs:
             - **Linux (x64):** `.AppImage` or `.deb`
             - **CLI / MCP Server:** `bus-badger-cli-*` archive for your OS
 
+            > **macOS note:** Builds are not yet Apple Developer signed/notarized. If macOS reports *"Bus Badger is damaged and can't be opened"* after dragging to `/Applications`, clear the quarantine flag once in Terminal:
+            > ```bash
+            > xattr -cr "/Applications/Bus Badger.app"
+            > ```
+
   build-desktop:
     name: Desktop Installer (${{ matrix.label }})
     needs: [verify, create-release]

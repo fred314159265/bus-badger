@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowLeftRight,
@@ -36,6 +36,7 @@ import {
   formatAnalyzerChannelSummary,
   getNativeDecoderSchema,
 } from "../utils/decoderConfig";
+import { resolveSignalColorForTheme } from "../utils/themeColors";
 
 interface RightInspectorProps {
   tab: CaptureTab;
@@ -43,6 +44,7 @@ interface RightInspectorProps {
   theme: ThemeMode;
   activePanel: InspectorTab;
   mcpTargetTabId: string;
+  mcpConnected?: boolean;
   mcpAllowLiveCapture: boolean;
   mcpLog: McpActivityEntry[];
   availableDevices: BackendDeviceInfo[];
@@ -66,6 +68,7 @@ interface RightInspectorProps {
   onAddMarkerAtCursorA: () => void;
   onRemoveMarker: (id: string) => void;
   onJumpToSample: (sample: number) => void;
+  onMcpJumpToSample?: (sample: number) => void;
   onChangeMcpTargetTab: (tabId: string) => void;
   onToggleMcpLiveCapture: () => void;
   onSimulateMcpCall: () => void;
@@ -115,6 +118,7 @@ export function RightInspector({
   theme,
   activePanel,
   mcpTargetTabId,
+  mcpConnected,
   mcpAllowLiveCapture,
   mcpLog,
   availableDevices,
@@ -134,6 +138,7 @@ export function RightInspector({
   onAddMarkerAtCursorA,
   onRemoveMarker,
   onJumpToSample,
+  onMcpJumpToSample,
   onChangeMcpTargetTab,
   onToggleMcpLiveCapture,
   onSimulateMcpCall,
@@ -144,6 +149,25 @@ export function RightInspector({
 }: RightInspectorProps) {
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [expandedConfigs, setExpandedConfigs] = useState<Record<string, boolean>>({});
+  const addMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!addMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (addMenuRef.current && !addMenuRef.current.contains(e.target as Node)) {
+        setAddMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setAddMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [addMenuOpen]);
 
   // Auto-expand the inline pin/option configuration drawer whenever the user adds an analyzer
   useEffect(() => {
@@ -177,7 +201,7 @@ export function RightInspector({
       {
         mcpServers: {
           "bus-badger": {
-            command: "bus-badger",
+            command: "bus-badger-cli",
             args: ["mcp"],
           },
         },
@@ -233,7 +257,7 @@ export function RightInspector({
             {activePanel === "analyzers" && (
               <>
                 <div className="inspector-toolbar">
-                  <div className="popover-anchor" style={{ width: "100%" }}>
+                  <div className="popover-anchor" style={{ width: "100%" }} ref={addMenuRef}>
                     <button
                       type="button"
                       className="btn-chip outlined"
@@ -809,7 +833,11 @@ export function RightInspector({
                     </div>
                     <div style={{ display: "flex", justifyContent: "space-between" }}>
                       <span>Depth</span>
-                      <span className="mono">{formatSampleCount(tab.hardware.sampleCount)} Sa</span>
+                      <span className="mono">
+                        {tab.hardware.continuous
+                          ? "∞ Continuous (RAM-limited)"
+                          : `${formatSampleCount(tab.hardware.sampleCount)} Sa`}
+                      </span>
                     </div>
                     <div style={{ display: "flex", justifyContent: "space-between" }}>
                       <span>Threshold VTH</span>
@@ -895,7 +923,7 @@ export function RightInspector({
                           <button
                             type="button"
                             className="log-sample-link"
-                            style={{ color: m.color, fontWeight: 700, textDecoration: "none" }}
+                            style={{ color: resolveSignalColorForTheme(m.color, theme), fontWeight: 700, textDecoration: "none" }}
                             onClick={() => onJumpToSample(m.sample)}
                           >
                             {m.label} · {formatTimeUs(m.sample, tab.recordedSampleRate, tab.triggerSample)}
@@ -955,14 +983,15 @@ export function RightInspector({
                 <div className="analyzer-item">
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 12 }}>
-                      <span className="status-dot ok" /> MCP Stdio Ready
+                      <span className={`status-dot ${mcpConnected ? "ok" : "muted"}`} />{" "}
+                      {mcpConnected ? "MCP Bridge Active" : "Browser Preview (No Live Tail)"}
                     </span>
                     <button type="button" className="config-inline-chip" onClick={copyMcpConfig}>
                       <Copy size={10} style={{ marginRight: 3 }} /> Copy Config
                     </button>
                   </div>
                   <div style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-                    Exposes 9 deterministic tools (`capture`, `load_capture`, `decode`, `eval_js_decoder`, `find_edges`, `channel_stats`, `list_devices`, `list_decoders`, `export`) to Claude, Cursor, or Codex.
+                    Exposes 17 tools (`list_devices`, `doctor`, `capture`, `load_capture`, `save_capture`, `get_capture_info`, `inspect_edges`, `query_waveform_bins`, `inspect_bus`, `measure_timing`, `find_glitches`, `list_decoders`, `run_decoder`, `export_decoded`, `load_script_decoder`, `delete_script_decoder`, `manage_session`) plus MCP resources &amp; prompts to Claude, Cursor, or Codex.
                   </div>
                 </div>
 
@@ -1004,7 +1033,7 @@ export function RightInspector({
                       <div>
                         <div style={{ fontWeight: 600 }}>Allow Live Hardware Capture</div>
                         <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                          Off by default — prevents headless re-arming
+                          Controls live USB hardware arming via shared MCP policy (demo always allowed)
                         </div>
                       </div>
                     </div>
@@ -1066,7 +1095,7 @@ export function RightInspector({
                             <button
                               type="button"
                               className="config-inline-chip"
-                              onClick={() => onJumpToSample(entry.jumpSample!)}
+                              onClick={() => (onMcpJumpToSample ?? onJumpToSample)(entry.jumpSample!)}
                             >
                               Jump @{entry.jumpSample}
                             </button>

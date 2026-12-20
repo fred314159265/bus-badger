@@ -2,7 +2,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import {
   exportCaptureFile,
   findGlitches,
+  getHostMemoryInfo,
+  getMcpAllowLiveCapture,
   getRecentMcpActivity,
+  isMcpBridgeAvailable,
   isTauriRuntime,
   listDevices,
   loadSrBytes,
@@ -21,7 +24,9 @@ import {
   runNativeDecoder,
   runScriptDecoder,
   saveSrFile,
+  setMcpAllowLiveCapture as persistMcpAllowLiveCapture,
   stopCapture,
+  triggerTestMcpActivity,
   unwatchJsFile,
   watchJsFile,
   writeTextFile,
@@ -29,6 +34,7 @@ import {
   type BackendTriggerSpec,
   type CaptureProgressEvent,
   type CaptureSummaryResult,
+  type HostMemoryInfo,
   type SrLoadProgressEvent,
 } from "./backend/api";
 import { BottomWorkbench } from "./components/BottomWorkbench";
@@ -56,6 +62,8 @@ import {
   pickDefaultDecoderChannels,
 } from "./utils/decoderConfig";
 import { sanitizeHardwareSettings } from "./utils/hardwareLimits";
+import { getSyntheticCapture } from "./backend/browserFallback";
+import { buildSrArchiveBytes } from "./utils/srWriter";
 import type {
   AnalyzerInstance,
   BusGroup,
@@ -70,10 +78,13 @@ import type {
   McpActivityEntry,
   RadixFormat,
   ThemeMode,
+  TimingMarker,
   TriggerCondition,
   WorkbenchDock,
+  WorkbenchFilterState,
   WorkbenchTab,
 } from "./types/studio";
+import { DEFAULT_WORKBENCH_FILTER_STATE } from "./types/studio";
 
 const SIGNAL_PALETTE = [
   "#38bdf8", // UART sky
@@ -87,6 +98,36 @@ const SIGNAL_PALETTE = [
 ];
 
 const MARKER_PALETTE = ["#0ea5e9", "#10b981", "#f59e0b", "#6366f1"];
+
+function createNextMarker(markers: TimingMarker[], sample: number): TimingMarker {
+  const maxNum = markers.reduce((m, mk) => {
+    const mm = /^M(\d+)$/.exec(mk.label);
+    return mm ? Math.max(m, Number(mm[1])) : m;
+  }, 0);
+  const idx = maxNum + 1;
+  return {
+    id: `m-${Date.now()}-${idx}`,
+    label: `M${idx}`,
+    sample,
+    color: MARKER_PALETTE[(idx - 1) % MARKER_PALETTE.length],
+  };
+}
+
+interface TabUiState {
+  channelFilter: string;
+  selectedFrameId: string | null;
+  activeGlitchIndex: number;
+  activeJsAnalyzerId: string | null;
+  workbenchFilterState: WorkbenchFilterState;
+}
+
+const DEFAULT_TAB_UI: TabUiState = {
+  channelFilter: "",
+  selectedFrameId: null,
+  activeGlitchIndex: -1,
+  activeJsAnalyzerId: "an-tmp102",
+  workbenchFilterState: { ...DEFAULT_WORKBENCH_FILTER_STATE },
+};
 
 function groupForChannel(index: number): { groupId: string | null; color: string } {
   if (index === 0) return { groupId: "grp-uart", color: "#38bdf8" };
@@ -106,19 +147,25 @@ function defaultGroups(channelCount: number): BusGroup[] {
 }
 
 function buildCliCommand(tab: CaptureTab): string {
-  const activeDecoders = tab.analyzers
-    .filter((a) => a.enabled)
-    .map((a) => {
-      if (a.kind === "native") return `--decode ${a.decoderId}`;
-      return `--script ${a.fileName ?? `${a.decoderId}.js`}`;
-    })
-    .join(" ");
+  const decodeSuffix = (file: string) =>
+    tab.analyzers
+      .filter((a) => a.enabled)
+      .map((a) =>
+        a.kind === "native"
+          ? `bus-badger-cli decode ${file} --decoder ${a.decoderId}`
+          : `bus-badger-cli decode ${file} --script ${a.fileName ?? `${a.decoderId}.js`}`
+      )
+      .join(" && ");
 
   if (tab.kind === "file") {
-    return `bus-badger decode ${tab.title} ${activeDecoders}`.trim();
+    const suffix = decodeSuffix(tab.title);
+    return suffix || `bus-badger-cli info ${tab.title}`;
   }
   const hw = tab.hardware;
-  return `bus-badger capture --device ${hw.deviceId} --rate ${hw.sampleRateHz} --samples ${hw.sampleCount} --vth ${hw.vthVolts} ${activeDecoders}`.trim();
+  const depthFlag = hw.continuous ? "--continuous" : `--samples ${hw.sampleCount}`;
+  const capture = `bus-badger-cli capture --device ${hw.deviceId} --rate ${hw.sampleRateHz} ${depthFlag} --vth ${hw.vthVolts} -o capture.sr`;
+  const suffix = decodeSuffix("capture.sr");
+  return suffix ? `${capture} && ${suffix}` : capture;
 }
 
 function selectGlitchChannels(
@@ -230,6 +277,7 @@ function createReadyHardwareTab(params: {
     channelTier: maxCh,
     sampleRateHz,
     sampleCount: Math.min(20_000_000, Math.max(200_000, sampleRateHz)),
+    continuous: false,
     vthVolts,
     vthLabel: vthVolts === 1.65 ? "3.3V CMOS" : `${vthVolts}V`,
     acqMode,
@@ -442,7 +490,7 @@ async function hydrateCaptureTab(params: {
   const initStart = Math.max(0, cap.triggerSample - 160);
   const initEnd = Math.min(cap.sampleCount, cap.triggerSample + 1850);
   const curA = cap.triggerSample + 35;
-  const curB = cap.triggerSample + 310;
+  const curB = cap.triggerSample + 307;
 
   return {
     id: params.id,
@@ -460,6 +508,7 @@ async function hydrateCaptureTab(params: {
       channelTier: params.channelCount,
       sampleRateHz: cap.sampleRate,
       sampleCount: cap.sampleCount,
+      continuous: false,
       vthVolts: 1.65,
       vthLabel: "3.3V CMOS",
       acqMode: "stream",
@@ -660,6 +709,7 @@ async function hydrateLoadedSrFromSummary(
         channelTier: channels.length > 8 ? 16 : 8,
         sampleRateHz: cap.sampleRate,
         sampleCount: cap.sampleCount,
+        continuous: false,
         vthVolts: 1.65,
         vthLabel: "3.3V CMOS",
         acqMode: "stream",
@@ -718,13 +768,21 @@ interface SrLoadingState {
 export function App() {
   const initialParams = useMemo(() => new URLSearchParams(window.location.search), []);
 
-  const [theme, setTheme] = useState<ThemeMode>(() =>
-    initialParams.get("theme") === "light" ? "light" : "dark"
-  );
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    const param = initialParams.get("theme");
+    if (param === "light" || param === "dark") return param;
+    try {
+      const stored = window.localStorage.getItem("bus-badger-theme");
+      if (stored === "light" || stored === "dark") return stored;
+    } catch {
+      // storage unavailable (privacy mode) — fall through to dark
+    }
+    return "dark";
+  });
   const [tabs, setTabs] = useState<CaptureTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>("");
   const [gutterWidth, setGutterWidth] = useState<number>(216);
-  const [channelFilter, setChannelFilter] = useState<string>("");
+  const [tabUiStateById, setTabUiStateById] = useState<Record<string, TabUiState>>({});
   const [compactRows, setCompactRows] = useState<boolean>(false);
   const [triggerDrawerOpen, setTriggerDrawerOpen] = useState<boolean>(false);
   const [isCapturing, setIsCapturing] = useState<boolean>(false);
@@ -744,27 +802,27 @@ export function App() {
   const [workbenchHeight, setWorkbenchHeight] = useState<number>(() =>
     initialParams.get("workbench") === "js_studio" ? 290 : 218
   );
+  const [workbenchWidth, setWorkbenchWidth] = useState<number>(440);
+  const [capturingTabId, setCapturingTabId] = useState<string | null>(null);
 
-  const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
-  const [activeJsAnalyzerId, setActiveJsAnalyzerId] = useState<string | null>("an-tmp102");
   const [autoRunJs, setAutoRunJs] = useState<boolean>(true);
-  const [activeGlitchIndex, setActiveGlitchIndex] = useState<number>(-1);
   const [exportOpen, setExportOpen] = useState<boolean>(false);
   const [dragOverFile, setDragOverFile] = useState<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
   const [availableDevices, setAvailableDevices] = useState<BackendDeviceInfo[]>([]);
+  const [hostMemory, setHostMemory] = useState<HostMemoryInfo | null>(null);
   const [loadingSr, setLoadingSr] = useState<SrLoadingState | null>(null);
   const [captureProgress, setCaptureProgress] = useState<CaptureProgressEvent | null>(null);
   const [newlyAddedAnalyzerId, setNewlyAddedAnalyzerId] = useState<string | null>(null);
   const [decodingAnalyzerId, setDecodingAnalyzerId] = useState<string | null>(null);
 
-  const [mcpTargetTabId, setMcpTargetTabId] = useState<string>("tab-live-1");
+  const [mcpTargetTabId, setMcpTargetTabId] = useState<string>("");
   const [mcpAllowLiveCapture, setMcpAllowLiveCapture] = useState<boolean>(false);
   const [mcpLog, setMcpLog] = useState<McpActivityEntry[]>([
     {
       id: "mcp-1",
       timestamp: "14:22:08",
-      tool: "eval_js_decoder",
+      tool: "load_script_decoder",
       summary: "Loaded tmp102_hla.js on I2C0 → 2 temperature frames (25.5 °C, 25.6 °C)",
       elapsedMs: 1.8,
       status: "ok",
@@ -773,7 +831,7 @@ export function App() {
     {
       id: "mcp-2",
       timestamp: "14:21:44",
-      tool: "find_edges",
+      tool: "inspect_edges",
       summary: "Scanned D8 PWM_OUT → detected 3 runt pulses (1.0 µs)",
       elapsedMs: 0.6,
       status: "ok",
@@ -783,8 +841,15 @@ export function App() {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const captureTimerRef = useRef<number | null>(null);
+  const demoProgressTimerRef = useRef<number | null>(null);
   const repeatTimerRef = useRef<number | null>(null);
   const isCapturingRef = useRef<boolean>(false);
+  const capturingTabIdRef = useRef<string | null>(null);
+  const captureStartedAtRef = useRef<number>(0);
+  const pendingDemoCompletionRef = useRef<(() => void) | null>(null);
+  const lastStandaloneRevRef = useRef<number>(0);
+  const standaloneSourceForcedRef = useRef<boolean>(false);
+  const nextTabNumberRef = useRef<number>(3);
   const repeatActiveRef = useRef<boolean>(false);
   const forceRestartRef = useRef<boolean>(false);
   const jsDebounceRef = useRef<number | null>(null);
@@ -818,6 +883,11 @@ export function App() {
   // Sync theme attribute to <html> BEFORE child canvas useEffects read CSS custom properties
   useLayoutEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
+    try {
+      window.localStorage.setItem("bus-badger-theme", theme);
+    } catch {
+      // storage unavailable — theme simply won't persist
+    }
   }, [theme]);
 
   // Bootstrap initial tabs (Live 16ch DSLogic Plus + Offline 8ch demo_mixed.sr)
@@ -856,6 +926,66 @@ export function App() {
     [tabs, activeTabId]
   );
 
+  // Per-tab UI state (filters/selections/glitch focus/active JS/workbench filters)
+  // so switching tabs never leaks state across captures.
+  const updateTabUi = useCallback((tabId: string, patch: Partial<TabUiState>) => {
+    setTabUiStateById((prev) => ({
+      ...prev,
+      [tabId]: { ...DEFAULT_TAB_UI, ...(prev[tabId] ?? {}), ...patch },
+    }));
+  }, []);
+
+  const activeTabUi: TabUiState = activeTab
+    ? (tabUiStateById[activeTab.id] ?? DEFAULT_TAB_UI)
+    : DEFAULT_TAB_UI;
+  const channelFilter = activeTabUi.channelFilter;
+  const selectedFrameId = activeTabUi.selectedFrameId;
+  const activeJsAnalyzerId = activeTabUi.activeJsAnalyzerId;
+  const activeGlitchIndex = activeTabUi.activeGlitchIndex;
+  const workbenchFilterState = activeTabUi.workbenchFilterState;
+
+  const setChannelFilter = (v: string | ((p: string) => string)) => {
+    if (!activeTab) return;
+    updateTabUi(activeTab.id, {
+      channelFilter: typeof v === "function" ? v(channelFilter) : v,
+    });
+  };
+  const setSelectedFrameId = (v: string | null | ((p: string | null) => string | null)) => {
+    if (!activeTab) return;
+    updateTabUi(activeTab.id, {
+      selectedFrameId: typeof v === "function" ? v(selectedFrameId) : v,
+    });
+  };
+  const setActiveJsAnalyzerId = (
+    v: string | null | ((p: string | null) => string | null)
+  ) => {
+    if (!activeTab) return;
+    updateTabUi(activeTab.id, {
+      activeJsAnalyzerId: typeof v === "function" ? v(activeJsAnalyzerId) : v,
+    });
+  };
+  const setActiveGlitchIndex = (v: number | ((p: number) => number)) => {
+    if (!activeTab) return;
+    updateTabUi(activeTab.id, {
+      activeGlitchIndex: typeof v === "function" ? v(activeGlitchIndex) : v,
+    });
+  };
+  const handleWorkbenchFilterChange = (patch: Partial<WorkbenchFilterState>) => {
+    if (!activeTab) return;
+    updateTabUi(activeTab.id, {
+      workbenchFilterState: { ...workbenchFilterState, ...patch },
+    });
+  };
+
+  // Keep the MCP target tab valid as tabs open/close.
+  useEffect(() => {
+    if (tabs.length > 0 && !tabs.some((t) => t.id === mcpTargetTabId)) {
+      setMcpTargetTabId(
+        activeTabId && tabs.some((t) => t.id === activeTabId) ? activeTabId : tabs[0].id
+      );
+    }
+  }, [tabs, mcpTargetTabId, activeTabId]);
+
   const updateActiveTab = useCallback(
     (updater: (prev: CaptureTab) => CaptureTab) => {
       setTabs((prev) =>
@@ -865,52 +995,87 @@ export function App() {
     [activeTab?.id]
   );
 
+  const jumpToSampleInTab = useCallback(
+    (tabId: string, sample: number, desiredSpan?: number) => {
+      setTabs((prev) =>
+        prev.map((t) => {
+          if (t.id !== tabId) return t;
+          const curSpan = t.viewport.endSample - t.viewport.startSample;
+          const span = Math.max(80, Math.min(t.recordedSampleCount, desiredSpan ?? curSpan));
+          let start = sample - span / 2;
+          let end = sample + span / 2;
+          if (start < 0) {
+            end -= start;
+            start = 0;
+          }
+          if (end > t.recordedSampleCount) {
+            start -= end - t.recordedSampleCount;
+            end = t.recordedSampleCount;
+          }
+          return {
+            ...t,
+            zoomHistory: [...t.zoomHistory.slice(-24), t.viewport],
+            zoomFuture: [],
+            viewport: {
+              startSample: Math.max(0, start),
+              endSample: Math.min(t.recordedSampleCount, end),
+            },
+          };
+        })
+      );
+    },
+    []
+  );
+
   const jumpToSample = useCallback(
     (sample: number, desiredSpan?: number) => {
-      updateActiveTab((t) => {
-        const curSpan = t.viewport.endSample - t.viewport.startSample;
-        const span = Math.max(200, Math.min(t.recordedSampleCount, desiredSpan ?? curSpan));
-        let start = sample - span / 2;
-        let end = sample + span / 2;
-        if (start < 0) {
-          end -= start;
-          start = 0;
-        }
-        if (end > t.recordedSampleCount) {
-          start -= end - t.recordedSampleCount;
-          end = t.recordedSampleCount;
-        }
-        return {
-          ...t,
-          zoomHistory: [...t.zoomHistory.slice(-24), t.viewport],
-          zoomFuture: [],
-          viewport: {
-            startSample: Math.max(0, start),
-            endSample: Math.min(t.recordedSampleCount, end),
-          },
-        };
-      });
+      if (activeTab) jumpToSampleInTab(activeTab.id, sample, desiredSpan);
     },
-    [updateActiveTab]
+    [activeTab, jumpToSampleInTab]
   );
 
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Escape closes overlays even when focus is inside a form control/checkbox/range.
+      if (e.key === "Escape" && (exportOpen || triggerDrawerOpen)) {
+        e.preventDefault();
+        setExportOpen(false);
+        setTriggerDrawerOpen(false);
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const inInput =
         target &&
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
           target.isContentEditable ||
           target.closest(".cm-editor"));
+
+      if (inInput) return;
+
+      // No global shortcut leaks behind open overlays/popovers.
+      if (
+        exportOpen ||
+        triggerDrawerOpen ||
+        Boolean(document.querySelector(".popover-menu"))
+      ) {
+        return;
+      }
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "j") {
         e.preventDefault();
         setWorkbenchOpen((v) => !v);
         return;
       }
-      if (inInput) return;
+
+      // Space activates a focused button/select/tab (native keyboard operability);
+      // only hijack Space for capture when focus is on the page body/canvas.
+      const isSpaceKey = e.code === "Space" || e.key === " ";
+      const onInteractiveControl =
+        target?.closest('button, select, a[href], [role="tab"], [role="menuitem"]') != null;
+      if (isSpaceKey && onInteractiveControl) return;
 
       // Space / F5 toggles Start / Stop capture on live & demo tabs
       if (
@@ -946,22 +1111,11 @@ export function App() {
         jumpToSample(activeTab.triggerSample);
       } else if (e.key.toLowerCase() === "m" && activeTab) {
         e.preventDefault();
-        updateActiveTab((t) => {
-          const idx = t.markers.length + 1;
-          return {
-            ...t,
-            dirty: true,
-            markers: [
-              ...t.markers,
-              {
-                id: `m-${Date.now()}`,
-                label: `M${idx}`,
-                sample: t.cursorA.sample,
-                color: MARKER_PALETTE[(idx - 1) % MARKER_PALETTE.length],
-              },
-            ],
-          };
-        });
+        updateActiveTab((t) => ({
+          ...t,
+          dirty: true,
+          markers: [...t.markers, createNextMarker(t.markers, t.cursorA.sample)],
+        }));
       } else if (e.altKey && e.key === "ArrowLeft") {
         e.preventDefault();
         updateActiveTab((t) => {
@@ -993,7 +1147,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeTab, updateActiveTab, jumpToSample]);
+  }, [activeTab, updateActiveTab, jumpToSample, exportOpen, triggerDrawerOpen]);
 
   // Execute a JS analyzer against its upstream frames (or raw channels)
   const executeJsAnalyzer = useCallback(
@@ -1065,11 +1219,53 @@ export function App() {
     (tplId: string) => {
       if (!activeTab) return;
       const tpl = JS_TEMPLATES.find((x) => x.id === tplId);
-      const targetId =
-        activeJsAnalyzerId ??
-        activeTab.analyzers.find((a) => a.kind !== "native")?.id;
-      if (!tpl || !targetId) return;
-      void executeJsAnalyzer(activeTab, targetId, tpl.source);
+      const target =
+        activeTab.analyzers.find((a) => a.id === activeJsAnalyzerId) ??
+        activeTab.analyzers.find((a) => a.kind !== "native");
+      if (!tpl || !target) return;
+      const targetId = target.id;
+      // Retarget the analyzer's metadata to the template kind so cross-type loads
+      // (e.g. HLA -> js_protocol) rebind parent/channels/options instead of failing
+      // with "Unknown channel 'sig'" or silently producing 0 frames.
+      let parentId: string | undefined;
+      let channels: Record<string, number> = {};
+      let options: Record<string, unknown> = {};
+      if (tpl.kind === "js_hla" && tpl.inputDecoder) {
+        const parent = activeTab.analyzers.find(
+          (a) => a.kind === "native" && a.decoderId === tpl.inputDecoder
+        );
+        parentId = parent?.id;
+        channels = {};
+        options = {};
+      } else if (tpl.kind === "js_protocol") {
+        parentId = undefined;
+        channels = {
+          sig: Math.min(7, Math.max(0, activeTab.channels.length - 1)),
+        };
+        options = { max_us: 2.0 };
+      }
+      const updatedAnalyzer: AnalyzerInstance = {
+        ...target,
+        kind: tpl.kind,
+        name: tpl.name,
+        fileName: tpl.fileName,
+        rowLabels: [tpl.name],
+        source: tpl.source,
+        diagnostic: null,
+        parentId,
+        channels,
+        options,
+      };
+      const updatedTab: CaptureTab = {
+        ...activeTab,
+        dirty: true,
+        analyzers: activeTab.analyzers.map((a) =>
+          a.id === targetId ? updatedAnalyzer : a
+        ),
+      };
+      standaloneSourceForcedRef.current = true;
+      setTabs((prev) => prev.map((t) => (t.id === activeTab.id ? updatedTab : t)));
+      void executeJsAnalyzer(updatedTab, targetId, tpl.source);
       notify(`Loaded template: ${tpl.name}`);
     },
     [activeTab, activeJsAnalyzerId, executeJsAnalyzer, notify]
@@ -1242,28 +1438,67 @@ export function App() {
   // Global Ctrl+O shortcut to open a .sr file
   useEffect(() => {
     const onOpenKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") {
-        e.preventDefault();
-        void handleOpenSrFile();
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "o") return;
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable ||
+          target.closest(".cm-editor"));
+      if (inInput) return;
+      if (
+        exportOpen ||
+        triggerDrawerOpen ||
+        Boolean(document.querySelector(".popover-menu"))
+      ) {
+        return;
       }
+      e.preventDefault();
+      void handleOpenSrFile();
     };
     window.addEventListener("keydown", onOpenKey);
     return () => window.removeEventListener("keydown", onOpenKey);
-  }, [handleOpenSrFile]);
+  }, [handleOpenSrFile, exportOpen, triggerDrawerOpen]);
 
   const handleSaveSrFile = useCallback(async () => {
     if (!activeTab) return;
     const sessionJson = serializeSessionJson(activeTab);
     if (!isTauriRuntime()) {
+      const safeTitle = activeTab.title.replace(/[^a-z0-9_-]/gi, "_");
+      const cap = getSyntheticCapture(activeTab.id);
+      if (cap) {
+        const bytes = buildSrArchiveBytes({
+          sampleRate: cap.sampleRate || activeTab.recordedSampleRate,
+          sampleCount: cap.sampleCount || activeTab.recordedSampleCount,
+          channelNames:
+            cap.channelNames.length > 0
+              ? cap.channelNames
+              : activeTab.channels.map((c) => c.name),
+          planes: cap.planes,
+          sessionJson,
+        });
+        const blob = new Blob([bytes], { type: "application/zip" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${safeTitle}.sr`;
+        a.click();
+        URL.revokeObjectURL(url);
+        updateActiveTab((t) => ({ ...t, dirty: false }));
+        notify(`Saved ${safeTitle}.sr with embedded bus-badger-session.json`);
+        return;
+      }
       const blob = new Blob([sessionJson], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `${activeTab.title.replace(/[^a-z0-9_-]/gi, "_")}.bus-badger-session.json`;
+      a.download = `${safeTitle}.bus-badger-session.json`;
       a.click();
       URL.revokeObjectURL(url);
       updateActiveTab((t) => ({ ...t, dirty: false }));
-      notify("Exported session JSON (full .sr ZIP saving runs in the Tauri desktop app)");
+      notify("Exported session JSON (no synthetic capture buffer for this session)");
       return;
     }
     try {
@@ -1417,6 +1652,7 @@ export function App() {
             : a
         ),
       };
+      standaloneSourceForcedRef.current = true;
       setTabs((prev) => prev.map((t) => (t.id === ownerTab.id ? patchedTab : t)));
       void executeJsAnalyzer(patchedTab, analyzerId, source);
       notify(`Hot-reloaded ${fileName} from disk`);
@@ -1437,6 +1673,12 @@ export function App() {
     if (!isTauriRuntime()) return;
     let disposed = false;
     let unlisten: (() => void) | null = null;
+
+    getMcpAllowLiveCapture()
+      .then((allow) => {
+        if (!disposed) setMcpAllowLiveCapture(allow);
+      })
+      .catch(() => {});
 
     getRecentMcpActivity(50)
       .then((recent) => {
@@ -1505,6 +1747,8 @@ export function App() {
       triggerSample: activeTab.triggerSample,
       autoRunJs,
       activeJsId: current?.id ?? "",
+      ackedRev: lastStandaloneRevRef.current,
+      sourceForced: standaloneSourceForcedRef.current || undefined,
       scripts: jsAnalyzers.map((a) => ({
         id: a.id,
         name: a.name,
@@ -1514,6 +1758,8 @@ export function App() {
         logs: a.logs ?? [],
         frames: a.frames,
         diagnostic: a.diagnostic ?? null,
+        watching: Boolean(a.watching && a.filePath),
+        filePath: a.filePath,
       })),
       upstreamFrames: parent?.frames ?? [],
     };
@@ -1523,22 +1769,35 @@ export function App() {
   useEffect(() => {
     if (typeof BroadcastChannel === "undefined") return;
     const bc = new BroadcastChannel(JS_STUDIO_CHANNEL);
-    const snap = buildJsStudioSnapshot();
-    if (snap) {
-      bc.postMessage({ type: "state_sync", snapshot: snap });
-    }
+    const postSnapshot = () => {
+      const latest = buildJsStudioSnapshot();
+      if (latest) {
+        bc.postMessage({ type: "state_sync", snapshot: latest });
+        standaloneSourceForcedRef.current = false;
+      }
+    };
+    postSnapshot();
     bc.onmessage = (ev) => {
       const msg = ev.data as Record<string, unknown> | undefined;
       if (!msg || typeof msg.type !== "string") return;
-      if (msg.type === "state_request") {
-        const latest = buildJsStudioSnapshot();
-        if (latest) bc.postMessage({ type: "state_sync", snapshot: latest });
+      if (msg.type === "ping") {
+        bc.postMessage({ type: "pong" });
+      } else if (msg.type === "state_request") {
+        postSnapshot();
       } else if (
         msg.type === "update_source" &&
         typeof msg.analyzerId === "string" &&
         typeof msg.source === "string"
       ) {
+        if (typeof msg.rev === "number") {
+          lastStandaloneRevRef.current = msg.rev;
+        }
         handleUpdateJsSource(msg.analyzerId, msg.source);
+      } else if (
+        msg.type === "add_js_analyzer" &&
+        (msg.kind === "js_hla" || msg.kind === "js_protocol")
+      ) {
+        void handleAddAnalyzer(msg.kind);
       } else if (
         msg.type === "run_script" &&
         typeof msg.analyzerId === "string" &&
@@ -1595,15 +1854,46 @@ export function App() {
     notify,
   ]);
 
+  // Notify a popped-out JS Studio window when this host window goes away.
+  useEffect(() => {
+    const onBeforeUnload = () => {
+      if (typeof BroadcastChannel === "undefined") return;
+      const bc = new BroadcastChannel(JS_STUDIO_CHANNEL);
+      bc.postMessage({ type: "host_disconnected" });
+      bc.close();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
+  const effectiveBudgetForTab = useCallback(
+    (t: CaptureTab): number | undefined => {
+      if (!hostMemory) return undefined;
+      const ramBudget = Math.min(
+        Math.floor(hostMemory.totalBytes * 0.8),
+        hostMemory.recommendedBudgetBytes + (t.memoryBytes || 0)
+      );
+      return ramBudget + (hostMemory.recommendedDiskBudgetBytes || 0);
+    },
+    [hostMemory]
+  );
+
+  const refreshHostMemory = useCallback(() => {
+    getHostMemoryInfo()
+      .then((info) => setHostMemory(info))
+      .catch(() => {});
+  }, []);
+
   const handleRescanDevices = useCallback(async () => {
     try {
       const found = await listDevices();
       setAvailableDevices(found);
+      refreshHostMemory();
       notify(`Found ${found.length} analyzer device(s)`);
     } catch (err) {
       notify(`USB scan error: ${String(err)}`);
     }
-  }, [notify]);
+  }, [notify, refreshHostMemory]);
 
   // Subscribe to real-time hardware capture progress so waveforms stream onto the canvas live
   useEffect(() => {
@@ -1628,7 +1918,12 @@ export function App() {
               ...t,
               recordedSampleRate: ev.sampleRate || t.recordedSampleRate,
               recordedSampleCount: ev.samplesCaptured,
-              memoryBytes: Math.ceil(ev.samplesCaptured / 8) * chCount,
+              memoryBytes:
+                ev.memoryBytes > 0
+                  ? ev.memoryBytes
+                  : Math.ceil(ev.samplesCaptured / 8) * chCount,
+              diskBytes: ev.diskBytes,
+              compressionRatio: ev.compressionRatio,
               viewport: { startSample: 0, endSample: Math.max(1, ev.samplesCaptured) },
             };
           })
@@ -1647,6 +1942,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    refreshHostMemory();
     listDevices()
       .then((found) => {
         setAvailableDevices(found);
@@ -1656,11 +1952,14 @@ export function App() {
         }
       })
       .catch(() => {});
-  }, [notify]);
+  }, [notify, refreshHostMemory]);
 
   const handleSelectDevice = useCallback(
     (dev: BackendDeviceInfo) => {
       updateActiveTab((t) => {
+        // Re-selecting the already-active device must not mutate settings
+        // (sanitize would 1024-align the depth, drifting it e.g. 40k -> 40.96k).
+        if (t.hardware.deviceId === dev.id) return t;
         const isReal = dev.driver_id !== "demo";
         const maxCh = dev.capabilities.max_channels >= 16 ? 16 : 8;
         const streamPreset = isReal
@@ -1710,7 +2009,8 @@ export function App() {
                 }
               : t.hardware.trigger,
           },
-          dev
+          dev,
+          { hostMemoryBudgetBytes: effectiveBudgetForTab(t) }
         );
         return {
           ...t,
@@ -1726,7 +2026,7 @@ export function App() {
       });
       notify(`Selected ${dev.model} (${dev.driver_id})`);
     },
-    [notify, updateActiveTab]
+    [effectiveBudgetForTab, notify, updateActiveTab]
   );
 
   // Handlers
@@ -1738,10 +2038,17 @@ export function App() {
     const targetTab = currentTab;
     const isRealHw = !isDemoDeviceId(targetTab.hardware.deviceId);
     isCapturingRef.current = true;
+    captureStartedAtRef.current = performance.now();
+    capturingTabIdRef.current = targetTab.id;
+    setCapturingTabId(targetTab.id);
     repeatActiveRef.current = runMode === "repeat";
     forceRestartRef.current = false;
     setIsCapturing(true);
     if (captureTimerRef.current) window.clearTimeout(captureTimerRef.current);
+    if (demoProgressTimerRef.current) {
+      window.clearInterval(demoProgressTimerRef.current);
+      demoProgressTimerRef.current = null;
+    }
     if (repeatTimerRef.current) {
       window.clearTimeout(repeatTimerRef.current);
       repeatTimerRef.current = null;
@@ -1750,7 +2057,12 @@ export function App() {
     if (isRealHw) {
       const matchedDevice =
         availableDevices.find((d) => d.id === targetTab.hardware.deviceId) ?? null;
-      const hw = sanitizeHardwareSettings(targetTab.hardware, matchedDevice);
+      const hw = sanitizeHardwareSettings(targetTab.hardware, matchedDevice, {
+        hostMemoryBudgetBytes: effectiveBudgetForTab(targetTab),
+      });
+      if (hw.continuous) {
+        repeatActiveRef.current = false;
+      }
 
       // Real physical USB hardware capture — prepare channels to match selected tier & stream live
       setCaptureProgress({
@@ -1758,8 +2070,13 @@ export function App() {
         phase: "arming",
         sampleRate: hw.sampleRateHz,
         samplesCaptured: 0,
-        targetSamples: hw.sampleCount,
+        targetSamples: hw.continuous ? 0 : hw.sampleCount,
         percent: 0,
+        continuous: hw.continuous,
+        memoryBytes: 0,
+        memoryLimitBytes: 0,
+        diskBytes: 0,
+        compressionRatio: 1.0,
       });
       const wasDemoTab = targetTab.groups.length > 0 && targetTab.channels[0]?.name === "UART_RX";
       setTabs((prev) =>
@@ -1789,6 +2106,7 @@ export function App() {
             sampleRate: hw.sampleRateHz,
             sampleCount: hw.sampleCount,
             mode: hw.acqMode === "stream" ? "stream" : "buffer",
+            continuous: hw.continuous,
             rleEnabled: hw.acqMode === "buffer_rle",
             voltageThresholdV: hw.vthVolts,
             enabledChannels,
@@ -1874,6 +2192,8 @@ export function App() {
             recordedSampleCount: cap.sampleCount,
             triggerSample: cap.triggerSample,
             memoryBytes: cap.memoryBytes,
+            diskBytes: cap.diskBytes ?? 0,
+            compressionRatio: cap.compressionRatio ?? 1.0,
             channels,
             groups: [],
             analyzers: updatedAnalyzers,
@@ -1886,9 +2206,18 @@ export function App() {
           setTabs((prev) => prev.map((t) => (t.id === targetTab.id ? nextTab : t)));
           scheduleBackgroundGlitchScan(nextTab);
           shouldRepeat = repeatActiveRef.current;
-          notify(
-            `Captured ${cap.sampleCount.toLocaleString()} Sa @ ${(cap.sampleRate / 1e6).toFixed(2)} MHz on ${hw.deviceName} (${totalEdges.toLocaleString()} edges)`
-          );
+          const summaryMsg = `${cap.sampleCount.toLocaleString()} Sa @ ${(cap.sampleRate / 1e6).toFixed(2)} MHz on ${hw.deviceName} (${totalEdges.toLocaleString()} edges)`;
+          if (cap.stopReason === "disk_limit") {
+            notify(`Disk spool limit reached — saved ${summaryMsg}`);
+          } else if (cap.stopReason === "memory_limit") {
+            notify(`Host RAM limit reached — saved ${summaryMsg}`);
+          } else if (cap.stopReason === "user_stopped") {
+            notify(`Stopped — kept ${summaryMsg}`);
+          } else if (cap.stopReason === "hardware_limit") {
+            notify(`Hardware sample counter limit reached — saved ${summaryMsg}`);
+          } else {
+            notify(`Captured ${summaryMsg}`);
+          }
         } catch (err) {
           const msg = String(err);
           repeatActiveRef.current = false;
@@ -1903,8 +2232,12 @@ export function App() {
           const doForceRestart = forceRestartRef.current;
           forceRestartRef.current = false;
           isCapturingRef.current = false;
+          capturingTabIdRef.current = null;
+          setCapturingTabId(null);
+          pendingDemoCompletionRef.current = null;
           setCaptureProgress(null);
           setIsCapturing(false);
+          refreshHostMemory();
           if (doForceRestart) {
             repeatTimerRef.current = window.setTimeout(() => {
               repeatTimerRef.current = null;
@@ -1923,7 +2256,29 @@ export function App() {
 
     // Built-in Demo Simulator capture
     const delay = runMode === "immediate" ? 120 : 280;
-    captureTimerRef.current = window.setTimeout(async () => {
+    const requestedSamples = targetTab.hardware.sampleCount;
+    const cappedSamples = Math.min(300_000, requestedSamples);
+    const visibleBeforeCapture = targetTab.channels.filter((c) => c.visible).length;
+    const captureStartMs = Date.now();
+    const updateDemoProgress = () => {
+      const pct = Math.min(95, Math.round(((Date.now() - captureStartMs) / delay) * 100));
+      setCaptureProgress({
+        sessionId: targetTab.id,
+        phase: "acquiring",
+        sampleRate: targetTab.hardware.sampleRateHz,
+        samplesCaptured: Math.round((pct / 100) * cappedSamples),
+        targetSamples: cappedSamples,
+        percent: pct,
+        continuous: false,
+        memoryBytes: 0,
+        memoryLimitBytes: 0,
+        diskBytes: 0,
+        compressionRatio: 1.0,
+      });
+    };
+    updateDemoProgress();
+    demoProgressTimerRef.current = window.setInterval(updateDemoProgress, 40);
+    const completeDemoCapture = async () => {
       try {
         const fresh = await hydrateCaptureTab({
           id: targetTab.id,
@@ -1932,49 +2287,168 @@ export function App() {
           deviceId: "demo:default",
           channelCount: targetTab.hardware.channelTier <= 8 ? 8 : 16,
           sampleRate: targetTab.hardware.sampleRateHz,
-          sampleCount: Math.min(300_000, targetTab.hardware.sampleCount),
+          sampleCount: cappedSamples,
           mode: targetTab.hardware.acqMode === "stream" ? "stream" : "buffer",
           rleEnabled: targetTab.hardware.acqMode === "buffer_rle",
           voltageThresholdV: targetTab.hardware.vthVolts,
         });
+        // Preserve the user's analyzer stack (added/edited/configured/deleted,
+        // enabled/radix/channels/options/source/fileName/watching) and re-run it
+        // against the freshly generated data instead of discarding it for fresh defaults.
+        const latestT = tabsRef.current.find((x) => x.id === targetTab.id) ?? targetTab;
+        const nativeResults = new Map<string, { frames: DecodedFrame[]; elapsedMs: number }>();
+        for (const a of latestT.analyzers) {
+          if (a.kind !== "native" || !a.enabled) continue;
+          try {
+            const res = await runNativeDecoder(
+              targetTab.id,
+              a.id,
+              a.decoderId,
+              a.channels,
+              normalizeNativeOptions(a.decoderId, a.options)
+            );
+            nativeResults.set(a.id, res);
+          } catch {
+            nativeResults.set(a.id, { frames: [], elapsedMs: 0 });
+          }
+        }
+        const updatedAnalyzers: AnalyzerInstance[] = [];
+        for (const a of latestT.analyzers) {
+          if (a.kind === "native") {
+            const res = nativeResults.get(a.id);
+            updatedAnalyzers.push(
+              res ? { ...a, frames: res.frames, elapsedMs: res.elapsedMs } : a
+            );
+          } else if (a.enabled && a.source) {
+            const parent = a.parentId
+              ? updatedAnalyzers.find((p) => p.id === a.parentId)
+              : undefined;
+            const jsRes = await runScriptDecoder({
+              sessionId: targetTab.id,
+              analyzerId: a.id,
+              source: a.source,
+              channels: a.channels,
+              options: a.options,
+              inputChannels: parent?.channels ?? {},
+              inputOptions: parent?.options ?? {},
+              upstreamFrames: parent?.frames ?? [],
+            });
+            updatedAnalyzers.push({
+              ...a,
+              elapsedMs: jsRes.elapsedMs,
+              logs: jsRes.logs,
+              diagnostic: jsRes.diagnostic,
+              frames: jsRes.ok ? jsRes.frames : [],
+              lastGoodFrames: jsRes.ok ? jsRes.frames : a.lastGoodFrames,
+            });
+          } else {
+            updatedAnalyzers.push(a);
+          }
+        }
         setTabs((prev) =>
           prev.map((t) =>
             t.id === targetTab.id
               ? {
                   ...fresh,
-                  hardware: t.hardware,
+                  analyzers: updatedAnalyzers,
+                  // Preserve user channel names/colors/visibility/grouping across re-capture
+                  channels: fresh.channels.map((c) => {
+                    const tc = t.channels.find((x) => x.index === c.index);
+                    return {
+                      ...c,
+                      name: tc?.name ?? c.name,
+                      color: tc?.color ?? c.color,
+                      visible: tc?.visible ?? c.visible,
+                      groupId: tc?.groupId ?? c.groupId,
+                    };
+                  }),
+                  groups: fresh.groups.map((g) => {
+                    const tg = t.groups.find((x) => x.id === g.id);
+                    return tg ? { ...g, collapsed: tg.collapsed } : g;
+                  }),
+                  markers: t.markers.map((m) => ({
+                    ...m,
+                    sample: Math.min(m.sample, fresh.recordedSampleCount),
+                  })),
+                  cursorsEnabled: t.cursorsEnabled,
+                  snapEnabled: t.snapEnabled,
+                  // Sync the depth pill to what was actually recorded (demo cap) so it
+                  // does not stay stuck on a phantom "pending" requested depth
+                  hardware: { ...t.hardware, sampleCount: fresh.recordedSampleCount },
                   recordedSampleRate: fresh.recordedSampleRate,
                   recordedSampleCount: fresh.recordedSampleCount,
                 }
               : t
           )
         );
+        const capNote =
+          cappedSamples < requestedSamples
+            ? ` (demo simulator caps at 300,000; requested ${requestedSamples.toLocaleString()})`
+            : "";
+        const visNote =
+          visibleBeforeCapture === 0
+            ? " — note: 0 channels visible, unhide channels to view the waveform"
+            : "";
         notify(
-          `Captured ${fresh.recordedSampleCount.toLocaleString()} samples on ${targetTab.hardware.deviceName}`
+          `Captured ${fresh.recordedSampleCount.toLocaleString()} samples on ${targetTab.hardware.deviceName}${capNote}${visNote}`
         );
       } catch (err) {
         notify(`Capture failed: ${String(err)}`);
       } finally {
+        if (demoProgressTimerRef.current) {
+          window.clearInterval(demoProgressTimerRef.current);
+          demoProgressTimerRef.current = null;
+        }
+        setCaptureProgress(null);
         isCapturingRef.current = false;
+        capturingTabIdRef.current = null;
+        setCapturingTabId(null);
+        pendingDemoCompletionRef.current = null;
         setIsCapturing(false);
       }
+    };
+    pendingDemoCompletionRef.current = () => {
+      void completeDemoCapture();
+    };
+    captureTimerRef.current = window.setTimeout(() => {
+      void completeDemoCapture();
     }, delay);
   };
 
-  const handleStopCapture = () => {
+  const handleStopCapture = (detail?: number) => {
+    // Ignore accidental double-click Stop immediately after Start (pointer clicks only;
+    // keyboard stops pass no detail and are always honored).
+    if (
+      typeof detail === "number" &&
+      captureStartedAtRef.current > 0 &&
+      performance.now() - captureStartedAtRef.current < 300
+    ) {
+      return;
+    }
+    const capTabId = capturingTabIdRef.current ?? activeTab?.id;
+    const capTab = capTabId
+      ? (tabsRef.current.find((t) => t.id === capTabId) ?? activeTab)
+      : activeTab;
     repeatActiveRef.current = false;
     forceRestartRef.current = false;
     if (captureTimerRef.current) window.clearTimeout(captureTimerRef.current);
+    if (demoProgressTimerRef.current) {
+      window.clearInterval(demoProgressTimerRef.current);
+      demoProgressTimerRef.current = null;
+    }
     if (repeatTimerRef.current) {
       window.clearTimeout(repeatTimerRef.current);
       repeatTimerRef.current = null;
     }
-    if (activeTab && !isDemoDeviceId(activeTab.hardware.deviceId)) {
-      void stopCapture(activeTab.id);
+    if (capTabId && capTab && !isDemoDeviceId(capTab.hardware.deviceId)) {
+      void stopCapture(capTabId);
       notify("Stopping hardware capture…");
       return;
     }
     isCapturingRef.current = false;
+    capturingTabIdRef.current = null;
+    setCapturingTabId(null);
+    pendingDemoCompletionRef.current = null;
     setCaptureProgress(null);
     setIsCapturing(false);
     notify("Capture stopped");
@@ -1982,11 +2456,27 @@ export function App() {
 
   const handleForceTrigger = () => {
     if (!activeTab) return;
-    if (isCapturingRef.current && !isDemoDeviceId(activeTab.hardware.deviceId)) {
+    const capTabId = capturingTabIdRef.current;
+    const capTab = capTabId
+      ? (tabsRef.current.find((t) => t.id === capTabId) ?? activeTab)
+      : activeTab;
+    if (isCapturingRef.current && capTab && !isDemoDeviceId(capTab.hardware.deviceId)) {
       // Cleanly abort the armed trigger wait and restart immediately once USB releases.
       repeatActiveRef.current = false;
       forceRestartRef.current = true;
-      void stopCapture(activeTab.id);
+      void stopCapture(capTab?.id ?? activeTab.id);
+      notify("Forcing immediate capture…");
+      return;
+    }
+    if (isCapturingRef.current && capTabId && pendingDemoCompletionRef.current) {
+      // Demo capture is only waiting on its timer: complete it immediately.
+      if (captureTimerRef.current) {
+        window.clearTimeout(captureTimerRef.current);
+        captureTimerRef.current = null;
+      }
+      const pending = pendingDemoCompletionRef.current;
+      pendingDemoCompletionRef.current = null;
+      pending();
       notify("Forcing immediate capture…");
       return;
     }
@@ -2023,11 +2513,12 @@ export function App() {
       notify("No USB logic analyzer detected — opened Demo Simulator tab");
     }
 
+    const nextTabNumber = nextTabNumberRef.current++;
     const next = await hydrateCaptureTab({
       id,
       title:
         customTitle ??
-        (kind === "file" ? `capture_${tabs.length + 1}.sr` : `Demo Capture ${tabs.length + 1}`),
+        (kind === "file" ? `capture_${nextTabNumber}.sr` : `Demo Capture ${nextTabNumber}`),
       kind: kind === "file" ? "file" : "demo",
       deviceId: "demo:default",
       channelCount: 8,
@@ -2044,10 +2535,16 @@ export function App() {
       notify("At least one capture tab must remain open");
       return;
     }
+    setTabUiStateById((prev) => {
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
     setTabs((prev) => {
+      const closedIdx = prev.findIndex((t) => t.id === id);
       const next = prev.filter((t) => t.id !== id);
       if (activeTabId === id && next.length > 0) {
-        setActiveTabId(next[0].id);
+        setActiveTabId(next[Math.min(closedIdx, next.length - 1)].id);
       }
       return next;
     });
@@ -2080,6 +2577,17 @@ export function App() {
     const g = activeTab.glitches[nextIdx];
     jumpToSample(g.startSample, Math.max(1200, g.widthSamples * 28));
     notify(`Glitch ${nextIdx + 1}/${activeTab.glitches.length}: ${g.channelName} (${g.widthUs.toFixed(2)} µs)`);
+  };
+
+  const handleSelectGlitch = (g: GlitchPulse) => {
+    if (!activeTab) return;
+    const idx = activeTab.glitches.findIndex((x) => x.id === g.id);
+    if (idx < 0) return;
+    setActiveGlitchIndex(idx);
+    notify(`Glitch ${idx + 1}/${activeTab.glitches.length}: ${g.channelName} (${g.widthUs.toFixed(2)} µs)`);
+    if (g.startSample < activeTab.viewport.startSample || g.endSample > activeTab.viewport.endSample) {
+      jumpToSample(g.startSample, Math.max(1200, g.widthSamples * 28));
+    }
   };
 
   const handleSelectFrame = (frame: DecodedFrame) => {
@@ -2302,6 +2810,13 @@ export function App() {
     }
   };
 
+  const handleChangeDock = (nextDock: WorkbenchDock) => {
+    setWorkbenchDock(nextDock);
+    if (nextDock === "right" && window.innerWidth < 1280 && inspectorPanel !== null) {
+      setInspectorPanel(null);
+    }
+  };
+
   if (!activeTab) {
     return (
       <div
@@ -2451,8 +2966,11 @@ export function App() {
       <ContextualBar
         tab={activeTab}
         availableDevices={availableDevices}
-        isCapturing={isCapturing}
-        captureProgress={captureProgress}
+        hostMemoryBudgetBytes={effectiveBudgetForTab(activeTab)}
+        isCapturing={isCapturing && capturingTabId === activeTab.id}
+        captureProgress={
+          captureProgress?.sessionId === activeTab.id ? captureProgress : null
+        }
         triggerDrawerOpen={triggerDrawerOpen}
         onToggleTriggerDrawer={() => setTriggerDrawerOpen((v) => !v)}
         onSelectDevice={handleSelectDevice}
@@ -2467,6 +2985,7 @@ export function App() {
             const nextHw = sanitizeHardwareSettings(merged, dev, {
               prevRateHz:
                 patch.sampleRateHz !== undefined ? t.hardware.sampleRateHz : undefined,
+              hostMemoryBudgetBytes: effectiveBudgetForTab(t),
             });
             const nextChannels =
               nextHw.channelTier !== t.hardware.channelTier
@@ -2577,7 +3096,10 @@ export function App() {
             }
             onZoomOneToOne={() => {
               const mid = (activeTab.viewport.startSample + activeTab.viewport.endSample) / 2;
-              jumpToSample(mid, 1200);
+              jumpToSample(
+                mid,
+                Math.max(80, Math.round(canvasRef.current?.clientWidth || 900))
+              );
             }}
             onToggleCursors={() =>
               updateActiveTab((t) => ({ ...t, cursorsEnabled: !t.cursorsEnabled }))
@@ -2601,6 +3123,7 @@ export function App() {
               activeGlitchIndex >= 0 ? activeTab.glitches[activeGlitchIndex]?.id ?? null : null
             }
             canvasRef={canvasRef}
+            onSelectGlitch={handleSelectGlitch}
             onGutterWidthChange={setGutterWidth}
             onViewportChange={(start, end, record) =>
               updateActiveTab((t) => ({
@@ -2702,22 +3225,11 @@ export function App() {
               }));
             }}
             onAddMarkerAtCursorA={() =>
-              updateActiveTab((t) => {
-                const idx = t.markers.length + 1;
-                return {
-                  ...t,
-                  dirty: true,
-                  markers: [
-                    ...t.markers,
-                    {
-                      id: `m-${Date.now()}`,
-                      label: `M${idx}`,
-                      sample: t.cursorA.sample,
-                      color: MARKER_PALETTE[(idx - 1) % MARKER_PALETTE.length],
-                    },
-                  ],
-                };
-              })
+              updateActiveTab((t) => ({
+                ...t,
+                dirty: true,
+                markers: [...t.markers, createNextMarker(t.markers, t.cursorA.sample)],
+              }))
             }
             onJumpToSample={(sa) => jumpToSample(sa)}
             onEditJsAnalyzer={(id) => {
@@ -2735,11 +3247,23 @@ export function App() {
               activeTab={workbenchTab}
               dock={workbenchDock}
               height={workbenchHeight}
+              width={workbenchWidth}
+              filterState={workbenchFilterState}
+              onFilterStateChange={handleWorkbenchFilterChange}
+              onAddJsAnalyzer={(kind) => void handleAddAnalyzer(kind)}
+              onResizeWidth={(w) =>
+                setWorkbenchWidth(
+                  Math.max(
+                    300,
+                    Math.min(Math.min(640, Math.floor(window.innerWidth * 0.48)), w)
+                  )
+                )
+              }
               selectedFrameId={selectedFrameId}
               activeJsAnalyzerId={activeJsAnalyzerId}
               autoRunJs={autoRunJs}
               onSelectTab={setWorkbenchTab}
-              onChangeDock={setWorkbenchDock}
+              onChangeDock={handleChangeDock}
               onPopOutJsStudio={handlePopOutJsStudio}
               onClose={() => setWorkbenchOpen(false)}
               onResizeHeight={setWorkbenchHeight}
@@ -2766,11 +3290,23 @@ export function App() {
             activeTab={workbenchTab}
             dock={workbenchDock}
             height={workbenchHeight}
+            width={workbenchWidth}
+            filterState={workbenchFilterState}
+            onFilterStateChange={handleWorkbenchFilterChange}
+            onAddJsAnalyzer={(kind) => void handleAddAnalyzer(kind)}
+            onResizeWidth={(w) =>
+              setWorkbenchWidth(
+                Math.max(
+                  300,
+                  Math.min(Math.min(640, Math.floor(window.innerWidth * 0.48)), w)
+                )
+              )
+            }
             selectedFrameId={selectedFrameId}
             activeJsAnalyzerId={activeJsAnalyzerId}
             autoRunJs={autoRunJs}
             onSelectTab={setWorkbenchTab}
-            onChangeDock={setWorkbenchDock}
+            onChangeDock={handleChangeDock}
             onPopOutJsStudio={handlePopOutJsStudio}
             onClose={() => setWorkbenchOpen(false)}
             onResizeHeight={setWorkbenchHeight}
@@ -2795,6 +3331,7 @@ export function App() {
           theme={theme}
           activePanel={inspectorPanel}
           mcpTargetTabId={mcpTargetTabId}
+          mcpConnected={isMcpBridgeAvailable()}
           mcpAllowLiveCapture={mcpAllowLiveCapture}
           mcpLog={mcpLog}
           availableDevices={availableDevices}
@@ -2817,12 +3354,26 @@ export function App() {
           onUpdateAnalyzerConfig={handleUpdateAnalyzerConfig}
           onAddAnalyzer={handleAddAnalyzer}
           onDeleteAnalyzer={(id) => {
-            void unwatchJsFile(id);
+            const removedIds = new Set([
+              id,
+              ...activeTab.analyzers.filter((a) => a.parentId === id).map((a) => a.id),
+            ]);
+            for (const rid of removedIds) {
+              void unwatchJsFile(rid);
+            }
+            if (activeJsAnalyzerId && removedIds.has(activeJsAnalyzerId)) {
+              setActiveJsAnalyzerId(null);
+            }
             updateActiveTab((t) => ({
               ...t,
               dirty: true,
-              analyzers: t.analyzers.filter((a) => a.id !== id),
+              analyzers: t.analyzers.filter((a) => !removedIds.has(a.id)),
             }));
+            if (removedIds.size > 1) {
+              notify(
+                `Deleted analyzer and ${removedIds.size - 1} dependent JS HLA(s)`
+              );
+            }
           }}
           onEditJsAnalyzer={(id) => {
             setActiveJsAnalyzerId(id);
@@ -2831,22 +3382,11 @@ export function App() {
           }}
           onOpenTriggerDrawer={() => setTriggerDrawerOpen(true)}
           onAddMarkerAtCursorA={() =>
-            updateActiveTab((t) => {
-              const idx = t.markers.length + 1;
-              return {
-                ...t,
-                dirty: true,
-                markers: [
-                  ...t.markers,
-                  {
-                    id: `m-${Date.now()}`,
-                    label: `M${idx}`,
-                    sample: t.cursorA.sample,
-                    color: MARKER_PALETTE[(idx - 1) % MARKER_PALETTE.length],
-                  },
-                ],
-              };
-            })
+            updateActiveTab((t) => ({
+              ...t,
+              dirty: true,
+              markers: [...t.markers, createNextMarker(t.markers, t.cursorA.sample)],
+            }))
           }
           onRemoveMarker={(id) =>
             updateActiveTab((t) => ({
@@ -2856,28 +3396,55 @@ export function App() {
             }))
           }
           onJumpToSample={(sa) => jumpToSample(sa, 8000)}
+          onMcpJumpToSample={(sa) => {
+            const targetId =
+              mcpTargetTabId && tabs.some((t) => t.id === mcpTargetTabId)
+                ? mcpTargetTabId
+                : activeTab.id;
+            if (targetId !== activeTab.id) setActiveTabId(targetId);
+            jumpToSampleInTab(targetId, sa, 8000);
+          }}
           onChangeMcpTargetTab={setMcpTargetTabId}
           onToggleMcpLiveCapture={() => {
-            setMcpAllowLiveCapture((v) => !v);
+            const next = !mcpAllowLiveCapture;
+            setMcpAllowLiveCapture(next);
+            if (isTauriRuntime()) {
+              void persistMcpAllowLiveCapture(next).catch((err: unknown) => {
+                setMcpAllowLiveCapture(!next);
+                notify(`Failed to persist MCP policy: ${String(err)}`);
+              });
+            }
             notify(
-              !mcpAllowLiveCapture
+              next
                 ? "Enabled live hardware capture over MCP"
                 : "Locked MCP to read-only analysis (safe default)"
             );
           }}
           onSimulateMcpCall={() => {
+            if (isTauriRuntime()) {
+              void triggerTestMcpActivity()
+                .then((recorded) => {
+                  notify(
+                    recorded
+                      ? "Recorded live MCP tool call"
+                      : "MCP activity log unavailable — tool call not recorded"
+                  );
+                })
+                .catch((err) => notify(`Test MCP tool call failed: ${String(err)}`));
+              return;
+            }
             const now = new Date().toTimeString().slice(0, 8);
             const entry: McpActivityEntry = {
               id: `mcp-${Date.now()}`,
               timestamp: now,
-              tool: "decode",
+              tool: "run_decoder",
               summary: `Decoded ${activeTab.analyzers.filter((a) => a.enabled).length} active analyzers on ${activeTab.title}`,
               elapsedMs: 1.4,
               status: "ok",
               scriptId: activeJsAnalyzerId ?? undefined,
             };
             setMcpLog((prev) => [entry, ...prev.slice(0, 14)]);
-            notify("Recorded live MCP tool call");
+            notify("Simulated MCP tool call (browser preview)");
           }}
           onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
           onToggleCompactRows={() => setCompactRows((v) => !v)}
@@ -2891,7 +3458,7 @@ export function App() {
         tab={activeTab}
         workbenchOpen={workbenchOpen}
         workbenchTab={workbenchTab}
-        mcpConnected={true}
+        mcpConnected={isMcpBridgeAvailable()}
         onToggleWorkbenchTab={(target) => {
           if (workbenchOpen && workbenchTab === target) {
             setWorkbenchOpen(false);
@@ -2901,8 +3468,14 @@ export function App() {
           }
         }}
         onCopyCli={() => {
-          navigator.clipboard?.writeText(cliCommand).catch(() => {});
-          notify(`Copied CLI: ${cliCommand}`);
+          void (async () => {
+            try {
+              await navigator.clipboard.writeText(cliCommand);
+              notify(`Copied CLI: ${cliCommand}`);
+            } catch {
+              notify("Clipboard write failed — copy the CLI command manually");
+            }
+          })();
         }}
         onOpenMcpPanel={() => setInspectorPanel((p) => (p === "mcp" ? null : "mcp"))}
       />
@@ -2927,7 +3500,7 @@ export function App() {
           style={{ pointerEvents: "none", border: "2px dashed var(--accent)" }}
         >
           <div className="modal-panel" style={{ width: 340, padding: 24, textAlign: "center" }}>
-            <strong style={{ fontSize: 14 }}>Drop .sr or .vcd Capture to Open</strong>
+            <strong style={{ fontSize: 14 }}>Drop .sr Capture Archive to Open</strong>
             <span style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 6 }}>
               Opens in a new read-only archive tab with embedded session support.
             </span>

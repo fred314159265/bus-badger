@@ -20,6 +20,23 @@ pub struct McpActivityEvent {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump_sample: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_id: Option<String>,
+}
+
+/// Shared MCP runtime policy persisted by the Desktop Control Center (or CLI/env)
+/// so headless MCP clients respect the user's live hardware capture safety switch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpPolicy {
+    pub allow_live_hardware_capture: bool,
+}
+
+impl Default for McpPolicy {
+    fn default() -> Self {
+        Self {
+            allow_live_hardware_capture: true,
+        }
+    }
 }
 
 /// Resolve the NDJSON file path used for MCP-to-Desktop activity streaming.
@@ -35,6 +52,59 @@ pub fn default_activity_log_path() -> Option<PathBuf> {
         return Some(PathBuf::from(trimmed));
     }
     Some(std::env::temp_dir().join("bus-badger-mcp-activity.ndjson"))
+}
+
+/// Resolve the JSON policy file path used to gate live hardware capture from MCP.
+///
+/// Override with `BUS_BADGER_MCP_POLICY_PATH` in tests or multi-user setups.
+pub fn default_policy_path() -> PathBuf {
+    if let Ok(val) = std::env::var("BUS_BADGER_MCP_POLICY_PATH") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    std::env::temp_dir().join("bus-badger-mcp-policy.json")
+}
+
+/// Check whether MCP is currently permitted to arm physical USB hardware analyzers.
+///
+/// Precedence:
+/// 1. `BUS_BADGER_MCP_ALLOW_LIVE_CAPTURE` env var (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`)
+/// 2. `default_policy_path()` JSON file written by the Desktop MCP Control Center
+/// 3. Defaults to `true` when running standalone/headless with no policy file present.
+pub fn is_live_hardware_capture_allowed() -> bool {
+    if let Ok(val) = std::env::var("BUS_BADGER_MCP_ALLOW_LIVE_CAPTURE") {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => return true,
+            "0" | "false" | "no" | "off" => return false,
+            _ => {}
+        }
+    }
+    let path = default_policy_path();
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(policy) = serde_json::from_str::<McpPolicy>(&raw) {
+            return policy.allow_live_hardware_capture;
+        }
+    }
+    true
+}
+
+/// Persist the live hardware capture safety policy to `default_policy_path()`.
+pub fn write_live_hardware_capture_policy(allow: bool) -> std::io::Result<()> {
+    write_policy_to_path(&default_policy_path(), allow)
+}
+
+/// Persist the live hardware capture safety policy to an explicit path.
+pub fn write_policy_to_path(path: &Path, allow: bool) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = serde_json::to_string_pretty(&McpPolicy {
+        allow_live_hardware_capture: allow,
+    })
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(path, payload)
 }
 
 fn format_utc_hms() -> String {
@@ -63,7 +133,7 @@ pub fn build_activity_event(
 
     match result {
         Ok(payload) => {
-            let (summary, jump_sample) = summarize_tool_ok(tool, args, payload);
+            let (summary, jump_sample, script_id) = summarize_tool_ok(tool, args, payload);
             McpActivityEvent {
                 id,
                 timestamp,
@@ -72,6 +142,7 @@ pub fn build_activity_event(
                 elapsed_ms: rounded_ms,
                 status: "ok".to_string(),
                 jump_sample,
+                script_id,
             }
         }
         Err(err) => McpActivityEvent {
@@ -82,65 +153,237 @@ pub fn build_activity_event(
             elapsed_ms: rounded_ms,
             status: "error".to_string(),
             jump_sample: None,
+            script_id: None,
         },
     }
 }
 
-fn summarize_tool_ok(tool: &str, args: &Value, payload: &Value) -> (String, Option<u64>) {
+fn first_frame_start(val: &Value) -> Option<u64> {
+    val.get("frames")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|f| {
+            f.get("start_sample")
+                .and_then(Value::as_u64)
+                .or_else(|| f.as_array().and_then(|row| row.first()).and_then(Value::as_u64))
+        })
+}
+
+fn summarize_tool_ok(
+    tool: &str,
+    args: &Value,
+    payload: &Value,
+) -> (String, Option<u64>, Option<String>) {
     match tool {
-        "capture" => {
-            let dev = args.get("device").and_then(Value::as_str).unwrap_or("demo");
-            let samples = payload.get("sample_count").and_then(Value::as_u64).unwrap_or(0);
-            let rate = payload.get("sample_rate").and_then(Value::as_u64).unwrap_or(0);
-            (format!("Captured {samples} samples @ {rate} Hz on {dev}"), None)
-        }
-        "load_capture" => {
-            let path = args.get("path").and_then(Value::as_str).unwrap_or("capture.sr");
-            let samples = payload.get("sample_count").and_then(Value::as_u64).unwrap_or(0);
-            (format!("Loaded {path} ({samples} samples)"), None)
-        }
-        "save_capture" => {
-            let path = payload.get("saved").and_then(Value::as_str).unwrap_or("capture.sr");
-            let fmt = payload.get("format").and_then(Value::as_str).unwrap_or("sr");
-            (format!("Saved {fmt} archive to {path}"), None)
-        }
-        "run_decoder" => {
-            let dec = args.get("decoder").and_then(Value::as_str).unwrap_or("decoder");
-            let count = payload
-                .get("frames")
+        "list_devices" => {
+            let drivers = payload
+                .get("drivers")
                 .and_then(Value::as_array)
                 .map(|a| a.len())
                 .unwrap_or(0);
-            let first_sample = payload
-                .get("frames")
+            let devices = payload
+                .get("devices")
                 .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(|f| f.get("start_sample"))
-                .and_then(Value::as_u64);
-            (format!("Decoded {dec} → {count} frame(s)"), first_sample)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            (
+                format!("Listed {devices} device(s) across {drivers} driver(s)"),
+                None,
+                None,
+            )
+        }
+        "doctor" => {
+            let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let devices = payload
+                .get("detected_devices")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            (
+                format!(
+                    "Hardware doctor ({}, {devices} device(s))",
+                    if ok { "OK" } else { "check warnings" }
+                ),
+                None,
+                None,
+            )
+        }
+        "capture" => {
+            let dev = args.get("device").and_then(Value::as_str).unwrap_or("demo");
+            let samples = payload
+                .get("sample_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let rate = payload
+                .get("sample_rate")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (
+                format!("Captured {samples} samples @ {rate} Hz on {dev}"),
+                payload.get("trigger_sample").and_then(Value::as_u64),
+                None,
+            )
+        }
+        "load_capture" => {
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("capture.sr");
+            let samples = payload
+                .get("sample_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (format!("Loaded {path} ({samples} samples)"), None, None)
+        }
+        "save_capture" => {
+            let path = payload
+                .get("saved")
+                .and_then(Value::as_str)
+                .unwrap_or("capture.sr");
+            let fmt = payload
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("sr");
+            (format!("Saved {fmt} archive to {path}"), None, None)
+        }
+        "get_capture_info" => {
+            let samples = payload
+                .get("sample_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let chs = payload
+                .get("num_channels")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let rate = payload
+                .get("sample_rate")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (
+                format!("Inspected capture ({chs}ch, {samples} samples @ {rate} Hz)"),
+                None,
+                None,
+            )
+        }
+        "query_waveform_bins" => {
+            let ch = payload
+                .get("channel")
+                .and_then(Value::as_u64)
+                .or_else(|| args.get("channel").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let bins = payload
+                .get("num_bins")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let start = payload.get("start_sample").and_then(Value::as_u64);
+            (format!("Queried D{ch} pyramid ({bins} bins)"), start, None)
+        }
+        "run_decoder" => {
+            let dec = args
+                .get("decoder")
+                .and_then(Value::as_str)
+                .unwrap_or("decoder");
+            let total = payload
+                .get("total_frames")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    payload
+                        .get("frames")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len() as u64)
+                })
+                .unwrap_or(0);
+            let first_sample = first_frame_start(payload);
+            (format!("Decoded {dec} → {total} frame(s)"), first_sample, None)
+        }
+        "export_decoded" => {
+            let dec = args
+                .get("decoder")
+                .and_then(Value::as_str)
+                .unwrap_or("decoder");
+            let total = payload
+                .get("total_frames")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let fmt = payload
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("csv");
+            (
+                format!("Exported {total} {dec} frame(s) as {fmt}"),
+                None,
+                None,
+            )
         }
         "load_script_decoder" => {
             let id = payload
-                .get("meta")
+                .get("loaded")
                 .and_then(|m| m.get("id"))
                 .and_then(Value::as_str)
+                .or_else(|| {
+                    payload
+                        .get("meta")
+                        .and_then(|m| m.get("id"))
+                        .and_then(Value::as_str)
+                })
                 .unwrap_or("script");
-            let count = payload
-                .get("result")
-                .and_then(|r| r.get("frames"))
-                .and_then(Value::as_array)
-                .map(|a| a.len());
+            let result_val = payload.get("result");
+            let count = result_val.and_then(|r| {
+                r.get("total_frames")
+                    .and_then(Value::as_u64)
+                    .or_else(|| r.get("frames").and_then(Value::as_array).map(|a| a.len() as u64))
+            });
+            let first_sample = result_val.and_then(first_frame_start);
             let summary = match count {
                 Some(n) => format!("Loaded & ran JS decoder '{id}' → {n} frame(s)"),
                 None => format!("Loaded JS decoder '{id}'"),
             };
-            (summary, None)
+            (summary, first_sample, Some(id.to_string()))
         }
-        "find_glitches" => {
-            let count = payload
-                .get("glitches")
+        "delete_script_decoder" => {
+            let id = payload
+                .get("id")
+                .and_then(Value::as_str)
+                .or_else(|| args.get("id").and_then(Value::as_str))
+                .unwrap_or("script");
+            let removed = payload
+                .get("removed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let summary = if removed {
+                format!("Deleted JS decoder '{id}'")
+            } else {
+                format!("JS decoder '{id}' not found")
+            };
+            (summary, None, None)
+        }
+        "list_decoders" => {
+            let native = payload
+                .get("native_rust")
                 .and_then(Value::as_array)
                 .map(|a| a.len())
+                .unwrap_or(0);
+            let js = payload
+                .get("script_js")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            (
+                format!("Listed {native} native + {js} JS decoder(s)"),
+                None,
+                None,
+            )
+        }
+        "find_glitches" => {
+            let total = payload
+                .get("total_matches")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    payload
+                        .get("glitches")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len() as u64)
+                })
                 .unwrap_or(0);
             let first_sample = payload
                 .get("glitches")
@@ -148,7 +391,11 @@ fn summarize_tool_ok(tool: &str, args: &Value, payload: &Value) -> (String, Opti
                 .and_then(|a| a.first())
                 .and_then(|g| g.get("start_sample"))
                 .and_then(Value::as_u64);
-            (format!("Glitch scan found {count} pulse(s)"), first_sample)
+            (
+                format!("Glitch scan found {total} pulse(s)"),
+                first_sample,
+                None,
+            )
         }
         "inspect_edges" => {
             let ch = args.get("channel").and_then(Value::as_u64).unwrap_or(0);
@@ -163,9 +410,54 @@ fn summarize_tool_ok(tool: &str, args: &Value, payload: &Value) -> (String, Opti
                 .and_then(|a| a.first())
                 .and_then(|e| e.get("sample"))
                 .and_then(Value::as_u64);
-            (format!("Inspected D{ch} → {count} edge(s)"), first_sample)
+            (
+                format!("Inspected D{ch} → {count} edge(s)"),
+                first_sample,
+                None,
+            )
         }
-        _ => (format!("Completed {tool}"), None),
+        "inspect_bus" => {
+            let events = payload
+                .get("events")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let first_sample = payload
+                .get("events")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|e| e.get("sample"))
+                .and_then(Value::as_u64);
+            (
+                format!("Inspected multi-channel bus → {events} transition(s)"),
+                first_sample,
+                None,
+            )
+        }
+        "measure_timing" => {
+            let mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("timing");
+            let jump = payload
+                .get("start_sample")
+                .and_then(Value::as_u64)
+                .or_else(|| payload.get("sample").and_then(Value::as_u64))
+                .or_else(|| payload.get("sample_a").and_then(Value::as_u64));
+            (format!("Measured timing ({mode})"), jump, None)
+        }
+        "manage_session" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("action");
+            let jump = payload
+                .get("marker")
+                .and_then(|m| m.get("sample"))
+                .and_then(Value::as_u64);
+            (format!("Session action: {action}"), jump, None)
+        }
+        _ => (format!("Completed {tool}"), None, None),
     }
 }
 

@@ -86,6 +86,9 @@ pub const DSLOGIC_ATOMIC_SAMPLES: u64 = 1 << DSLOGIC_ATOMIC_BITS; // 64
 pub const DSLOGIC_ATOMIC_SIZE: u64 = 1 << (DSLOGIC_ATOMIC_BITS - 3); // 8 bytes
 pub const DSLOGIC_ATOMIC_MASK: u16 = 0xFFFF << DSLOGIC_ATOMIC_BITS; // 0xFFC0
 pub const SAMPLES_ALIGN: u64 = 1023;
+/// Maximum sample count representable in DSLogic's 32-bit `cnt_l`/`cnt_h` (`actual_samples >> 4`)
+/// without wrapping modulo `2^36`.
+pub const MAX_DSLOGIC_STREAM_SAMPLES: u64 = ((u32::MAX as u64) << 4) & !SAMPLES_ALIGN;
 pub const HEADER_SIZE_USB2: usize = 512;
 pub const TRIG_CHECKID: u32 = 0x5555_5555;
 pub const NUM_SIMUL_TRANSFERS: usize = 64;
@@ -152,6 +155,11 @@ pub fn encode_ctl_rd_pre(dest: u8, offset: u16, size: u8) -> [u8; 4] {
 pub struct DsLogicCapturePlan {
     pub channel_mode: DsLogicChannelMode,
     pub stream: bool,
+    pub continuous: bool,
+    pub memory_limit_bytes: Option<u64>,
+    pub compress_stream: bool,
+    pub allow_disk_spool: bool,
+    pub disk_spool_limit_bytes: Option<u64>,
     pub sample_rate: u64,
     pub enabled_channels: Vec<usize>,
     pub channel_mask: u16,
@@ -176,7 +184,7 @@ pub struct DsLogicCapturePlan {
 
 impl DsLogicCapturePlan {
     pub fn build(profile: &DsLogicProfile, config: &CaptureConfig) -> Result<Self> {
-        if config.sample_count == 0 {
+        if !config.continuous && config.sample_count == 0 {
             return Err(DriverError::InvalidConfig(
                 "sample_count must be greater than 0".into(),
             ));
@@ -217,6 +225,12 @@ impl DsLogicCapturePlan {
             config.mode
         };
 
+        if config.continuous && effective_mode != CaptureMode::Stream {
+            return Err(DriverError::InvalidConfig(
+                "continuous streaming is only supported in Stream mode (Buffer mode uses finite onboard SDRAM)".into(),
+            ));
+        }
+
         let (channel_mode, enabled_channels) =
             profile.select_mode(effective_mode, config.sample_rate, &config.enabled_channels)?;
         let ch_num = enabled_channels.len() as u64;
@@ -236,7 +250,11 @@ impl DsLogicCapturePlan {
 
         // Validate sample count against SDRAM depth in Buffer Mode (unless RLE is enabled).
         let rle_mode = config.rle_compression && !channel_mode.stream;
-        let limit_samples = config.sample_count;
+        let limit_samples = if config.continuous {
+            MAX_DSLOGIC_STREAM_SAMPLES
+        } else {
+            config.sample_count
+        };
         if !channel_mode.stream && !rle_mode && limit_samples > hw_channel_depth {
             return Err(DriverError::InvalidConfig(format!(
                 "requested {} samples exceeds {} Buffer Mode SDRAM capacity of {} samples with {} enabled channel(s) (enable --rle or use --mode stream)",
@@ -244,7 +262,18 @@ impl DsLogicCapturePlan {
             )));
         }
 
-        let actual_samples = (limit_samples + SAMPLES_ALIGN) & !SAMPLES_ALIGN;
+        let actual_samples = if config.continuous {
+            MAX_DSLOGIC_STREAM_SAMPLES
+        } else {
+            let aligned = limit_samples.saturating_add(SAMPLES_ALIGN) & !SAMPLES_ALIGN;
+            if aligned > MAX_DSLOGIC_STREAM_SAMPLES {
+                return Err(DriverError::InvalidConfig(format!(
+                    "requested {} samples exceeds DSLogic hardware sample counter limit ({MAX_DSLOGIC_STREAM_SAMPLES})",
+                    limit_samples
+                )));
+            }
+            aligned
+        };
         let actual_bytes =
             (actual_samples / DSLOGIC_ATOMIC_SAMPLES) * ch_num * DSLOGIC_ATOMIC_SIZE;
 
@@ -297,6 +326,11 @@ impl DsLogicCapturePlan {
         Ok(Self {
             channel_mode,
             stream: channel_mode.stream,
+            continuous: config.continuous,
+            memory_limit_bytes: config.memory_limit_bytes,
+            compress_stream: config.compress_stream,
+            allow_disk_spool: config.allow_disk_spool,
+            disk_spool_limit_bytes: config.disk_spool_limit_bytes,
             sample_rate: config.sample_rate,
             enabled_channels,
             channel_mask,
@@ -747,8 +781,8 @@ impl CrossDataStreamDecoder {
         if self.received_bytes >= self.target_bytes || data.is_empty() || self.group_bytes == 0 {
             return Ok(());
         }
-        let remain = (self.target_bytes - self.received_bytes) as usize;
-        let slice = &data[..data.len().min(remain)];
+        let remain = (self.target_bytes - self.received_bytes).min(data.len() as u64) as usize;
+        let slice = &data[..remain];
         self.received_bytes += slice.len() as u64;
 
         let mut offset = 0;

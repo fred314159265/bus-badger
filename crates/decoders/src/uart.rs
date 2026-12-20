@@ -120,7 +120,7 @@ impl ProtocolDecoder for UartDecoder {
 
         // Use fast bit-parallel edge scan to skip idle spans in O(words).
         let edges = capture.edges_in_range(ch, start, end, None)?;
-        let mut frames = Vec::new();
+        let mut frames: Vec<DecodedFrame> = Vec::new();
         let mut min_next_sample = start;
 
         for edge in edges {
@@ -231,12 +231,75 @@ impl ProtocolDecoder for UartDecoder {
             if let Some(a) = ascii {
                 frame = frame.with_field("ascii", json!(a));
             }
+            if let Some(prev) = frames.last_mut() {
+                if prev.end_sample > frame.start_sample {
+                    prev.end_sample = frame.start_sample;
+                }
+            }
             frames.push(frame);
 
-            // Advance past center of first stop bit so next start edge can be caught even with slight baud drift.
-            min_next_sample = (frame_start as f64 + bit_samples * (cursor_bit + 0.5)).round() as u64;
+            if framing_ok {
+                // Advance past center of first stop bit so next start edge can be caught even with slight baud drift.
+                min_next_sample =
+                    (frame_start as f64 + bit_samples * (cursor_bit + 0.5)).round() as u64;
+            } else {
+                min_next_sample = frame_end;
+            }
         }
 
         Ok(frames)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn baud_mismatch_produces_no_overlapping_frames_and_reports_framing_errors() {
+        // Synthesize 115200-baud 8N1 traffic at 1_152_000 samples/s (10 samples/bit).
+        let sample_rate = 1_152_000u64;
+        let bit_len = sample_rate / 115_200;
+        let bytes: &[u8] = b"Hello, UART!";
+        let total = bit_len * 20 * (bytes.len() as u64 + 2);
+        let mut store = CaptureStore::with_default_channels(sample_rate, 1).unwrap();
+        store.fill_range(0, 0, total, true).unwrap();
+
+        let mut cursor = bit_len * 4;
+        for &byte in bytes {
+            let emit = |store: &mut CaptureStore, cursor: &mut u64, high: bool| {
+                store.fill_range(0, *cursor, *cursor + bit_len, high).unwrap();
+                *cursor += bit_len;
+            };
+            emit(&mut store, &mut cursor, false); // start
+            for i in 0..8 {
+                emit(&mut store, &mut cursor, ((byte >> i) & 1) != 0);
+            }
+            emit(&mut store, &mut cursor, true); // stop
+            emit(&mut store, &mut cursor, true); // idle
+            cursor += bit_len;
+        }
+
+        // Decode at the wrong baud (9600): framing errors expected, no overlaps.
+        let req = DecodeRequest::new()
+            .with_channel("rx", 0)
+            .with_option("baud", json!(9600));
+        let frames = UartDecoder.decode(&store, &req).unwrap();
+
+        assert!(!frames.is_empty(), "expected at least one (mis)decoded frame");
+        for pair in frames.windows(2) {
+            assert!(
+                pair[0].end_sample <= pair[1].start_sample,
+                "overlapping frames: {:?} then {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert!(
+            frames.iter().any(|f| f.frame_type == "framing_error"
+                || f.fields.get("framing_ok") == Some(&json!(false))),
+            "expected framing errors to still be reported: {frames:?}"
+        );
     }
 }

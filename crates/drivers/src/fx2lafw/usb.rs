@@ -8,13 +8,17 @@
 //! physical hardware connected.
 
 use crate::fx2lafw::profiles::{lookup_profile, resolve_firmware_path, Fx2LafwProfile};
+use crate::usb_common::claim_usb_interface;
 use crate::fx2lafw::protocol::{
     parse_intel_hex, Fx2CapturePlan, Fx2SampleUnpacker, Fx2SoftTrigger, CMD_FIRMWARE_UPLOAD,
     CMD_GET_FW_VERSION, CMD_GET_REVID_VERSION, CMD_START, FX2_CPUCS_ADDR, FX2_EP_BULK_IN,
     FX2_RAM_CHUNK_MAX, FX2_USB_INTERFACE, MIN_FW_MAJOR, MIN_FW_MINOR,
 };
 use async_trait::async_trait;
-use bus_badger_core::CaptureStore;
+use bus_badger_core::{
+    CaptureCompactor, CaptureMemoryGuard, CaptureStorageStats, CaptureStore, CompactorConfig,
+    CoreError, BITPLANE_CHUNK_WORDS,
+};
 use bus_badger_driver_api::{
     CaptureProgress, CaptureProgressCallback, DeviceInfo, DriverError, Result,
 };
@@ -52,7 +56,15 @@ pub fn format_usb_open_hint(vid: u16, pid: u16, err: &dyn std::fmt::Display) -> 
              On Linux, add a udev rule: SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"{vid:04x}\", ATTR{{idProduct}}==\"{pid:04x}\", MODE=\"0666\"."
         )
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        format!(
+            "failed to open FX2LAFW device (VID:PID {vid:04X}:{pid:04X}): {err}. \
+             On macOS, ensure no other app (such as PulseView, DSView, or sigrok-cli) \
+             currently has the device open, and try unplugging/replugging it if the error persists."
+        )
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         format!("failed to open FX2LAFW device (VID:PID {vid:04X}:{pid:04X}): {err}")
     }
@@ -119,9 +131,30 @@ pub trait Fx2Transport: Send {
 }
 
 /// Production `nusb 0.2` USB transport bound to a claimed FX2LP interface.
+///
+/// The Bulk IN endpoint (`0x82`) is opened after `verify_firmware()` succeeds because
+/// freshly cold-booted FX2LP boards (unprogrammed RAM) only expose EP0 control transfers
+/// on interface 0 alt setting 0 until `fx2lafw` firmware is uploaded and re-enumerated.
 pub struct NusbFx2Transport {
     interface: Interface,
-    ep_in: Endpoint<Bulk, In>,
+    ep_in: Option<Endpoint<Bulk, In>>,
+}
+
+impl NusbFx2Transport {
+    fn open_bulk_in(&mut self) -> Result<()> {
+        if self.ep_in.is_none() {
+            let ep = self
+                .interface
+                .endpoint::<Bulk, In>(FX2_EP_BULK_IN)
+                .map_err(|e| {
+                    DriverError::Hardware(format!(
+                        "failed to open FX2 Bulk IN endpoint 0x{FX2_EP_BULK_IN:02X}: {e}"
+                    ))
+                })?;
+            self.ep_in = Some(ep);
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -175,17 +208,22 @@ impl Fx2Transport for NusbFx2Transport {
     }
 
     fn submit_bulk_in(&mut self, len: usize) {
-        let mut buf = self.ep_in.allocate(len);
-        buf.set_requested_len(len);
-        self.ep_in.submit(buf);
+        if let Some(ep_in) = self.ep_in.as_mut() {
+            let mut buf = ep_in.allocate(len);
+            buf.set_requested_len(len);
+            ep_in.submit(buf);
+        }
     }
 
     fn pending_bulk_in(&self) -> usize {
-        self.ep_in.pending()
+        self.ep_in.as_ref().map_or(0, Endpoint::pending)
     }
 
     async fn next_bulk_in(&mut self, timeout: Duration) -> Fx2BulkEvent {
-        match tokio::time::timeout(timeout, self.ep_in.next_complete()).await {
+        let Some(ep_in) = self.ep_in.as_mut() else {
+            return Fx2BulkEvent::Error("FX2 Bulk IN endpoint is not open".into());
+        };
+        match tokio::time::timeout(timeout, ep_in.next_complete()).await {
             Ok(completion) => match completion.into_result() {
                 Ok(buf) => Fx2BulkEvent::Data(buf.into_vec()),
                 Err(e) => Fx2BulkEvent::Error(e.to_string()),
@@ -195,7 +233,9 @@ impl Fx2Transport for NusbFx2Transport {
     }
 
     fn cancel_all_bulk_in(&mut self) {
-        self.ep_in.cancel_all();
+        if let Some(ep_in) = self.ep_in.as_mut() {
+            ep_in.cancel_all();
+        }
     }
 
     async fn sleep(&self, dur: Duration) {
@@ -222,18 +262,13 @@ async fn claim_nusb_fx2(
         .open()
         .await
         .map_err(|e| DriverError::Hardware(format_usb_open_hint(profile.vid, profile.pid, &e)))?;
-    let interface = device
-        .claim_interface(FX2_USB_INTERFACE)
+    let interface = claim_usb_interface(&device, FX2_USB_INTERFACE)
         .await
         .map_err(|e| DriverError::Hardware(format_usb_open_hint(profile.vid, profile.pid, &e)))?;
-    let ep_in = interface
-        .endpoint::<Bulk, In>(FX2_EP_BULK_IN)
-        .map_err(|e| {
-            DriverError::Hardware(format!(
-                "failed to open FX2 Bulk IN endpoint 0x{FX2_EP_BULK_IN:02X}: {e}"
-            ))
-        })?;
-    Ok(NusbFx2Transport { interface, ep_in })
+    Ok(NusbFx2Transport {
+        interface,
+        ep_in: None,
+    })
 }
 
 async fn find_fx2_usb_device(
@@ -322,13 +357,16 @@ impl Fx2UsbHandle {
                             Ok(t2) => {
                                 let mut c2 = Self::new(prof2, t2);
                                 match c2.verify_firmware().await {
-                                    Ok(_) => {
-                                        profile = prof2;
-                                        id = id2;
-                                        serial = dev2.serial_number().map(ToOwned::to_owned);
-                                        reconnected = Some(c2);
-                                        break;
-                                    }
+                                    Ok(_) => match c2.transport.open_bulk_in() {
+                                        Ok(()) => {
+                                            profile = prof2;
+                                            id = id2;
+                                            serial = dev2.serial_number().map(ToOwned::to_owned);
+                                            reconnected = Some(c2);
+                                            break;
+                                        }
+                                        Err(e) => last_err = e.to_string(),
+                                    },
                                     Err(e) => last_err = e.to_string(),
                                 }
                             }
@@ -353,6 +391,8 @@ impl Fx2UsbHandle {
                 )));
             }
         }
+
+        controller.transport.open_bulk_in()?;
 
         let info = DeviceInfo {
             id,
@@ -507,23 +547,38 @@ impl<T: Fx2Transport> Fx2Controller<T> {
                 .map(|c| c.load(Ordering::Relaxed))
                 .unwrap_or(false)
         };
-        let emit_progress = |phase: &str, samples_captured: u64, target_samples: u64| {
+        let mut mem_guard = CaptureMemoryGuard::from_system(plan.memory_limit_bytes);
+        let mem_limit_bytes = mem_guard.max_store_bytes();
+        let target_samples = plan.sample_count.unwrap_or(0);
+        let emit_progress = |phase: &str,
+                             samples_captured: u64,
+                             target: u64,
+                             stats: CaptureStorageStats| {
             if let Some(cb) = &on_progress {
-                let pct = (samples_captured.min(target_samples) * 100)
-                    .checked_div(target_samples)
-                    .map(|v| v.min(100) as u8)
-                    .unwrap_or(0);
+                let pct = if plan.continuous {
+                    0
+                } else {
+                    (samples_captured.min(target) * 100)
+                        .checked_div(target)
+                        .map(|v| v.min(100) as u8)
+                        .unwrap_or(0)
+                };
                 cb(CaptureProgress {
                     phase: phase.to_string(),
                     sample_rate: plan.sample_rate,
                     samples_captured,
-                    target_samples,
+                    target_samples: if plan.continuous { 0 } else { target },
                     percent: pct,
+                    continuous: plan.continuous,
+                    memory_bytes: stats.ram_bytes,
+                    memory_limit_bytes: mem_limit_bytes,
+                    disk_bytes: stats.disk_bytes,
+                    compression_ratio: stats.compression_ratio,
                 });
             }
         };
 
-        emit_progress("arming", 0, plan.sample_count);
+        emit_progress("arming", 0, target_samples, CaptureStorageStats::default());
 
         if self.fw_version.is_none() {
             self.verify_firmware().await?;
@@ -531,7 +586,8 @@ impl<T: Fx2Transport> Fx2Controller<T> {
 
         let mut fresh_store =
             CaptureStore::with_default_channels(plan.sample_rate, plan.num_channels)?;
-        fresh_store.reserve_samples(plan.sample_count.min(250_000_000));
+        let chunk_samples = (BITPLANE_CHUNK_WORDS as u64) * 64;
+        fresh_store.try_reserve_samples(plan.sample_count.unwrap_or(chunk_samples).min(chunk_samples))?;
 
         let shared_store = if let Some(shared) = live_store {
             if let Ok(mut guard) = shared.write() {
@@ -542,12 +598,23 @@ impl<T: Fx2Transport> Fx2Controller<T> {
             Arc::new(RwLock::new(fresh_store))
         };
 
+        let mut compactor = if plan.compress_stream || plan.allow_disk_spool {
+            let cfg = CompactorConfig::for_budget(
+                mem_limit_bytes,
+                plan.compress_stream,
+                plan.allow_disk_spool,
+                plan.disk_spool_limit_bytes,
+            );
+            Some(CaptureCompactor::spawn(Arc::clone(&shared_store), cfg))
+        } else {
+            None
+        };
+
         let mut unpacker =
             Fx2SampleUnpacker::new(plan.num_channels, plan.wide_16ch, plan.sample_count);
-        let mut soft_trigger = plan
-            .trigger
-            .as_ref()
-            .map(|spec| Fx2SoftTrigger::new(spec, plan.wide_16ch, plan.sample_count));
+        let mut soft_trigger = plan.trigger.as_ref().map(|spec| {
+            Fx2SoftTrigger::new(spec, plan.wide_16ch, plan.sample_count, plan.sample_rate)
+        });
 
         // 1. Arm acquisition FIRST with 3-byte CMD_START payload.
         //    In `sigrok-firmware-fx2lafw`, CMD_START prepares the new IFCLK/sample_delay
@@ -562,12 +629,12 @@ impl<T: Fx2Transport> Fx2Controller<T> {
 
         // 2. Now submit the pipelined Bulk IN URB ring on EP 0x82; the first IN token
         //    fires `bmEP2IBN` in firmware and begins sampling at the newly armed rate.
-        let total_bytes = plan.total_bytes_needed();
-        let initial_urbs = if soft_trigger.is_some() {
+        let initial_urbs = if plan.continuous || soft_trigger.is_some() {
             plan.queue_depth
         } else {
+            let total_bytes = plan.total_bytes_needed().unwrap_or(0);
             plan.queue_depth
-                .min(total_bytes.div_ceil(plan.transfer_size).max(1))
+                .min(total_bytes.div_ceil(plan.transfer_size as u64).max(1) as usize)
         };
         for _ in 0..initial_urbs {
             self.transport.submit_bulk_in(plan.transfer_size);
@@ -578,18 +645,34 @@ impl<T: Fx2Transport> Fx2Controller<T> {
         } else {
             "streaming"
         };
-        emit_progress(initial_phase, 0, plan.sample_count);
+        emit_progress(initial_phase, 0, target_samples, CaptureStorageStats::default());
 
         let data_timeout = Duration::from_millis(plan.timeout_ms.max(200));
         let trigger_timeout = Duration::from_millis(plan.trigger_timeout_ms.max(1_000));
         let start_instant = Instant::now();
         let mut idle_start = Instant::now();
         let mut last_emit = Instant::now();
+        let mut last_sealed_chunks = 0usize;
         let mut stopped_early = false;
+        let mut stopped_by_memory_limit = false;
+        let mut stopped_by_disk_limit = false;
+
+        let target_label = || {
+            plan.sample_count
+                .map_or_else(|| "continuous".to_string(), |n| n.to_string())
+        };
 
         while !unpacker.is_complete() {
             if is_cancelled() {
                 stopped_early = true;
+                break;
+            }
+            if plan.disk_spool_limit_bytes.is_some()
+                && compactor
+                    .as_ref()
+                    .is_some_and(CaptureCompactor::disk_limit_reached)
+            {
+                stopped_by_disk_limit = true;
                 break;
             }
 
@@ -621,12 +704,12 @@ impl<T: Fx2Transport> Fx2Controller<T> {
                     if ingested > 0 {
                         return Err(DriverError::Hardware(format!(
                             "FX2LAFW Bulk IN timed out after {ingested}/{} samples (possible USB/FX2 FIFO overrun; lower sample rate if persistent)",
-                            plan.sample_count
+                            target_label()
                         )));
                     }
                     return Err(DriverError::Hardware(format!(
                         "FX2LAFW Bulk IN timed out after 0/{} samples",
-                        plan.sample_count
+                        target_label()
                     )));
                 }
                 Fx2BulkEvent::Error(e) => {
@@ -634,29 +717,75 @@ impl<T: Fx2Transport> Fx2Controller<T> {
                     return Err(DriverError::Hardware(format!(
                         "FX2LAFW Bulk IN USB error after {}/{} samples: {e}",
                         unpacker.samples_ingested(),
-                        plan.sample_count
+                        target_label()
                     )));
                 }
             };
+
+            let waiting_before = soft_trigger.as_ref().is_some_and(|t| !t.is_triggered());
+            if !waiting_before {
+                let current_ram_bytes = shared_store.read().map(|g| g.ram_bytes()).unwrap_or(0);
+                if current_ram_bytes > 0
+                    && !mem_guard.can_accept(current_ram_bytes, buf.len() as u64)
+                {
+                    if compactor
+                        .as_ref()
+                        .is_some_and(CaptureCompactor::disk_limit_reached)
+                    {
+                        stopped_by_disk_limit = true;
+                    } else {
+                        stopped_by_memory_limit = true;
+                    }
+                    break;
+                }
+            }
 
             let push_res = {
                 let mut guard = shared_store.write().map_err(|_| {
                     DriverError::Hardware("live capture store lock poisoned".into())
                 })?;
-                if let Some(ref mut trig) = soft_trigger {
-                    trig.process_bytes(&buf, &mut unpacker, &mut guard)?;
+                let res = if let Some(ref mut trig) = soft_trigger {
+                    trig.process_bytes(&buf, &mut unpacker, &mut guard)
                 } else {
-                    unpacker.push_bytes(&buf, &mut guard)?;
+                    unpacker.push_bytes(&buf, &mut guard)
+                };
+                match res {
+                    Ok(()) => Ok((
+                        guard.sample_count(),
+                        guard.sealed_full_chunks(),
+                        guard.storage_stats(),
+                    )),
+                    Err(DriverError::Core(CoreError::OutOfMemory(_)))
+                        if guard.sample_count() > 0 =>
+                    {
+                        stopped_by_memory_limit = true;
+                        Ok((
+                            guard.sample_count(),
+                            guard.sealed_full_chunks(),
+                            guard.storage_stats(),
+                        ))
+                    }
+                    Err(e) => Err(e),
                 }
-                Ok::<u64, DriverError>(guard.sample_count())
             };
-            let samples_now = match push_res {
-                Ok(n) => n,
+            let (samples_now, sealed_now, stats_now) = match push_res {
+                Ok(triple) => triple,
                 Err(e) => {
                     self.finish_and_drain(plan).await;
                     return Err(e);
                 }
             };
+
+            if sealed_now > last_sealed_chunks {
+                last_sealed_chunks = sealed_now;
+                if let Some(ref c) = compactor {
+                    c.notify();
+                }
+            }
+
+            if stopped_by_memory_limit || stopped_by_disk_limit {
+                break;
+            }
 
             let waiting_trig = soft_trigger.as_ref().is_some_and(|t| !t.is_triggered());
             if waiting_trig && start_instant.elapsed() >= trigger_timeout {
@@ -675,25 +804,23 @@ impl<T: Fx2Transport> Fx2Controller<T> {
                         "streaming"
                     },
                     samples_now,
-                    plan.sample_count,
+                    target_samples,
+                    stats_now,
                 );
                 last_emit = Instant::now();
             }
 
             // Re-queue Bulk IN URBs to keep the ring saturated until complete.
             if !unpacker.is_complete() {
-                if waiting_trig {
+                if waiting_trig || plan.continuous {
                     while self.transport.pending_bulk_in() < plan.queue_depth {
                         self.transport.submit_bulk_in(plan.transfer_size);
                     }
-                } else {
-                    let remain_samples = plan
-                        .sample_count
-                        .saturating_sub(unpacker.samples_ingested());
-                    let remain_bytes =
-                        (remain_samples as usize).saturating_mul(plan.bytes_per_sample());
+                } else if let Some(total) = plan.sample_count {
+                    let remain_samples = total.saturating_sub(unpacker.samples_ingested());
+                    let remain_bytes = remain_samples.saturating_mul(plan.bytes_per_sample() as u64);
                     let in_flight_bytes =
-                        self.transport.pending_bulk_in().saturating_mul(plan.transfer_size);
+                        (self.transport.pending_bulk_in() as u64).saturating_mul(plan.transfer_size as u64);
                     if remain_bytes > in_flight_bytes {
                         self.transport.submit_bulk_in(plan.transfer_size);
                     }
@@ -704,20 +831,50 @@ impl<T: Fx2Transport> Fx2Controller<T> {
         // Cancel and drain all pending Bulk IN URBs so the next capture starts cleanly.
         self.finish_and_drain(plan).await;
 
-        let mut final_store = {
+        {
             let mut guard = shared_store
                 .write()
                 .map_err(|_| DriverError::Hardware("live capture store lock poisoned".into()))?;
             unpacker.finish(&mut guard)?;
+        }
+
+        if let Some(c) = compactor.take() {
+            c.finish();
+        }
+
+        let mut final_store = {
+            let mut guard = shared_store
+                .write()
+                .map_err(|_| DriverError::Hardware("live capture store lock poisoned".into()))?;
             let empty = CaptureStore::with_default_channels(plan.sample_rate, 1)?;
             std::mem::replace(&mut *guard, empty)
         };
 
-        if stopped_early && final_store.sample_count() == 0 {
+        if stopped_early
+            && !stopped_by_memory_limit
+            && !stopped_by_disk_limit
+            && final_store.sample_count() == 0
+        {
             return Err(DriverError::Hardware("Capture cancelled by user".into()));
         }
 
-        emit_progress("finalizing", final_store.sample_count(), plan.sample_count);
+        let stop_reason = if stopped_by_disk_limit {
+            Some("disk_limit")
+        } else if stopped_by_memory_limit {
+            Some("memory_limit")
+        } else if stopped_early {
+            Some("user_stopped")
+        } else {
+            None
+        };
+        final_store.set_stop_reason(stop_reason);
+
+        emit_progress(
+            "finalizing",
+            final_store.sample_count(),
+            target_samples,
+            final_store.storage_stats(),
+        );
         final_store.build_pyramids();
         Ok(final_store)
     }

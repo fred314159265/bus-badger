@@ -31,6 +31,31 @@ export const DURATION_PRESETS_SEC = [
   60,
 ];
 
+/** Logarithmic streaming duration presets (1-2-5 / 10-20-30-60) up to 30 minutes. */
+export const STREAM_DURATION_PRESETS_SEC = [
+  0.001,
+  0.002,
+  0.005,
+  0.01,
+  0.02,
+  0.05,
+  0.1,
+  0.2,
+  0.5,
+  1,
+  2,
+  5,
+  10,
+  20,
+  30,
+  60,
+  120,
+  300,
+  600,
+  1200,
+  1800,
+];
+
 export const VTH_PRESETS = [
   { label: "1.2V CMOS", volts: 0.6 },
   { label: "1.8V CMOS", volts: 0.9 },
@@ -41,6 +66,7 @@ export const VTH_PRESETS = [
 
 export const MAX_HOST_SAMPLES = 200_000_000;
 export const MAX_HOST_BYTES = 400 * 1024 * 1024;
+export const DEFAULT_STREAM_MEMORY_BUDGET_BYTES = 2 * 1024 * 1024 * 1024;
 export const MIN_HARDWARE_SAMPLES = 1024;
 
 export interface ChannelTierOption {
@@ -51,11 +77,13 @@ export interface ChannelTierOption {
 
 export function alignSampleCountUp(samples: number): number {
   const clamped = Math.max(MIN_HARDWARE_SAMPLES, Math.round(samples));
-  return (clamped + 1023) & ~1023;
+  // Arithmetic (not bitwise) alignment: counts can exceed 2^31 (e.g. 30 s @ 100 MHz),
+  // where `& ~1023` would overflow to a negative int32.
+  return Math.ceil(clamped / 1024) * 1024;
 }
 
 export function alignSampleCountDown(samples: number): number {
-  return Math.max(MIN_HARDWARE_SAMPLES, Math.floor(samples) & ~1023);
+  return Math.max(MIN_HARDWARE_SAMPLES, Math.floor(Math.floor(samples) / 1024) * 1024);
 }
 
 export function getSupportedAcqModes(device: BackendDeviceInfo | null): AcquisitionMode[] {
@@ -147,7 +175,7 @@ export function getSupportedSampleRates(
   const rateSet = new Set<number>();
   for (const p of pool) {
     for (const r of p.supported_rates) {
-      if (r >= 50_000 && r <= p.max_sample_rate) {
+      if (r >= 1_000 && r <= p.max_sample_rate) {
         rateSet.add(r);
       }
     }
@@ -156,12 +184,74 @@ export function getSupportedSampleRates(
   return sorted.length > 0 ? sorted : DEFAULT_SAMPLE_RATES;
 }
 
-export function getMaxSamplesForConfig(
+/**
+ * Whether the selected hardware device and mode support indefinite live streaming.
+ */
+export function supportsContinuousStreaming(
+  device: BackendDeviceInfo | null,
+  acqMode: AcquisitionMode,
+  channelTier?: number
+): boolean {
+  if (!device || acqMode !== "stream" || device.driver_id === "demo") {
+    return false;
+  }
+  const streamPresets = device.capabilities.presets.filter(
+    (p) =>
+      p.mode === "stream" &&
+      (channelTier === undefined || p.max_channels >= channelTier)
+  );
+  const pool =
+    streamPresets.length > 0
+      ? streamPresets
+      : device.capabilities.presets.filter((p) => p.mode === "stream");
+  return pool.some((p) => p.supports_continuous === true);
+}
+
+export function getPresetMaxSamples(
   device: BackendDeviceInfo | null,
   acqMode: AcquisitionMode,
   channelTier: number
+): number | null {
+  if (!device) return null;
+  const wantMode = acqMode === "stream" ? "stream" : "buffer";
+  const matching = device.capabilities.presets.filter(
+    (p) => p.mode === wantMode && p.max_channels >= channelTier
+  );
+  const pool =
+    matching.length > 0
+      ? matching
+      : device.capabilities.presets.filter((p) => p.mode === wantMode);
+  let maxSamples: number | null = null;
+  for (const p of pool) {
+    if (typeof p.max_samples === "number" && p.max_samples > 0) {
+      maxSamples = maxSamples === null ? p.max_samples : Math.max(maxSamples, p.max_samples);
+    }
+  }
+  return maxSamples;
+}
+
+export function estimateCaptureBytes(sampleCount: number, channelTier: number): number {
+  return Math.ceil(Math.max(0, sampleCount) / 8) * Math.max(1, channelTier);
+}
+
+export function getMaxSamplesForConfig(
+  device: BackendDeviceInfo | null,
+  acqMode: AcquisitionMode,
+  channelTier: number,
+  hostMemoryBudgetBytes?: number
 ): number {
   const chCount = Math.max(1, channelTier);
+
+  if (supportsContinuousStreaming(device, acqMode, channelTier)) {
+    const budget =
+      typeof hostMemoryBudgetBytes === "number" && hostMemoryBudgetBytes > 0
+        ? hostMemoryBudgetBytes
+        : DEFAULT_STREAM_MEMORY_BUDGET_BYTES;
+    const ramCap = alignSampleCountDown(Math.floor((budget * 8) / chCount));
+    const presetMax = getPresetMaxSamples(device, acqMode, channelTier);
+    return presetMax !== null ? Math.min(ramCap, alignSampleCountDown(presetMax)) : ramCap;
+  }
+
   const hostByteCap = alignSampleCountDown(Math.floor((MAX_HOST_BYTES * 8) / chCount));
   const hostCap = Math.min(MAX_HOST_SAMPLES, hostByteCap);
 
@@ -185,14 +275,22 @@ export function getSupportedSampleCounts(
   device: BackendDeviceInfo | null,
   acqMode: AcquisitionMode,
   channelTier: number,
-  sampleRateHz: number
+  sampleRateHz: number,
+  hostMemoryBudgetBytes?: number
 ): number[] {
   const rate = Math.max(1_000, sampleRateHz);
-  const ceiling = getMaxSamplesForConfig(device, acqMode, channelTier);
+  const canContinuous = supportsContinuousStreaming(device, acqMode, channelTier);
+  const presets = canContinuous ? STREAM_DURATION_PRESETS_SEC : DURATION_PRESETS_SEC;
+  const ceiling = getMaxSamplesForConfig(
+    device,
+    acqMode,
+    channelTier,
+    hostMemoryBudgetBytes
+  );
   const seen = new Set<number>();
   const out: number[] = [];
 
-  for (const sec of DURATION_PRESETS_SEC) {
+  for (const sec of presets) {
     const aligned = alignSampleCountUp(sec * rate);
     if (aligned > ceiling) continue;
     if (!seen.has(aligned)) {
@@ -225,7 +323,7 @@ export function getSupportedVthPresets(device: BackendDeviceInfo | null) {
 export function sanitizeHardwareSettings(
   hw: HardwareAcquisitionSettings,
   device: BackendDeviceInfo | null,
-  options?: { prevRateHz?: number }
+  options?: { prevRateHz?: number; hostMemoryBudgetBytes?: number }
 ): HardwareAcquisitionSettings {
   const validModes = getSupportedAcqModes(device);
   const acqMode: AcquisitionMode = validModes.includes(hw.acqMode)
@@ -250,6 +348,10 @@ export function sanitizeHardwareSettings(
     sampleRateHz = best;
   }
 
+  const canContinuous = supportsContinuousStreaming(device, acqMode, channelTier);
+  const continuous = Boolean(hw.continuous && canContinuous);
+  const presets = canContinuous ? STREAM_DURATION_PRESETS_SEC : DURATION_PRESETS_SEC;
+
   // If sample rate changed, preserve the user's selected capture duration before clamping.
   let targetSamples = hw.sampleCount;
   if (options?.prevRateHz && options.prevRateHz > 0 && options.prevRateHz !== sampleRateHz) {
@@ -257,11 +359,20 @@ export function sanitizeHardwareSettings(
     targetSamples = alignSampleCountUp(prevSec * sampleRateHz);
   }
 
-  const maxSamples = getMaxSamplesForConfig(device, acqMode, channelTier);
-  const validCounts = getSupportedSampleCounts(device, acqMode, channelTier, sampleRateHz);
-  const maxDurationSamples = alignSampleCountUp(
-    DURATION_PRESETS_SEC[DURATION_PRESETS_SEC.length - 1] * sampleRateHz
+  const maxSamples = getMaxSamplesForConfig(
+    device,
+    acqMode,
+    channelTier,
+    options?.hostMemoryBudgetBytes
   );
+  const validCounts = getSupportedSampleCounts(
+    device,
+    acqMode,
+    channelTier,
+    sampleRateHz,
+    options?.hostMemoryBudgetBytes
+  );
+  const maxDurationSamples = alignSampleCountUp(presets[presets.length - 1] * sampleRateHz);
   const effectiveCeiling = Math.min(maxSamples, Math.max(maxDurationSamples, validCounts[validCounts.length - 1]));
 
   let sampleCount = alignSampleCountUp(targetSamples);
@@ -304,6 +415,7 @@ export function sanitizeHardwareSettings(
     channelTier,
     sampleRateHz,
     sampleCount,
+    continuous,
     vthVolts,
     vthLabel,
   };

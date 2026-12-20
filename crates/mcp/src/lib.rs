@@ -1,10 +1,18 @@
+#![recursion_limit = "256"]
+
 pub mod activity;
 pub mod server;
 pub mod session;
 
-pub use activity::McpActivityEvent;
+pub use activity::{
+    is_live_hardware_capture_allowed, write_live_hardware_capture_policy, McpActivityEvent,
+    McpPolicy,
+};
 pub use server::{handle_raw_line, run_stdio_server};
-pub use session::{AllDecodersInfo, CaptureSummary, DecodeRunResult, SessionEngine, SessionError};
+pub use session::{
+    AllDecodersInfo, CaptureSummary, DecodeQuery, DecodeRunResult, SessionEngine, SessionError,
+    SessionMarker,
+};
 
 #[cfg(test)]
 mod tests {
@@ -146,7 +154,7 @@ mod tests {
         .await;
         assert!(notif.is_none());
 
-        // tools/list advertises all 12 tools including capture and find_glitches
+        // tools/list advertises all 17 tools including capture, doctor, inspect_bus, measure_timing, manage_session
         let tools = handle_raw_line(
             &mut engine,
             &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}).to_string(),
@@ -154,8 +162,13 @@ mod tests {
         .await
         .unwrap();
         let list = tools["result"]["tools"].as_array().unwrap();
-        assert_eq!(list.len(), 12);
+        assert_eq!(list.len(), 17);
         assert!(list.iter().any(|t| t["name"] == "find_glitches"));
+        assert!(list.iter().any(|t| t["name"] == "doctor"));
+        assert!(list.iter().any(|t| t["name"] == "inspect_bus"));
+        assert!(list.iter().any(|t| t["name"] == "measure_timing"));
+        assert!(list.iter().any(|t| t["name"] == "manage_session"));
+        assert!(list.iter().any(|t| t["name"] == "export_decoded"));
 
         // Parse error -> -32700
         let parse_err = handle_raw_line(&mut engine, "{not valid json")

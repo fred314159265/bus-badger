@@ -762,3 +762,211 @@ async fn real_hardware_fx2lafw_live_contention_cancel_and_triggers() {
         println!("PASS FX2 post-trigger-timeout recovery: {} Sa", ok.sample_count());
     }
 }
+
+#[tokio::test]
+async fn sim_continuous_mode_memory_limit_cancel_and_soft_trigger() {
+    use bus_badger_core::{TriggerCondition, TriggerSpec, TriggerStage};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let profile = lookup_profile(0x0925, 0x3881).unwrap();
+
+    // 1. Continuous mode stops cleanly at memory_limit_bytes and keeps all samples.
+    let plan = Fx2CapturePlan::build(
+        profile,
+        &CaptureConfig {
+            sample_rate: 1_000_000,
+            sample_count: 0,
+            mode: CaptureMode::Stream,
+            continuous: true,
+            memory_limit_bytes: Some(1024), // 1024 bytes = 1024 samples across 8ch
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(plan.is_continuous());
+    assert_eq!(plan.sample_count, None);
+    assert_eq!(plan.total_bytes_needed(), None);
+
+    let mut script = VecDeque::new();
+    script.push_back(Fx2BulkEvent::Data(vec![0x55u8; 512]));
+    script.push_back(Fx2BulkEvent::Data(vec![0xAAu8; 512]));
+    script.push_back(Fx2BulkEvent::Data(vec![0xFFu8; 512])); // trips memory_limit_bytes=1024
+    let transport = SimFx2Transport::new(SimFx2State {
+        bulk_in_script: script,
+        ..Default::default()
+    });
+    let mut ctrl = Fx2Controller::new(profile, transport);
+    let store = ctrl.run_capture(&plan).await.unwrap();
+    assert_eq!(store.stop_reason(), Some("memory_limit"));
+    assert_eq!(store.sample_count(), 1024);
+    assert_eq!(store.used_bytes(), 1024);
+
+    // 2. Continuous mode with software trigger captures pre-trigger ring and stops on user cancel.
+    struct CancelAfterPackets {
+        inner: SimFx2Transport,
+        flag: Arc<AtomicBool>,
+        seen: usize,
+        stop_after: usize,
+    }
+    #[async_trait]
+    impl Fx2Transport for CancelAfterPackets {
+        async fn control_out(&self, r: u8, v: u16, i: u16, d: &[u8]) -> Result<()> {
+            self.inner.control_out(r, v, i, d).await
+        }
+        async fn control_in(&self, r: u8, v: u16, i: u16, l: u16) -> Result<Vec<u8>> {
+            self.inner.control_in(r, v, i, l).await
+        }
+        fn submit_bulk_in(&mut self, l: usize) {
+            self.inner.submit_bulk_in(l);
+        }
+        fn pending_bulk_in(&self) -> usize {
+            self.inner.pending_bulk_in()
+        }
+        async fn next_bulk_in(&mut self, t: Duration) -> Fx2BulkEvent {
+            let ev = self.inner.next_bulk_in(t).await;
+            if matches!(ev, Fx2BulkEvent::Data(_)) {
+                self.seen += 1;
+                if self.seen >= self.stop_after {
+                    self.flag.store(true, Ordering::Relaxed);
+                }
+            }
+            ev
+        }
+        fn cancel_all_bulk_in(&mut self) {
+            self.inner.cancel_all_bulk_in();
+        }
+        async fn sleep(&self, d: Duration) {
+            self.inner.sleep(d).await;
+        }
+    }
+
+    let mut conds = BTreeMap::new();
+    conds.insert(0usize, TriggerCondition::Rising);
+    let trig_plan = Fx2CapturePlan::build(
+        profile,
+        &CaptureConfig {
+            sample_rate: 1_000_000,
+            sample_count: 0,
+            mode: CaptureMode::Stream,
+            continuous: true,
+            trigger: Some(TriggerSpec {
+                stages: vec![TriggerStage {
+                    conditions: conds,
+                    repeat_count: 1,
+                }],
+                pre_trigger_ratio: 0.01,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut trig_script = VecDeque::new();
+    let mut pkt1 = vec![0x00u8; 256];
+    pkt1[128] = 0x01;
+    for b in &mut pkt1[129..] {
+        *b = 0x03;
+    }
+    trig_script.push_back(Fx2BulkEvent::Data(pkt1));
+    trig_script.push_back(Fx2BulkEvent::Data(vec![0x03u8; 256]));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut ctrl2 = Fx2Controller::new(
+        profile,
+        CancelAfterPackets {
+            inner: SimFx2Transport::new(SimFx2State {
+                bulk_in_script: trig_script,
+                ..Default::default()
+            }),
+            flag: Arc::clone(&cancel_flag),
+            seen: 0,
+            stop_after: 2,
+        },
+    );
+    let partial = ctrl2
+        .run_capture_with_control(&trig_plan, None, Some(cancel_flag), None)
+        .await
+        .unwrap();
+    assert_eq!(partial.stop_reason(), Some("user_stopped"));
+    assert_eq!(partial.trigger_sample(), Some(128));
+    assert_eq!(partial.sample_count(), 512);
+    assert_eq!(partial.sample_at(0, 127).unwrap(), 0);
+    assert_eq!(partial.sample_at(0, 128).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn sim_streaming_with_compression_and_disk_spool_preserves_data_and_reports_progress() {
+    use bus_badger_core::BITPLANE_CHUNK_WORDS;
+    use bus_badger_driver_api::CaptureProgress;
+    use std::sync::Mutex;
+
+    let profile = lookup_profile(0x0925, 0x3881).unwrap();
+    let chunk_samples = (BITPLANE_CHUNK_WORDS as u64) * 64; // 8,388,608 samples = 1 full chunk
+    let total_samples = chunk_samples + 65_536;
+
+    let plan = Fx2CapturePlan::build(
+        profile,
+        &CaptureConfig {
+            sample_rate: 24_000_000,
+            sample_count: total_samples,
+            mode: CaptureMode::Stream,
+            compress_stream: true,
+            allow_disk_spool: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 8 channels: D0 toggles every sample (periodic square wave), D1 stuck HIGH, D2..D7 stuck LOW.
+    // Uncompressed = 8.45 MB; compressed + constant-folded should be < 200 KiB (> 40x compression!).
+    let mut pattern = vec![0u8; 262_144];
+    for (i, b) in pattern.iter_mut().enumerate() {
+        *b = if i % 2 == 0 { 0b0000_0010 } else { 0b0000_0011 };
+    }
+    let mut script = VecDeque::new();
+    let mut rem = total_samples as usize;
+    while rem > 0 {
+        let take = rem.min(pattern.len());
+        script.push_back(Fx2BulkEvent::Data(pattern[..take].to_vec()));
+        rem -= take;
+    }
+
+    let progress_log: Arc<Mutex<Vec<CaptureProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let log_clone = Arc::clone(&progress_log);
+    let cb = Arc::new(move |p: CaptureProgress| {
+        log_clone.lock().unwrap().push(p);
+    });
+
+    let transport = SimFx2Transport::new(SimFx2State {
+        bulk_in_script: script,
+        ..Default::default()
+    });
+    let mut ctrl = Fx2Controller::new(profile, transport);
+    let store = ctrl
+        .run_capture_with_control(&plan, None, None, Some(cb))
+        .await
+        .unwrap();
+
+    assert_eq!(store.sample_count(), total_samples);
+    assert!(
+        store.compression_ratio() > 10.0,
+        "expected >10x compression on 6 idle + 1 periodic channel, got {:.1}x (ram={} B, raw={} B)",
+        store.compression_ratio(),
+        store.ram_bytes(),
+        store.raw_bytes()
+    );
+    assert!(store.bitplane_ram_bytes() < store.raw_bytes() / 10);
+
+    // Bit-exact verification across the sealed chunk and trailing chunk.
+    assert_eq!(store.quick_channel_summary(0).unwrap(), (0, 1, total_samples - 1));
+    assert_eq!(store.quick_channel_summary(1).unwrap(), (1, 1, 0));
+    assert_eq!(store.quick_channel_summary(2).unwrap(), (0, 0, 0));
+    assert_eq!(store.sample_at(0, chunk_samples - 1).unwrap(), 1);
+    assert_eq!(store.sample_at(0, chunk_samples).unwrap(), 0);
+    assert_eq!(store.sample_at(1, chunk_samples).unwrap(), 1);
+
+    let events = progress_log.lock().unwrap();
+    let final_ev = events
+        .iter()
+        .find(|p| p.phase == "finalizing")
+        .expect("finalizing progress event expected");
+    assert!(final_ev.compression_ratio > 10.0);
+}

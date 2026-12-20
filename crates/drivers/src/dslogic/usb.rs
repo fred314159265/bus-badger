@@ -7,6 +7,7 @@
 //! behavioral hardware simulator without physical hardware attached.
 
 use crate::dslogic::profiles::{load_bitstream, lookup_profile, DsLogicProfile, DS_VENDOR_ID};
+use crate::usb_common::claim_usb_interface;
 use crate::dslogic::protocol::{
     encode_ctl_rd_pre, encode_ctl_wr, CrossDataStreamDecoder, DsLogicCapturePlan, DslSetting,
     TriggerPosHeader, BM_FORCE_RDY, BM_FPGA_DONE, BM_FPGA_INIT_B, BM_GPIF_DONE, BM_LED_GREEN,
@@ -19,7 +20,10 @@ use crate::dslogic::protocol::{
     SECU_TRY_CNT, SEC_CTRL_ADDR, SEC_DATA_ADDR, TRIG_EN_BIT, USB_INTERFACE, VTH_ADDR,
 };
 use async_trait::async_trait;
-use bus_badger_core::{CaptureStore, ChannelInfo};
+use bus_badger_core::{
+    CaptureCompactor, CaptureMemoryGuard, CaptureStorageStats, CaptureStore, ChannelInfo,
+    CompactorConfig, CoreError, BITPLANE_CHUNK_WORDS,
+};
 use bus_badger_driver_api::{
     CaptureProgress, CaptureProgressCallback, DeviceInfo, DriverError, Result,
 };
@@ -60,7 +64,15 @@ pub fn format_usb_open_hint(pid: u16, err: &dyn std::fmt::Display) -> String {
              SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"2a0e\", MODE=\"0666\"."
         )
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        format!(
+            "failed to open DSLogic (VID:PID 2A0E:{pid:04X}): {err}. \
+             On macOS, ensure no other app (such as DSView, PulseView, or sigrok-cli) \
+             currently has the device open, and try unplugging/replugging it if the error persists."
+        )
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         format!("failed to open DSLogic (VID:PID 2A0E:{pid:04X}): {err}")
     }
@@ -282,8 +294,7 @@ impl DsLogicUsbHandle {
             .await
             .map_err(|e| DriverError::Hardware(format_usb_open_hint(profile.pid, &e)))?;
 
-        let interface = device
-            .claim_interface(USB_INTERFACE)
+        let interface = claim_usb_interface(&device, USB_INTERFACE)
             .await
             .map_err(|e| DriverError::Hardware(format_usb_open_hint(profile.pid, &e)))?;
 
@@ -658,23 +669,37 @@ impl<T: DslTransport> DsLogicController<T> {
                 .map(|c| c.load(Ordering::Relaxed))
                 .unwrap_or(false)
         };
-        let emit_progress = |phase: &str, samples_captured: u64, target_samples: u64| {
+        let mut mem_guard = CaptureMemoryGuard::from_system(plan.memory_limit_bytes);
+        let mem_limit_bytes = mem_guard.max_store_bytes();
+        let emit_progress = |phase: &str,
+                             samples_captured: u64,
+                             target_samples: u64,
+                             stats: CaptureStorageStats| {
             if let Some(cb) = &on_progress {
-                let pct = (samples_captured.min(target_samples) * 100)
-                    .checked_div(target_samples)
-                    .map(|v| v.min(100) as u8)
-                    .unwrap_or(0);
+                let pct = if plan.continuous {
+                    0
+                } else {
+                    (samples_captured.min(target_samples) * 100)
+                        .checked_div(target_samples)
+                        .map(|v| v.min(100) as u8)
+                        .unwrap_or(0)
+                };
                 cb(CaptureProgress {
                     phase: phase.to_string(),
                     sample_rate: plan.sample_rate,
                     samples_captured,
-                    target_samples,
+                    target_samples: if plan.continuous { 0 } else { target_samples },
                     percent: pct,
+                    continuous: plan.continuous,
+                    memory_bytes: stats.ram_bytes,
+                    memory_limit_bytes: mem_limit_bytes,
+                    disk_bytes: stats.disk_bytes,
+                    compression_ratio: stats.compression_ratio,
                 });
             }
         };
 
-        emit_progress("arming", 0, plan.actual_samples);
+        emit_progress("arming", 0, plan.actual_samples, CaptureStorageStats::default());
 
         // 1. Apply logic threshold voltage DAC code.
         self.wr_reg(VTH_ADDR, plan.vth_dac).await?;
@@ -714,7 +739,7 @@ impl<T: DslTransport> DsLogicController<T> {
         } else {
             "waiting_trigger"
         };
-        emit_progress(initial_phase, 0, plan.actual_samples);
+        emit_progress(initial_phase, 0, plan.actual_samples, CaptureStorageStats::default());
 
         // 6. Wait for the 512-byte `ds_trigger_pos` header (poll in 100ms slices when cancellable
         //    or when emitting acquiring progress for multi-second Buffer captures).
@@ -757,7 +782,12 @@ impl<T: DslTransport> DsLogicController<T> {
                         let est_samples = ((elapsed_ms.min(expected_fill_ms) as u128
                             * plan.actual_samples as u128)
                             / expected_fill_ms as u128) as u64;
-                        emit_progress("acquiring", est_samples.min(plan.actual_samples), plan.actual_samples);
+                        emit_progress(
+                            "acquiring",
+                            est_samples.min(plan.actual_samples),
+                            plan.actual_samples,
+                            CaptureStorageStats::default(),
+                        );
                         last_wait_emit = Instant::now();
                     }
                 }
@@ -797,9 +827,9 @@ impl<T: DslTransport> DsLogicController<T> {
             .map(|(logical_idx, &hw_ch)| ChannelInfo::new(logical_idx, format!("D{hw_ch}")))
             .collect();
         let mut fresh_store = CaptureStore::new(plan.sample_rate, channels)?;
-        // Pre-allocate bitplane buffers upfront so high-rate USB streaming never triggers
-        // multi-hundred-megabyte Vec reallocations while holding `shared_store.write()`.
-        fresh_store.reserve_samples(target_samples.min(250_000_000));
+        // Pre-allocate at most one 1 MiB chunk per channel so long-duration/continuous streams
+        // never reserve multi-gigabyte heaps upfront.
+        fresh_store.try_reserve_samples(target_samples.min((BITPLANE_CHUNK_WORDS as u64) * 64))?;
         if header.trigger_hit() {
             fresh_store.set_trigger_sample(Some(header.real_pos as u64));
         }
@@ -815,19 +845,42 @@ impl<T: DslTransport> DsLogicController<T> {
             Arc::new(RwLock::new(fresh_store))
         };
 
+        let mut compactor = if plan.stream && (plan.compress_stream || plan.allow_disk_spool) {
+            let cfg = CompactorConfig::for_budget(
+                mem_limit_bytes,
+                plan.compress_stream,
+                plan.allow_disk_spool,
+                plan.disk_spool_limit_bytes,
+            );
+            Some(CaptureCompactor::spawn(Arc::clone(&shared_store), cfg))
+        } else {
+            None
+        };
+
         let mut decoder = CrossDataStreamDecoder::new(plan.enabled_channels.len(), target_bytes);
         let phase_name = if plan.stream { "streaming" } else { "downloading" };
         let mut last_emit = Instant::now();
-        emit_progress(phase_name, 0, target_samples);
+        let mut last_sealed_chunks = 0usize;
+        emit_progress(phase_name, 0, target_samples, CaptureStorageStats::default());
 
         // 7. Stream `LA_CROSS_DATA` bulk IN payloads directly into planar `CaptureStore`.
         let data_timeout = Duration::from_secs(5);
         let mut idle_start = Instant::now();
         let mut stopped_early = false;
+        let mut stopped_by_memory_limit = false;
+        let mut stopped_by_disk_limit = false;
 
         while !decoder.is_complete() {
             if is_cancelled() {
                 stopped_early = true;
+                break;
+            }
+            if plan.disk_spool_limit_bytes.is_some()
+                && compactor
+                    .as_ref()
+                    .is_some_and(CaptureCompactor::disk_limit_reached)
+            {
+                stopped_by_disk_limit = true;
                 break;
             }
             if self.transport.pending_bulk_in() == 0 {
@@ -881,39 +934,94 @@ impl<T: DslTransport> DsLogicController<T> {
                 }
             };
 
+            if plan.stream {
+                let current_ram_bytes = shared_store.read().map(|g| g.ram_bytes()).unwrap_or(0);
+                if current_ram_bytes > 0
+                    && !mem_guard.can_accept(current_ram_bytes, buf.len() as u64)
+                {
+                    if compactor
+                        .as_ref()
+                        .is_some_and(CaptureCompactor::disk_limit_reached)
+                    {
+                        stopped_by_disk_limit = true;
+                    } else {
+                        stopped_by_memory_limit = true;
+                    }
+                    break;
+                }
+            }
+
             let push_res = {
                 let mut guard = shared_store.write().map_err(|_| {
                     DriverError::Hardware("live capture store lock poisoned".into())
                 })?;
-                decoder.push_bytes_into(&mut guard, &buf).map(|()| guard.sample_count())
+                match decoder.push_bytes_into(&mut guard, &buf) {
+                    Ok(()) => Ok((
+                        guard.sample_count(),
+                        guard.sealed_full_chunks(),
+                        guard.storage_stats(),
+                    )),
+                    Err(DriverError::Core(CoreError::OutOfMemory(_)))
+                        if guard.sample_count() > 0 =>
+                    {
+                        stopped_by_memory_limit = true;
+                        Ok((
+                            guard.sample_count(),
+                            guard.sealed_full_chunks(),
+                            guard.storage_stats(),
+                        ))
+                    }
+                    Err(e) => Err(e),
+                }
             };
-            let samples_now = match push_res {
-                Ok(n) => n,
+            let (samples_now, sealed_now, stats_now) = match push_res {
+                Ok(triple) => triple,
                 Err(e) => {
                     self.abort_and_drain().await;
                     return Err(e);
                 }
             };
 
+            if sealed_now > last_sealed_chunks {
+                last_sealed_chunks = sealed_now;
+                if let Some(ref c) = compactor {
+                    c.notify();
+                }
+            }
+
+            if stopped_by_memory_limit || stopped_by_disk_limit {
+                break;
+            }
+
             if last_emit.elapsed() >= Duration::from_millis(75) {
-                emit_progress(phase_name, samples_now, target_samples);
+                emit_progress(phase_name, samples_now, target_samples, stats_now);
                 last_emit = Instant::now();
             }
 
-            // Re-queue buffer if we still need more bytes beyond currently in-flight transfers.
-            let in_flight_capacity =
-                (self.transport.pending_bulk_in() as u64) * (plan.transfer_size as u64);
-            let remaining = target_bytes.saturating_sub(decoder.received_bytes());
-            if remaining > in_flight_capacity {
-                self.transport.submit_bulk_in(plan.transfer_size);
+            // Re-queue buffer to keep ring saturated in continuous mode or until target_bytes is covered.
+            if plan.continuous {
+                while self.transport.pending_bulk_in() < plan.num_transfers {
+                    self.transport.submit_bulk_in(plan.transfer_size);
+                }
+            } else {
+                let in_flight_capacity =
+                    (self.transport.pending_bulk_in() as u64) * (plan.transfer_size as u64);
+                let remaining = target_bytes.saturating_sub(decoder.received_bytes());
+                if remaining > in_flight_capacity {
+                    self.transport.submit_bulk_in(plan.transfer_size);
+                }
             }
         }
 
-        // 8. Clean shutdown: abort or finish GPIF, build pyramids, return finalized CaptureStore.
-        if stopped_early {
+        // 8. Clean shutdown: abort or finish GPIF, drain compactor, build pyramids, return CaptureStore.
+        if stopped_early || stopped_by_memory_limit || stopped_by_disk_limit {
             self.abort_and_drain().await;
         } else {
             self.finish_and_drain().await;
+        }
+
+        if let Some(c) = compactor.take() {
+            c.finish();
         }
 
         let mut final_store = {
@@ -923,10 +1031,31 @@ impl<T: DslTransport> DsLogicController<T> {
             let empty = CaptureStore::with_default_channels(plan.sample_rate, 1)?;
             std::mem::replace(&mut *guard, empty)
         };
-        if stopped_early && final_store.sample_count() == 0 {
+        if stopped_early
+            && !stopped_by_memory_limit
+            && !stopped_by_disk_limit
+            && final_store.sample_count() == 0
+        {
             return Err(DriverError::Hardware("Capture cancelled by user".into()));
         }
-        emit_progress("finalizing", final_store.sample_count(), target_samples);
+        let stop_reason = if stopped_by_disk_limit {
+            Some("disk_limit")
+        } else if stopped_by_memory_limit {
+            Some("memory_limit")
+        } else if stopped_early {
+            Some("user_stopped")
+        } else if plan.continuous {
+            Some("hardware_limit")
+        } else {
+            None
+        };
+        final_store.set_stop_reason(stop_reason);
+        emit_progress(
+            "finalizing",
+            final_store.sample_count(),
+            target_samples,
+            final_store.storage_stats(),
+        );
         final_store.build_pyramids();
         Ok(final_store)
     }

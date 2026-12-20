@@ -28,9 +28,19 @@ import {
   type DecodedFrame,
   type ThemeMode,
   type WorkbenchDock,
+  type WorkbenchFilterState,
   type WorkbenchTab,
 } from "../types/studio";
 import { compileFrameFilter } from "../utils/frameFilter";
+import { formatFrameByRadix } from "./WaveformViewport";
+
+export function safeJsonStringify(val: unknown, space?: number): string {
+  try {
+    return JSON.stringify(val, null, space) ?? "[Unserializable]";
+  } catch {
+    return "[Unserializable]";
+  }
+}
 
 const LazyCodeEditor = lazy(() =>
   import("./CodeEditor").then((m) => ({ default: m.CodeEditor }))
@@ -42,6 +52,11 @@ interface BottomWorkbenchProps {
   activeTab: WorkbenchTab;
   dock: WorkbenchDock;
   height: number;
+  width?: number;
+  filterState?: WorkbenchFilterState;
+  onFilterStateChange?: (patch: Partial<WorkbenchFilterState>) => void;
+  onAddJsAnalyzer?: (kind: "js_hla" | "js_protocol") => void;
+  onResizeWidth?: (w: number) => void;
   selectedFrameId: string | null;
   activeJsAnalyzerId: string | null;
   autoRunJs: boolean;
@@ -71,6 +86,11 @@ export function BottomWorkbench({
   activeTab,
   dock,
   height,
+  width,
+  filterState,
+  onFilterStateChange,
+  onAddJsAnalyzer,
+  onResizeWidth,
   selectedFrameId,
   activeJsAnalyzerId,
   autoRunJs,
@@ -91,16 +111,98 @@ export function BottomWorkbench({
   onJumpToSample,
   onNotify,
 }: BottomWorkbenchProps) {
-  const [frameSearch, setFrameSearch] = useState("");
-  const [regexMode, setRegexMode] = useState(false);
-  const [protoFilter, setProtoFilter] = useState<string>("ALL");
-  const [onlyErrors, setOnlyErrors] = useState(false);
-  const [onlyCursorsRange, setOnlyCursorsRange] = useState(false);
-  const [termHex, setTermHex] = useState(false);
-  const [termTimestamps, setTermTimestamps] = useState(true);
-  const [jsDebugTab, setJsDebugTab] = useState<JsDebugSubTab>("console");
+  // Filter/terminal/debug state is lifted per-tab into App (survives dock switches);
+  // local state is only a fallback when no lifted state is supplied.
+  const [localFrameSearch, setLocalFrameSearch] = useState("");
+  const [localRegexMode, setLocalRegexMode] = useState(false);
+  const [localProtoFilter, setLocalProtoFilter] = useState<string>("ALL");
+  const [localOnlyErrors, setLocalOnlyErrors] = useState(false);
+  const [localOnlyCursorsRange, setLocalOnlyCursorsRange] = useState(false);
+  const [localTermHex, setLocalTermHex] = useState(false);
+  const [localTermTimestamps, setLocalTermTimestamps] = useState(true);
+  const [localJsDebugTab, setLocalJsDebugTab] = useState<JsDebugSubTab>("console");
+
+  const frameSearch = filterState?.frameSearch ?? localFrameSearch;
+  const regexMode = filterState?.regexMode ?? localRegexMode;
+  const protoFilter = filterState?.protoFilter ?? localProtoFilter;
+  const onlyErrors = filterState?.onlyErrors ?? localOnlyErrors;
+  const onlyCursorsRange = filterState?.onlyCursorsRange ?? localOnlyCursorsRange;
+  const termHex = filterState?.termHex ?? localTermHex;
+  const termTimestamps = filterState?.termTimestamps ?? localTermTimestamps;
+  const jsDebugTab = filterState?.jsDebugTab ?? localJsDebugTab;
+
+  const setFrameSearch = (v: string | ((p: string) => string)) => {
+    const next = typeof v === "function" ? v(frameSearch) : v;
+    setLocalFrameSearch(next);
+    onFilterStateChange?.({ frameSearch: next });
+  };
+  const setRegexMode = (v: boolean | ((p: boolean) => boolean)) => {
+    const next = typeof v === "function" ? v(regexMode) : v;
+    setLocalRegexMode(next);
+    onFilterStateChange?.({ regexMode: next });
+  };
+  const setProtoFilter = (v: string | ((p: string) => string)) => {
+    const next = typeof v === "function" ? v(protoFilter) : v;
+    setLocalProtoFilter(next);
+    onFilterStateChange?.({ protoFilter: next });
+  };
+  const setOnlyErrors = (v: boolean | ((p: boolean) => boolean)) => {
+    const next = typeof v === "function" ? v(onlyErrors) : v;
+    setLocalOnlyErrors(next);
+    onFilterStateChange?.({ onlyErrors: next });
+  };
+  const setOnlyCursorsRange = (v: boolean | ((p: boolean) => boolean)) => {
+    const next = typeof v === "function" ? v(onlyCursorsRange) : v;
+    setLocalOnlyCursorsRange(next);
+    onFilterStateChange?.({ onlyCursorsRange: next });
+  };
+  const setTermHex = (v: boolean | ((p: boolean) => boolean)) => {
+    const next = typeof v === "function" ? v(termHex) : v;
+    setLocalTermHex(next);
+    onFilterStateChange?.({ termHex: next });
+  };
+  const setTermTimestamps = (v: boolean | ((p: boolean) => boolean)) => {
+    const next = typeof v === "function" ? v(termTimestamps) : v;
+    setLocalTermTimestamps(next);
+    onFilterStateChange?.({ termTimestamps: next });
+  };
+  const setJsDebugTab = (v: JsDebugSubTab | ((p: JsDebugSubTab) => JsDebugSubTab)) => {
+    const next = typeof v === "function" ? v(jsDebugTab) : v;
+    setLocalJsDebugTab(next);
+    onFilterStateChange?.({ jsDebugTab: next });
+  };
+
   const [promptMenuOpen, setPromptMenuOpen] = useState(false);
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
+  const [promptAlignRight, setPromptAlignRight] = useState(true);
+  const [templateAlignRight, setTemplateAlignRight] = useState(true);
+  const promptAnchorRef = useRef<HTMLDivElement>(null);
+  const templateAnchorRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!promptMenuOpen && !templateMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPromptMenuOpen(false);
+        setTemplateMenuOpen(false);
+      }
+    };
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      const inPrompt = promptAnchorRef.current?.contains(target);
+      const inTemplate = templateAnchorRef.current?.contains(target);
+      if (!inPrompt && !inTemplate) {
+        setPromptMenuOpen(false);
+        setTemplateMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onDown);
+    };
+  }, [promptMenuOpen, templateMenuOpen]);
   const resizeDragRef = useRef<{ startY: number; startH: number } | null>(null);
   const framesWrapRef = useRef<HTMLDivElement | null>(null);
   const [framesScrollTop, setFramesScrollTop] = useState(0);
@@ -121,6 +223,13 @@ export function BottomWorkbench({
     ro.observe(el);
     return () => ro.disconnect();
   }, [activeTab, height, dock]);
+
+  // Reset virtual scroll whenever the visible frame set definition changes so
+  // filtering never leaves a blank viewport scrolled past the end.
+  useEffect(() => {
+    setFramesScrollTop(0);
+    if (framesWrapRef.current) framesWrapRef.current.scrollTop = 0;
+  }, [tab.id, frameSearch, regexMode, protoFilter, onlyErrors, onlyCursorsRange]);
 
   const allFrames = useMemo(() => {
     const enabled = tab.analyzers.filter((a) => a.enabled && a.frames.length > 0);
@@ -151,30 +260,80 @@ export function BottomWorkbench({
     [frameSearch, regexMode]
   );
 
-  const cursorLo = onlyCursorsRange ? Math.min(tab.cursorA.sample, tab.cursorB.sample) : 0;
-  const cursorHi = onlyCursorsRange ? Math.max(tab.cursorA.sample, tab.cursorB.sample) : 0;
+  const effectiveCursorsRange = onlyCursorsRange && tab.cursorsEnabled;
+  const cursorLo = effectiveCursorsRange ? Math.min(tab.cursorA.sample, tab.cursorB.sample) : 0;
+  const cursorHi = effectiveCursorsRange ? Math.max(tab.cursorA.sample, tab.cursorB.sample) : 0;
+
+  const analyzerById = useMemo(
+    () => new Map(tab.analyzers.map((a) => [a.id, a])),
+    [tab.analyzers]
+  );
+  const analyzerRadixMap = useMemo(
+    () => new Map(tab.analyzers.map((a) => [a.id, a.radix])),
+    [tab.analyzers]
+  );
+
+  const protoChips = useMemo(() => {
+    const knownOrder = ["UART", "SPI", "I2C", "CAN", "1-WIRE", "HLA"];
+    const customs = new Set<string>();
+    let hasHla = allFrames.some((f) => f.layer === "hla");
+    for (const a of tab.analyzers) {
+      if (a.kind === "js_hla") hasHla = true;
+      else if (a.kind === "js_protocol") customs.add(a.name);
+      else if (a.decoderId === "onewire") customs.add("1-WIRE");
+      else customs.add(a.decoderId.toUpperCase());
+    }
+    const chips = ["ALL", ...knownOrder.filter((k) => k === "HLA" ? hasHla : customs.has(k))];
+    for (const c of customs) {
+      if (!chips.includes(c)) chips.push(c);
+    }
+    return chips;
+  }, [tab.analyzers, allFrames]);
+
+  useEffect(() => {
+    if (!protoChips.includes(protoFilter)) {
+      setProtoFilter("ALL");
+    }
+  }, [protoChips, protoFilter]);
+
+  const matchesProtoFilter = (f: (typeof allFrames)[number]) => {
+    if (protoFilter === "ALL") return true;
+    if (protoFilter === "HLA") return f.layer === "hla";
+    const analyzer = analyzerById.get(f.analyzerId);
+    if (protoFilter.toUpperCase() === "1-WIRE") {
+      const hay = `${f.protocol} ${analyzer?.decoderId ?? ""} ${analyzer?.name ?? ""}`.toLowerCase();
+      return hay.includes("onewire") || hay.includes("1-wire") || hay.includes("1 wire");
+    }
+    const needle = protoFilter.toUpperCase();
+    return (
+      f.protocol.toUpperCase().includes(needle) ||
+      (analyzer?.name.toUpperCase().includes(needle) ?? false) ||
+      (analyzer?.decoderId.toUpperCase().includes(needle) ?? false)
+    );
+  };
 
   const filteredFrames = useMemo(() => {
     if (
       protoFilter === "ALL" &&
       !onlyErrors &&
-      !onlyCursorsRange &&
+      !effectiveCursorsRange &&
       compiledFilter.mode === "empty"
     ) {
       return allFrames;
     }
 
     return allFrames.filter((f) => {
-      if (protoFilter !== "ALL" && !f.protocol.toUpperCase().includes(protoFilter)) return false;
+      if (!matchesProtoFilter(f)) return false;
       if (onlyErrors && f.severity !== "warning" && f.severity !== "error") return false;
-      if (onlyCursorsRange && (f.endSample < cursorLo || f.startSample > cursorHi)) return false;
+      if (effectiveCursorsRange && (f.endSample < cursorLo || f.startSample > cursorHi)) return false;
       if (compiledFilter.mode !== "empty") {
-        const hay = `${f.protocol} ${f.analyzerName} ${f.frameType} ${f.label} ${JSON.stringify(f.fields)}`;
+        const hay = `${f.protocol} ${f.analyzerName} ${f.frameType} ${f.label} ${formatFrameByRadix(f, analyzerRadixMap.get(f.analyzerId) ?? "hex")} ${safeJsonStringify(f.fields)}`;
         if (!compiledFilter.test(hay)) return false;
       }
       return true;
     });
-  }, [allFrames, protoFilter, onlyErrors, onlyCursorsRange, compiledFilter, cursorLo, cursorHi]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allFrames, protoFilter, onlyErrors, effectiveCursorsRange, compiledFilter, cursorLo, cursorHi, analyzerById, analyzerRadixMap]);
 
   const selectedFrame = useMemo(
     () => filteredFrames.find((f) => f.id === selectedFrameId) ?? allFrames.find((f) => f.id === selectedFrameId) ?? filteredFrames[0] ?? null,
@@ -182,7 +341,11 @@ export function BottomWorkbench({
   );
 
   // Virtualized slice of filteredFrames so 50k+ decoded frames mount only ~25 DOM <tr> nodes
-  const virtualStart = Math.max(0, Math.floor(framesScrollTop / FRAME_ROW_H) - FRAME_OVERSCAN);
+  const rawVirtualStart = Math.max(0, Math.floor(framesScrollTop / FRAME_ROW_H) - FRAME_OVERSCAN);
+  const virtualStart =
+    filteredFrames.length === 0
+      ? 0
+      : Math.min(rawVirtualStart, Math.max(0, filteredFrames.length - 1));
   const virtualVisibleCount = Math.ceil(framesViewportH / FRAME_ROW_H) + FRAME_OVERSCAN * 2;
   const virtualEnd = Math.min(filteredFrames.length, virtualStart + virtualVisibleCount);
   const virtualTopPad = virtualStart * FRAME_ROW_H;
@@ -207,6 +370,26 @@ export function BottomWorkbench({
     }
     return bytes.sort((a, b) => a.sample - b.sample);
   }, [tab.analyzers]);
+
+  const uartHeader = useMemo(() => {
+    const ua = tab.analyzers.find((a) => a.enabled && a.decoderId === "uart");
+    if (!ua) return "No active UART analyzer";
+    const rxIdx = ua.channels.rx ?? 0;
+    const chName = tab.channels.find((c) => c.index === rxIdx)?.name ?? `D${rxIdx}`;
+    const baud = ua.options.baud ?? ua.options.baud_rate ?? 115200;
+    const db = ua.options.data_bits ?? 8;
+    const par = String(ua.options.parity ?? "none")[0]?.toUpperCase() ?? "N";
+    const sb = ua.options.stop_bits ?? 1;
+    return `${chName} · ${baud} ${db}${par}${sb}`;
+  }, [tab.analyzers, tab.channels]);
+
+  const formatUartAsciiByte = (value: number): string => {
+    if (value === 0x0a) return "\n";
+    if (value === 0x0d) return "\r";
+    if (value === 0x09) return "\t";
+    if (value >= 0x20 && value <= 0x7e) return String.fromCharCode(value);
+    return `\\x${(value & 0xff).toString(16).toUpperCase().padStart(2, "0")}`;
+  };
 
   // Active JS Analyzer
   const jsAnalyzers = useMemo(
@@ -254,7 +437,7 @@ export function BottomWorkbench({
   const exportFramesFile = (format: "csv" | "json") => {
     const content =
       format === "json"
-        ? JSON.stringify(filteredFrames, null, 2)
+        ? safeJsonStringify(filteredFrames, 2)
         : [
             "time_us,protocol,analyzer,type,label,severity",
             ...filteredFrames.map((f) =>
@@ -280,13 +463,37 @@ export function BottomWorkbench({
     onNotify(`Exported ${filteredFrames.length} frames as .${format}`);
   };
 
+  const widthDragRef = useRef<{ startX: number; startW: number } | null>(null);
+
+  const startResizeWidth = (e: React.MouseEvent) => {
+    e.preventDefault();
+    widthDragRef.current = { startX: e.clientX, startW: width ?? 440 };
+    const onMove = (ev: MouseEvent) => {
+      if (!widthDragRef.current || !onResizeWidth) return;
+      const dx = widthDragRef.current.startX - ev.clientX;
+      const nextW = widthDragRef.current.startW + dx;
+      const maxW = Math.min(640, Math.floor(window.innerWidth * 0.48));
+      onResizeWidth(Math.max(300, Math.min(maxW, nextW)));
+    };
+    const onUp = () => {
+      widthDragRef.current = null;
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
     resizeDragRef.current = { startY: e.clientY, startH: height };
     const onMove = (ev: MouseEvent) => {
       if (!resizeDragRef.current) return;
       const dy = resizeDragRef.current.startY - ev.clientY;
-      onResizeHeight(Math.max(150, Math.min(540, resizeDragRef.current.startH + dy)));
+      const nextH = resizeDragRef.current.startH + dy;
+      onResizeHeight(
+        Math.max(150, Math.min(540, Math.floor(window.innerHeight * 0.58), nextH))
+      );
     };
     const onUp = () => {
       resizeDragRef.current = null;
@@ -345,10 +552,21 @@ export function BottomWorkbench({
       )}
 
       <section
-        className={`bottom-workbench${dock === "right" ? " docked-right" : ""}`}
-        style={dock === "bottom" ? { height } : undefined}
+        className={`bottom-workbench${dock === "right" ? " docked-right dock-right" : ""}`}
+        style={
+          dock === "bottom"
+            ? { height: Math.min(height, Math.floor(window.innerHeight * 0.58)) }
+            : { width: width ?? 440 }
+        }
         aria-label="Analysis and JS Studio Workbench"
       >
+        {dock === "right" && (
+          <div
+            className="workbench-resizer-vertical"
+            onMouseDown={startResizeWidth}
+            title="Drag to resize right workbench"
+          />
+        )}
         {/* TIER A: Workbench Tabs + Dock Controls */}
         <div className="workbench-tier-a">
           <div className="workbench-tabs" role="tablist">
@@ -395,7 +613,7 @@ export function BottomWorkbench({
           </div>
 
           <div style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
-            {activeTab === "js_studio" && (
+            {activeTab === "js_studio" && jsAnalyzers.length > 0 && (
               <button
                 type="button"
                 className="btn-chip ghost"
@@ -494,7 +712,7 @@ export function BottomWorkbench({
                     Invalid regex
                   </span>
                 )}
-                {(["ALL", "UART", "SPI", "I2C", "HLA"] as const).map((p) => (
+                {protoChips.map((p) => (
                   <button
                     key={p}
                     type="button"
@@ -513,7 +731,13 @@ export function BottomWorkbench({
                 </button>
                 <button
                   type="button"
-                  className={`filter-chip${onlyCursorsRange ? " active" : ""}`}
+                  className={`filter-chip${effectiveCursorsRange ? " active" : ""}`}
+                  disabled={!tab.cursorsEnabled}
+                  title={
+                    !tab.cursorsEnabled
+                      ? "Enable Cursors to filter by A–B range"
+                      : "Show only frames between Cursors A and B"
+                  }
                   onClick={() => setOnlyCursorsRange((v) => !v)}
                 >
                   A–B Only
@@ -592,7 +816,7 @@ export function BottomWorkbench({
                             {f.frameType}
                           </td>
                           <td className="mono" style={{ fontWeight: 500 }}>
-                            {f.label}
+                            {formatFrameByRadix(f, analyzerRadixMap.get(f.analyzerId) ?? "hex")}
                           </td>
                           <td className="mono" style={{ color: "var(--text-muted)" }}>
                             {formatDuration(f.endSample - f.startSample, tab.recordedSampleRate)}
@@ -625,7 +849,7 @@ export function BottomWorkbench({
                 </table>
               </div>
 
-              {selectedFrame && dock === "bottom" && (
+              {selectedFrame && (
                 <aside className="frame-detail-pane" aria-label="Selected frame details">
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <strong style={{ fontSize: 12 }}>{selectedFrame.label}</strong>
@@ -641,7 +865,7 @@ export function BottomWorkbench({
                     )}
                   </div>
                   <pre className="frame-detail-pre">
-                    {JSON.stringify(selectedFrame.fields, null, 2)}
+                    {safeJsonStringify(selectedFrame.fields, 2)}
                   </pre>
                 </aside>
               )}
@@ -655,7 +879,7 @@ export function BottomWorkbench({
             <div className="workbench-tier-b">
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <span className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                  UART0_TX · 115200 8N1
+                  {uartHeader}
                 </span>
                 <button
                   type="button"
@@ -683,12 +907,19 @@ export function BottomWorkbench({
                 type="button"
                 className="btn-chip"
                 style={{ height: 22, fontSize: 11 }}
-                onClick={() => {
-                  const text = uartBytes
-                    .map((b) => String.fromCharCode(b.value))
-                    .join("");
-                  navigator.clipboard?.writeText(text).catch(() => {});
-                  onNotify("Copied UART terminal stream");
+                disabled={uartBytes.length === 0}
+                onClick={async () => {
+                  const text = termHex
+                    ? uartBytes
+                        .map((b) => b.value.toString(16).toUpperCase().padStart(2, "0"))
+                        .join(" ")
+                    : uartBytes.map((b) => formatUartAsciiByte(b.value)).join("");
+                  try {
+                    await navigator.clipboard.writeText(text);
+                    onNotify("Copied UART terminal stream");
+                  } catch {
+                    onNotify("Clipboard write failed — copy the UART terminal text manually");
+                  }
                 }}
               >
                 <Copy size={11} /> Copy Text
@@ -713,7 +944,7 @@ export function BottomWorkbench({
                       ? uartBytes
                           .map((b) => b.value.toString(16).toUpperCase().padStart(2, "0"))
                           .join(" ")
-                      : uartBytes.map((b) => String.fromCharCode(b.value)).join("")}
+                      : uartBytes.map((b) => formatUartAsciiByte(b.value)).join("")}
                   </span>
                 </div>
               )}
@@ -807,20 +1038,24 @@ export function BottomWorkbench({
 
               <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                 {/* Templates Dropdown */}
-                <div className="popover-anchor">
+                <div className="popover-anchor" ref={templateAnchorRef}>
                   <button
                     type="button"
                     className="btn-chip"
                     style={{ height: 23, fontSize: 11 }}
                     onClick={() => {
                       setPromptMenuOpen(false);
+                      if (!templateMenuOpen) {
+                        const left = templateAnchorRef.current?.getBoundingClientRect().left ?? 999;
+                        setTemplateAlignRight(left >= 240);
+                      }
                       setTemplateMenuOpen((v) => !v);
                     }}
                   >
                     Templates <ChevronDown size={10} />
                   </button>
                   {templateMenuOpen && (
-                    <div className="popover-menu align-right align-top" style={{ minWidth: 215 }}>
+                    <div className={`popover-menu${templateAlignRight ? " align-right" : ""} align-top`} style={{ minWidth: 215 }}>
                       <div className="popover-section-label">Starter templates</div>
                       {JS_TEMPLATES.map((tpl) => (
                         <button
@@ -841,7 +1076,7 @@ export function BottomWorkbench({
                 </div>
 
                 {/* Copy LLM Prompt Split Button */}
-                <div className="popover-anchor">
+                <div className="popover-anchor" ref={promptAnchorRef}>
                   <div className="split-btn">
                     <button
                       type="button"
@@ -858,6 +1093,10 @@ export function BottomWorkbench({
                       style={{ height: 23, padding: "0 5px" }}
                       onClick={() => {
                         setTemplateMenuOpen(false);
+                        if (!promptMenuOpen) {
+                          const left = promptAnchorRef.current?.getBoundingClientRect().left ?? 999;
+                          setPromptAlignRight(left >= 240);
+                        }
                         setPromptMenuOpen((v) => !v);
                       }}
                       aria-label="More LLM prompt scopes"
@@ -866,7 +1105,7 @@ export function BottomWorkbench({
                     </button>
                   </div>
                   {promptMenuOpen && (
-                    <div className="popover-menu align-right align-top" style={{ minWidth: 245 }}>
+                    <div className={`popover-menu${promptAlignRight ? " align-right" : ""} align-top`} style={{ minWidth: 245 }}>
                       <div className="popover-section-label">LLM context scope</div>
                       <button
                         type="button"
@@ -1021,7 +1260,7 @@ export function BottomWorkbench({
 
                   {jsDebugTab === "input" && (
                     <pre style={{ margin: 0, whiteSpace: "pre-wrap", color: "var(--text-secondary)" }}>
-                      {JSON.stringify(
+                      {safeJsonStringify(
                         upstreamFrames.slice(0, 20).map((f) => ({
                           start_sample: f.startSample,
                           end_sample: f.endSample,
@@ -1029,7 +1268,6 @@ export function BottomWorkbench({
                           label: f.label,
                           fields: f.fields,
                         })),
-                        null,
                         2
                       )}
                     </pre>
@@ -1038,6 +1276,40 @@ export function BottomWorkbench({
               </div>
             </div>
           </>
+        )}
+
+        {activeTab === "js_studio" && !activeJs && (
+          <div
+            style={{
+              flex: 1,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 10,
+              padding: 20,
+              color: "var(--text-secondary)",
+              fontSize: 12.5,
+            }}
+          >
+            <span>No JavaScript decoders in this capture</span>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                type="button"
+                className="btn-chip"
+                onClick={() => onAddJsAnalyzer?.("js_hla")}
+              >
+                + Add JS HLA
+              </button>
+              <button
+                type="button"
+                className="btn-chip"
+                onClick={() => onAddJsAnalyzer?.("js_protocol")}
+              >
+                + Add JS Protocol
+              </button>
+            </div>
+          </div>
         )}
       </section>
     </>

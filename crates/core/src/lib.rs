@@ -1,17 +1,35 @@
+pub mod bitplane;
 pub mod capture;
+pub mod compactor;
 pub mod error;
 pub mod io;
+pub mod memory;
 pub mod pyramid;
+pub mod spool;
 pub mod types;
 
-pub use capture::CaptureStore;
+pub use bitplane::{BitChunk, BitPlane, ResolvedChunk, BITPLANE_CHUNK_WORDS};
+pub use capture::{CaptureStorageStats, CaptureStore};
+pub use compactor::{CaptureCompactor, CompactorConfig, DEFAULT_SPOOL_TRIGGER_CAP_BYTES};
 pub use error::{CoreError, Result};
 pub use io::{
     export_csv, export_vcd, format_sr_samplerate, load_sr, load_sr_bytes_with_session,
     load_sr_bytes_with_session_progress, load_sr_with_session, load_sr_with_session_progress,
     parse_sr_samplerate, save_sr, save_sr_with_session, SrLoadProgress,
 };
-pub use pyramid::{pack_bins, ChannelPyramid, SummaryBin, PYRAMID_FANOUT};
+pub use memory::{
+    disk_available_bytes, host_memory_info, recommended_capture_budget_bytes,
+    recommended_disk_spool_budget_bytes, CaptureMemoryGuard, HostMemoryInfo,
+    MIN_DISK_FREE_HEADROOM_BYTES,
+};
+pub use pyramid::{
+    pack_bins, summarize_const_chunk, summarize_sealed_chunk, ChannelPyramid, ChunkL0Summary,
+    ChunkPyramidL0, SummaryBin, L0_BINS_PER_CHUNK, PYRAMID_FANOUT,
+};
+pub use spool::{
+    cleanup_stale_spool_files, compress_words_lz4, decompress_words_lz4, default_spool_dir,
+    ChunkReadCache, ChunkSpool, DEFAULT_CHUNK_CACHE_SLOTS,
+};
 pub use types::{
     ChannelActivityBounds, ChannelInfo, ChannelStats, DecodedFrame, Edge, FrameSeverity,
     GlitchMode, GlitchPulse, PulseMeasurement, TriggerCondition, TriggerSpec, TriggerStage,
@@ -556,6 +574,113 @@ mod tests {
                 (stats.initial_level, stats.final_level, stats.edge_count)
             );
         }
+    }
+
+    #[test]
+    fn bitplane_chunk_boundary_supports_pyramids_edges_and_planar_and_interleaved_ingest() {
+        let chunk_samples = (BITPLANE_CHUNK_WORDS as u64) * 64; // 8,388,608
+        let total = chunk_samples + 4096;
+
+        // 1. Planar ingest crossing the 1 MiB chunk boundary with an exact transition at chunk_samples - 1 -> chunk_samples.
+        let mut store = CaptureStore::with_default_channels(1_000_000, 2).unwrap();
+        let total_words = (total as usize) / 64;
+        for w in 0..total_words {
+            let in_second_chunk = (w as u64) >= (BITPLANE_CHUNK_WORDS as u64);
+            let ch0 = if in_second_chunk { u64::MAX } else { 0 };
+            let ch1 = if w == BITPLANE_CHUNK_WORDS - 1 {
+                1u64 << 63
+            } else {
+                0
+            };
+            store.push_planar_block(&[ch0, ch1], 64).unwrap();
+        }
+        assert_eq!(store.sample_count(), total);
+        assert_eq!(store.channel_chunks(0).unwrap().len(), 2);
+        assert_eq!(store.sample_at(0, chunk_samples - 1).unwrap(), 0);
+        assert_eq!(store.sample_at(0, chunk_samples).unwrap(), 1);
+        assert_eq!(store.sample_at(1, chunk_samples - 1).unwrap(), 1);
+        assert_eq!(store.sample_at(1, chunk_samples).unwrap(), 0);
+
+        // Check unindexed edge queries across chunk boundary.
+        assert_eq!(
+            store.find_next_edge(0, chunk_samples - 128).unwrap(),
+            Some(Edge {
+                sample: chunk_samples,
+                level: 1
+            })
+        );
+        assert_eq!(
+            store.find_prev_edge(0, chunk_samples + 128).unwrap(),
+            Some(Edge {
+                sample: chunk_samples,
+                level: 1
+            })
+        );
+        let boundary_edges = store
+            .edges_in_range(1, chunk_samples - 16, chunk_samples + 16, None)
+            .unwrap();
+        assert_eq!(
+            boundary_edges,
+            vec![
+                Edge {
+                    sample: chunk_samples - 1,
+                    level: 1
+                },
+                Edge {
+                    sample: chunk_samples,
+                    level: 0
+                },
+            ]
+        );
+        let (_, _, raw_edges_ch0) = store.quick_channel_summary(0).unwrap();
+        assert_eq!(raw_edges_ch0, 1);
+        let (_, _, raw_edges_ch1) = store.quick_channel_summary(1).unwrap();
+        assert_eq!(raw_edges_ch1, 2);
+
+        // Build pyramids and verify indexed queries match across chunk boundary.
+        store.build_pyramids();
+        assert_eq!(store.quick_channel_summary(0).unwrap(), (0, 1, 1));
+        assert_eq!(store.quick_channel_summary(1).unwrap(), (0, 0, 2));
+        assert_eq!(
+            store.find_next_edge(0, 1).unwrap(),
+            Some(Edge {
+                sample: chunk_samples,
+                level: 1
+            })
+        );
+        assert_eq!(
+            store.find_prev_edge(0, total - 1).unwrap(),
+            Some(Edge {
+                sample: chunk_samples,
+                level: 1
+            })
+        );
+        let bins = store
+            .query_bins(1, chunk_samples - 1024, chunk_samples + 1024, 2)
+            .unwrap();
+        assert_eq!(bins.len(), 2);
+        assert_eq!(bins[0].max, 1);
+        assert_eq!(bins[1].max, 0);
+
+        // 2. Interleaved ingest crossing chunk boundary.
+        let mut il = CaptureStore::with_default_channels(1_000_000, 8).unwrap();
+        let zero_block = vec![0u8; 65_536];
+        let mut written = 0u64;
+        while written + 65_536 <= chunk_samples {
+            il.try_push_interleaved_bytes(&zero_block, 1).unwrap();
+            written += 65_536;
+        }
+        let rem = (chunk_samples - written) as usize;
+        if rem > 0 {
+            il.try_push_interleaved_bytes(&vec![0u8; rem], 1).unwrap();
+        }
+        let ones = vec![0x01u8; 128];
+        il.try_push_interleaved_bytes(&ones, 1).unwrap();
+        assert_eq!(il.sample_count(), chunk_samples + 128);
+        assert_eq!(il.channel_chunks(0).unwrap().len(), 2);
+        assert_eq!(il.sample_at(0, chunk_samples - 1).unwrap(), 0);
+        assert_eq!(il.sample_at(0, chunk_samples).unwrap(), 1);
+        assert_eq!(il.quick_channel_summary(0).unwrap(), (0, 1, 1));
     }
 }
 

@@ -129,7 +129,12 @@ pub fn encode_sample_rate(sample_rate_hz: u64, wide_16ch: bool) -> Result<CmdSta
 #[derive(Debug, Clone)]
 pub struct Fx2CapturePlan {
     pub sample_rate: u64,
-    pub sample_count: u64,
+    pub sample_count: Option<u64>,
+    pub continuous: bool,
+    pub memory_limit_bytes: Option<u64>,
+    pub compress_stream: bool,
+    pub allow_disk_spool: bool,
+    pub disk_spool_limit_bytes: Option<u64>,
     pub num_channels: usize,
     pub wide_16ch: bool,
     pub start_cmd: CmdStartAcquisition,
@@ -152,7 +157,7 @@ impl Fx2CapturePlan {
                 "fx2lafw devices do not support hardware RLE compression".into(),
             ));
         }
-        if config.sample_count == 0 {
+        if !config.continuous && config.sample_count == 0 {
             return Err(DriverError::InvalidConfig(
                 "sample_count must be greater than 0".into(),
             ));
@@ -216,15 +221,15 @@ impl Fx2CapturePlan {
         // buffer at 24 MHz), and smaller packets for short/slow captures so they finish promptly.
         let bytes_per_sample = if wide_16ch { 2usize } else { 1usize };
         let bytes_per_sec = (config.sample_rate as usize).saturating_mul(bytes_per_sample);
-        let total_bytes = (config.sample_count as usize).saturating_mul(bytes_per_sample);
+        let total_bytes_u64 = config.sample_count.saturating_mul(bytes_per_sample as u64);
         let has_trigger = config
             .trigger
             .as_ref()
             .is_some_and(|t| !t.stages.is_empty());
 
         let target_chunk = (bytes_per_sec / 50).clamp(512, 262_144);
-        let capped_chunk = if !has_trigger && total_bytes < target_chunk {
-            total_bytes.max(512)
+        let capped_chunk = if !config.continuous && !has_trigger && total_bytes_u64 < target_chunk as u64 {
+            (total_bytes_u64 as usize).max(512)
         } else {
             target_chunk
         };
@@ -256,7 +261,16 @@ impl Fx2CapturePlan {
 
         Ok(Self {
             sample_rate: config.sample_rate,
-            sample_count: config.sample_count,
+            sample_count: if config.continuous {
+                None
+            } else {
+                Some(config.sample_count)
+            },
+            continuous: config.continuous,
+            memory_limit_bytes: config.memory_limit_bytes,
+            compress_stream: config.compress_stream,
+            allow_disk_spool: config.allow_disk_spool,
+            disk_spool_limit_bytes: config.disk_spool_limit_bytes,
             num_channels: requested_max_ch,
             wide_16ch,
             start_cmd,
@@ -268,6 +282,10 @@ impl Fx2CapturePlan {
         })
     }
 
+    pub fn is_continuous(&self) -> bool {
+        self.continuous
+    }
+
     pub fn bytes_per_sample(&self) -> usize {
         if self.wide_16ch {
             2
@@ -276,8 +294,9 @@ impl Fx2CapturePlan {
         }
     }
 
-    pub fn total_bytes_needed(&self) -> usize {
-        (self.sample_count as usize).saturating_mul(self.bytes_per_sample())
+    pub fn total_bytes_needed(&self) -> Option<u64> {
+        self.sample_count
+            .map(|n| n.saturating_mul(self.bytes_per_sample() as u64))
     }
 }
 
@@ -387,14 +406,14 @@ pub fn parse_intel_hex(text: &str) -> Result<Vec<HexSegment>> {
 /// the core crate's constant-run + SWAR 8×8 bit-matrix transpose fast path.
 pub struct Fx2SampleUnpacker {
     unit_bytes: usize,
-    target_samples: u64,
+    target_samples: Option<u64>,
     emitted_samples: u64,
     /// Pending single byte if a 16-bit sample was split across USB packet boundaries.
     odd_byte: Option<u8>,
 }
 
 impl Fx2SampleUnpacker {
-    pub fn new(_num_channels: usize, wide_16ch: bool, target_samples: u64) -> Self {
+    pub fn new(_num_channels: usize, wide_16ch: bool, target_samples: Option<u64>) -> Self {
         Self {
             unit_bytes: if wide_16ch { 2 } else { 1 },
             target_samples,
@@ -408,7 +427,8 @@ impl Fx2SampleUnpacker {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.emitted_samples >= self.target_samples
+        self.target_samples
+            .is_some_and(|t| self.emitted_samples >= t)
     }
 
     /// Push raw bytes from a Bulk IN transfer into `store`.
@@ -416,11 +436,14 @@ impl Fx2SampleUnpacker {
         if self.is_complete() || bytes.is_empty() {
             return Ok(());
         }
-        let remain_samples = (self.target_samples - self.emitted_samples) as usize;
+        let remain_samples = match self.target_samples {
+            Some(t) => t.saturating_sub(self.emitted_samples).min(usize::MAX as u64) as usize,
+            None => usize::MAX,
+        };
 
         if self.unit_bytes == 1 {
             let take = bytes.len().min(remain_samples);
-            store.push_interleaved_bytes(&bytes[..take], 1);
+            store.try_push_interleaved_bytes(&bytes[..take], 1)?;
             self.emitted_samples += take as u64;
             return Ok(());
         }
@@ -430,9 +453,9 @@ impl Fx2SampleUnpacker {
         let mut rem = remain_samples;
         if let Some(lo) = self.odd_byte.take() {
             let pair = [lo, slice[0]];
-            store.push_interleaved_bytes(&pair, 2);
+            store.try_push_interleaved_bytes(&pair, 2)?;
             self.emitted_samples += 1;
-            rem -= 1;
+            rem = rem.saturating_sub(1);
             slice = &slice[1..];
             if rem == 0 || slice.is_empty() {
                 return Ok(());
@@ -441,9 +464,9 @@ impl Fx2SampleUnpacker {
 
         let complete_samples = (slice.len() / 2).min(rem);
         if complete_samples > 0 {
-            store.push_interleaved_bytes(&slice[..complete_samples * 2], 2);
+            store.try_push_interleaved_bytes(&slice[..complete_samples * 2], 2)?;
             self.emitted_samples += complete_samples as u64;
-            rem -= complete_samples;
+            rem = rem.saturating_sub(complete_samples);
         }
         if rem > 0 && slice.len() % 2 == 1 {
             self.odd_byte = Some(slice[slice.len() - 1]);
@@ -487,7 +510,12 @@ pub struct Fx2SoftTrigger {
 }
 
 impl Fx2SoftTrigger {
-    pub fn new(spec: &TriggerSpec, wide_16ch: bool, target_samples: u64) -> Self {
+    pub fn new(
+        spec: &TriggerSpec,
+        wide_16ch: bool,
+        target_samples: Option<u64>,
+        sample_rate: u64,
+    ) -> Self {
         let unit_bytes = if wide_16ch { 2 } else { 1 };
         let stages: Vec<CompiledTriggerStage> = spec
             .stages
@@ -536,9 +564,19 @@ impl Fx2SoftTrigger {
             .collect();
 
         let ratio = spec.pre_trigger_ratio.clamp(0.0, 0.9) as f64;
-        let pre_samples = ((target_samples as f64 * ratio).round() as usize)
-            .min(target_samples as usize)
-            .min(MAX_SOFT_PRE_TRIGGER_SAMPLES);
+        let pre_samples = match target_samples {
+            Some(t) => ((t as f64 * ratio).round() as usize)
+                .min(t.min(usize::MAX as u64) as usize)
+                .min(MAX_SOFT_PRE_TRIGGER_SAMPLES),
+            None => {
+                if ratio <= 0.0 {
+                    0
+                } else {
+                    ((sample_rate as f64 * ratio).round() as usize)
+                        .clamp(1024, MAX_SOFT_PRE_TRIGGER_SAMPLES)
+                }
+            }
+        };
         let pre_cap_bytes = pre_samples * unit_bytes;
         let triggered = stages.is_empty();
 

@@ -34,7 +34,7 @@ Used on desktop workstations (Windows, macOS, Linux) alongside oscilloscopes, so
 
 ## Capabilities and Constraints
 
-- **Implemented backend crates:** `bus-badger-core` (planar bit-packed storage, summary pyramids, `.sr` load/save, VCD/CSV export), `bus-badger-driver-api`, `bus-badger-drivers` (`demo` + pure-Rust `nusb` `dslogic` for all 6 U2Basic/Plus PIDs), `bus-badger-decoders` (UART, SPI, I2C), `bus-badger-script-runtime` (JS raw decoders + stacked HLAs with `ctx.log` capture), `bus-badger-mcp`, `bus-badger-cli`.
+- **Implemented backend crates:** `bus-badger-core` (planar bit-packed storage, summary pyramids, `.sr` load/save, VCD/CSV export), `bus-badger-driver-api`, `bus-badger-drivers` (`demo`, pure-Rust `nusb` `dslogic` for all 6 U2Basic/Plus PIDs, and `fx2lafw`), `bus-badger-decoders` (Tier-1 Rust: UART, SPI, I2C, CAN, 1-Wire), `bus-badger-script-runtime` (JS raw decoders + stacked HLAs with `ctx.log` capture), `bus-badger-mcp` (17 deterministic tools, plus resources and prompts), `bus-badger-cli`.
 - **Performance constraint:** Waveform viewport must stay responsive at 60+ fps across millions of samples using `query_bins` / `pack_bins` (4-byte packed summary bins) without passing raw sample arrays over IPC.
 - **Open UI decisions:** Visual direction, light vs dark vs dual theme default, panel layout (right inspector vs bottom protocol/script drawer), and channel density.
 

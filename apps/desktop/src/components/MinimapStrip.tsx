@@ -13,6 +13,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import type { CaptureTab, GlitchRule, ThemeMode } from "../types/studio";
+import { resolveSignalColorForTheme } from "../utils/themeColors";
 
 interface MinimapStripProps {
   tab: CaptureTab;
@@ -65,6 +66,23 @@ export function MinimapStrip({
   const bgColorsRef = useRef({ accent: "#14b8a6", textMuted: "#64748b" });
   const [minimapSize, setMinimapSize] = useState<{ w: number; h: number }>({ w: 300, h: 36 });
   const draggingRef = useRef(false);
+  const panToClientXRef = useRef<(clientX: number) => void>(() => {});
+
+  // Track active minimap drags on window so leaving the strip mid-drag doesn't abort the scrub.
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (draggingRef.current) panToClientXRef.current(e.clientX);
+    };
+    const onUp = () => {
+      draggingRef.current = false;
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, []);
 
   const visibleCount = tab.channels.filter((c) => c.visible).length;
 
@@ -76,8 +94,18 @@ export function MinimapStrip({
         setGlitchOpen(false);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setVisOpen(false);
+        setGlitchOpen(false);
+      }
+    };
     window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [visOpen, glitchOpen]);
 
   // Track minimap container dimensions via ResizeObserver
@@ -135,7 +163,7 @@ export function MinimapStrip({
     const bandH = Math.max(1.5, (h - 10) / Math.max(1, activeChs.length));
     activeChs.forEach((ch, idx) => {
       const y = 5 + idx * bandH;
-      ctx.fillStyle = ch.color;
+      ctx.fillStyle = resolveSignalColorForTheme(ch.color, theme);
       ctx.globalAlpha = 0.22;
       ctx.fillRect(0, y, w, Math.max(1, bandH - 1));
     });
@@ -329,6 +357,7 @@ export function MinimapStrip({
     }
     onViewportChange(Math.max(0, start), Math.min(tab.recordedSampleCount, end), false);
   };
+  panToClientXRef.current = panToClientX;
 
   return (
     <div className="minimap-strip" ref={stripRef}>
@@ -435,9 +464,6 @@ export function MinimapStrip({
           if (draggingRef.current) panToClientX(e.clientX);
         }}
         onMouseUp={() => {
-          draggingRef.current = false;
-        }}
-        onMouseLeave={() => {
           draggingRef.current = false;
         }}
         title="Overview minimap — click or drag to scrub capture viewport"
@@ -560,6 +586,7 @@ export function MinimapStrip({
           className="btn-chip mono"
           style={{ height: 22, padding: "0 6px", fontSize: 11 }}
           onClick={onJumpToTrigger}
+          aria-label="Jump to trigger T"
           title="Center viewport on Trigger T (Shortcut: T)"
         >
           T

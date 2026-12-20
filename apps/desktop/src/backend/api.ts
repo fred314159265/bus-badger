@@ -37,7 +37,10 @@ export interface CaptureSummaryResult {
   sampleRate: number;
   sampleCount: number;
   triggerSample: number;
+  stopReason?: string | null;
   memoryBytes: number;
+  diskBytes?: number;
+  compressionRatio?: number;
   channels: {
     index: number;
     name: string;
@@ -46,6 +49,41 @@ export interface CaptureSummaryResult {
     edgeCount: number;
     stuckLevel: 0 | 1 | null;
   }[];
+}
+
+export interface HostMemoryInfo {
+  totalBytes: number;
+  availableBytes: number;
+  recommendedBudgetBytes: number;
+  availableDiskBytes: number;
+  recommendedDiskBudgetBytes: number;
+}
+
+export async function getHostMemoryInfo(): Promise<HostMemoryInfo> {
+  if (isTauriRuntime()) {
+    const raw = await invoke<{
+      total_bytes: number;
+      available_bytes: number;
+      recommended_budget_bytes: number;
+      available_disk_bytes?: number;
+      recommended_disk_budget_bytes?: number;
+    }>("get_host_memory_info");
+    return {
+      totalBytes: raw.total_bytes,
+      availableBytes: raw.available_bytes,
+      recommendedBudgetBytes: raw.recommended_budget_bytes,
+      availableDiskBytes: raw.available_disk_bytes ?? 0,
+      recommendedDiskBudgetBytes: raw.recommended_disk_budget_bytes ?? 0,
+    };
+  }
+  const gib = 1024 * 1024 * 1024;
+  return {
+    totalBytes: 4 * gib,
+    availableBytes: 2 * gib,
+    recommendedBudgetBytes: 2 * gib,
+    availableDiskBytes: 20 * gib,
+    recommendedDiskBudgetBytes: 18 * gib,
+  };
 }
 
 function unpackBins(bytes: Uint8Array): PackedBin[] {
@@ -83,6 +121,8 @@ export interface BackendDeviceInfo {
       max_sample_rate: number;
       supported_rates: number[];
       hardware_memory_bits?: number | null;
+      supports_continuous?: boolean;
+      max_samples?: number | null;
     }[];
     voltage_threshold?: {
       min_volts: number;
@@ -160,6 +200,10 @@ export async function runBackendCapture(params: {
   sampleRate: number;
   sampleCount: number;
   mode?: "stream" | "buffer";
+  continuous?: boolean;
+  memoryLimitBytes?: number;
+  allowDiskSpool?: boolean;
+  diskSpoolLimitBytes?: number;
   rleEnabled?: boolean;
   voltageThresholdV?: number;
   enabledChannels?: number[];
@@ -171,7 +215,10 @@ export async function runBackendCapture(params: {
       sample_rate: number;
       sample_count: number;
       trigger_sample: number | null;
+      stop_reason: string | null;
       memory_bytes: number;
+      disk_bytes?: number;
+      compression_ratio?: number;
       channels: {
         index: number;
         name: string;
@@ -187,6 +234,10 @@ export async function runBackendCapture(params: {
         sample_rate: params.sampleRate,
         sample_count: params.sampleCount,
         mode: params.mode ?? "stream",
+        continuous: params.continuous ?? false,
+        memory_limit_bytes: params.memoryLimitBytes ?? null,
+        allow_disk_spool: params.allowDiskSpool ?? null,
+        disk_spool_limit_bytes: params.diskSpoolLimitBytes ?? null,
         rle_enabled: params.rleEnabled ?? false,
         voltage_threshold_v: params.voltageThresholdV ?? null,
         enabled_channels: params.enabledChannels ?? [],
@@ -198,7 +249,10 @@ export async function runBackendCapture(params: {
       sampleRate: info.sample_rate,
       sampleCount: info.sample_count,
       triggerSample: info.trigger_sample ?? Math.floor(info.sample_count * 0.1),
+      stopReason: info.stop_reason ?? null,
       memoryBytes: info.memory_bytes,
+      diskBytes: info.disk_bytes ?? 0,
+      compressionRatio: info.compression_ratio ?? 1.0,
       channels: info.channels.map((c) => ({
         index: c.index,
         name: c.name,
@@ -252,6 +306,8 @@ export async function loadSrFile(
     sample_count: number;
     trigger_sample: number | null;
     memory_bytes: number;
+    disk_bytes?: number;
+    compression_ratio?: number;
     session_json: string | null;
     channels: {
       index: number;
@@ -268,6 +324,8 @@ export async function loadSrFile(
     sampleCount: info.sample_count,
     triggerSample: info.trigger_sample ?? 0,
     memoryBytes: info.memory_bytes,
+    diskBytes: info.disk_bytes ?? 0,
+    compressionRatio: info.compression_ratio ?? 1.0,
     sessionJson: info.session_json,
     channels: info.channels.map((c) => ({
       index: c.index,
@@ -332,6 +390,8 @@ export async function loadSrBytes(
       sample_count: number;
       trigger_sample: number | null;
       memory_bytes: number;
+      disk_bytes?: number;
+      compression_ratio?: number;
       session_json: string | null;
       channels: {
         index: number;
@@ -348,6 +408,8 @@ export async function loadSrBytes(
       sampleCount: info.sample_count,
       triggerSample: info.trigger_sample ?? 0,
       memoryBytes: info.memory_bytes,
+      diskBytes: info.disk_bytes ?? 0,
+      compressionRatio: info.compression_ratio ?? 1.0,
       sessionJson: info.session_json,
       channels: info.channels.map((c) => ({
         index: c.index,
@@ -886,6 +948,7 @@ interface RawMcpActivityEvent {
   elapsed_ms: number;
   status: string;
   jump_sample?: number | null;
+  script_id?: string | null;
 }
 
 function mapRawMcpActivity(ev: RawMcpActivityEvent): McpActivityEntry {
@@ -897,6 +960,7 @@ function mapRawMcpActivity(ev: RawMcpActivityEvent): McpActivityEntry {
     elapsedMs: Number(ev.elapsed_ms.toFixed(2)),
     status: ev.status === "error" ? "error" : "ok",
     jumpSample: ev.jump_sample ?? undefined,
+    scriptId: ev.script_id ?? undefined,
   };
 }
 
@@ -904,6 +968,25 @@ export async function getRecentMcpActivity(limit = 50): Promise<McpActivityEntry
   if (!isTauriRuntime()) return [];
   const raw = await invoke<RawMcpActivityEvent[]>("get_recent_mcp_activity", { limit });
   return raw.map(mapRawMcpActivity);
+}
+
+export function isMcpBridgeAvailable(): boolean {
+  return isTauriRuntime();
+}
+
+export async function getMcpAllowLiveCapture(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("get_mcp_allow_live_capture");
+}
+
+export async function setMcpAllowLiveCapture(allow: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return allow;
+  return invoke<boolean>("set_mcp_allow_live_capture", { allow });
+}
+
+export async function triggerTestMcpActivity(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("record_test_mcp_activity");
 }
 
 export async function onMcpActivity(
@@ -932,6 +1015,11 @@ export interface CaptureProgressEvent {
   samplesCaptured: number;
   targetSamples: number;
   percent: number;
+  continuous: boolean;
+  memoryBytes: number;
+  memoryLimitBytes: number;
+  diskBytes: number;
+  compressionRatio: number;
 }
 
 export async function stopCapture(sessionId: string): Promise<boolean> {
@@ -952,6 +1040,11 @@ export async function onCaptureProgress(
     samples_captured: number;
     target_samples: number;
     percent: number;
+    continuous?: boolean;
+    memory_bytes?: number;
+    memory_limit_bytes?: number;
+    disk_bytes?: number;
+    compression_ratio?: number;
   }>("capture-progress", (ev) => {
     handler({
       sessionId: ev.payload.session_id,
@@ -960,6 +1053,11 @@ export async function onCaptureProgress(
       samplesCaptured: ev.payload.samples_captured,
       targetSamples: ev.payload.target_samples,
       percent: ev.payload.percent,
+      continuous: Boolean(ev.payload.continuous),
+      memoryBytes: ev.payload.memory_bytes ?? 0,
+      memoryLimitBytes: ev.payload.memory_limit_bytes ?? 0,
+      diskBytes: ev.payload.disk_bytes ?? 0,
+      compressionRatio: ev.payload.compression_ratio ?? 1.0,
     });
   });
   return unlisten;
