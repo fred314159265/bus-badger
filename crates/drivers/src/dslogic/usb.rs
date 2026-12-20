@@ -660,11 +660,10 @@ impl<T: DslTransport> DsLogicController<T> {
         };
         let emit_progress = |phase: &str, samples_captured: u64, target_samples: u64| {
             if let Some(cb) = &on_progress {
-                let pct = if target_samples > 0 {
-                    ((samples_captured.min(target_samples) * 100) / target_samples).min(100) as u8
-                } else {
-                    0
-                };
+                let pct = (samples_captured.min(target_samples) * 100)
+                    .checked_div(target_samples)
+                    .map(|v| v.min(100) as u8)
+                    .unwrap_or(0);
                 cb(CaptureProgress {
                     phase: phase.to_string(),
                     sample_rate: plan.sample_rate,

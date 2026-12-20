@@ -509,11 +509,10 @@ impl<T: Fx2Transport> Fx2Controller<T> {
         };
         let emit_progress = |phase: &str, samples_captured: u64, target_samples: u64| {
             if let Some(cb) = &on_progress {
-                let pct = if target_samples > 0 {
-                    ((samples_captured.min(target_samples) * 100) / target_samples).min(100) as u8
-                } else {
-                    0
-                };
+                let pct = (samples_captured.min(target_samples) * 100)
+                    .checked_div(target_samples)
+                    .map(|v| v.min(100) as u8)
+                    .unwrap_or(0);
                 cb(CaptureProgress {
                     phase: phase.to_string(),
                     sample_rate: plan.sample_rate,
@@ -736,8 +735,8 @@ impl<T: Fx2Transport> Fx2Controller<T> {
         // (e.g. 20-100 kHz), waiting `~2.5 KiB / bytes_per_sec` (capped at 140 ms) guarantees
         // GPIF reaches STOPPED before the next capture sends CMD_START.
         let bytes_per_sec = plan.sample_rate.saturating_mul(plan.bytes_per_sample() as u64);
-        if bytes_per_sec > 0 {
-            let halt_ms = (2_560_000 / bytes_per_sec).clamp(2, 140);
+        if let Some(raw_ms) = 2_560_000u64.checked_div(bytes_per_sec) {
+            let halt_ms = raw_ms.clamp(2, 140);
             self.transport.sleep(Duration::from_millis(halt_ms)).await;
         }
     }
