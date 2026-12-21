@@ -1345,12 +1345,12 @@ export async function previewTelemetrySample(): Promise<string> {
       event_id: "00000000000000000000000000000000",
       platform: "rust",
       level: "error",
-      release: "bus-badger@0.5.0",
+      release: "bus-badger@0.5.1",
       environment: "production",
       tags: {
         os: "windows",
         arch: "x86_64",
-        version: "0.5.0",
+        version: "0.5.1",
       },
       exception: {
         values: [
@@ -1433,7 +1433,7 @@ export async function getSanitizedDoctorSummary(): Promise<Record<string, unknow
     ok: true,
     os: "browser",
     arch: "web",
-    version: "0.5.0",
+    version: "0.5.1",
     detected_devices: [],
     native_decoders: ["uart", "spi", "i2c", "can", "onewire"],
     usb_hint: "Browser preview mode — USB hardware requires the desktop app.",
