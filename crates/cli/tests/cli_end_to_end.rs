@@ -153,3 +153,354 @@ fn cli_end_to_end_doctor_devices_capture_info_glitches_and_decoders() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+fn assert_no_raw_serial_values(value: &Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, v) in map {
+                if key == "serial" || key == "serial_number" {
+                    assert_eq!(v, &Value::Null, "raw serial value leaked at key {key}");
+                }
+                assert_no_raw_serial_values(v);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                assert_no_raw_serial_values(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn zip_u16(bytes: &[u8], offset: usize) -> usize {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as usize
+}
+
+fn zip_u32(bytes: &[u8], offset: usize) -> usize {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ]) as usize
+}
+
+/// Minimal DEFLATE (RFC 1951) decoder sufficient for the small ZIP entries the
+/// CLI writes; the integration test cannot depend on the `zip` crate directly.
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl BitReader<'_> {
+    fn read_bit(&mut self) -> u32 {
+        let byte = self.data[self.bit_pos / 8];
+        let bit = u32::from((byte >> (self.bit_pos % 8)) & 1);
+        self.bit_pos += 1;
+        bit
+    }
+
+    fn read_bits(&mut self, count: u32) -> u32 {
+        let mut value = 0u32;
+        for i in 0..count {
+            value |= self.read_bit() << i;
+        }
+        value
+    }
+
+    fn align_to_byte(&mut self) {
+        self.bit_pos = self.bit_pos.div_ceil(8) * 8;
+    }
+}
+
+struct Huffman {
+    codes: std::collections::HashMap<(u8, u32), u16>,
+}
+
+impl Huffman {
+    fn build(lengths: &[u8]) -> Self {
+        let max_bits = lengths.iter().copied().max().unwrap_or(0) as usize;
+        let mut counts = vec![0u32; max_bits + 1];
+        for &len in lengths {
+            if len > 0 {
+                counts[len as usize] += 1;
+            }
+        }
+        let mut next_code = vec![0u32; max_bits + 1];
+        let mut code = 0u32;
+        for bits in 1..=max_bits {
+            code = (code + counts[bits - 1]) << 1;
+            next_code[bits] = code;
+        }
+        let mut codes = std::collections::HashMap::new();
+        for (symbol, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let c = next_code[len as usize];
+                next_code[len as usize] += 1;
+                codes.insert((len, c), symbol as u16);
+            }
+        }
+        Self { codes }
+    }
+
+    fn decode(&self, reader: &mut BitReader<'_>) -> u16 {
+        let mut code = 0u32;
+        let mut len = 0u8;
+        loop {
+            code = (code << 1) | reader.read_bit();
+            len += 1;
+            if let Some(&symbol) = self.codes.get(&(len, code)) {
+                return symbol;
+            }
+            assert!(len <= 15, "invalid Huffman code");
+        }
+    }
+}
+
+fn inflate(data: &[u8]) -> Vec<u8> {
+    const LENGTH_BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LENGTH_EXTRA: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+
+    let mut reader = BitReader { data, bit_pos: 0 };
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let bfinal = reader.read_bits(1);
+        let btype = reader.read_bits(2);
+        match btype {
+            0 => {
+                reader.align_to_byte();
+                let byte_pos = reader.bit_pos / 8;
+                let len = zip_u16(data, byte_pos);
+                let start = byte_pos + 4;
+                out.extend_from_slice(&data[start..start + len]);
+                reader.bit_pos = (start + len) * 8;
+            }
+            1 | 2 => {
+                let (lit_lengths, dist_lengths) = if btype == 1 {
+                    let mut lit = vec![0u8; 288];
+                    for (i, len) in lit.iter_mut().enumerate() {
+                        *len = match i {
+                            0..=143 => 8,
+                            144..=255 => 9,
+                            256..=279 => 7,
+                            _ => 8,
+                        };
+                    }
+                    (lit, vec![5u8; 32])
+                } else {
+                    let hlit = reader.read_bits(5) as usize + 257;
+                    let hdist = reader.read_bits(5) as usize + 1;
+                    let hclen = reader.read_bits(4) as usize + 4;
+                    const ORDER: [usize; 19] = [
+                        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                    ];
+                    let mut cl_lengths = vec![0u8; 19];
+                    for &idx in ORDER.iter().take(hclen) {
+                        cl_lengths[idx] = reader.read_bits(3) as u8;
+                    }
+                    let cl_huffman = Huffman::build(&cl_lengths);
+                    let total = hlit + hdist;
+                    let mut lengths = vec![0u8; total];
+                    let mut i = 0usize;
+                    while i < total {
+                        match cl_huffman.decode(&mut reader) {
+                            sym @ 0..=15 => {
+                                lengths[i] = sym as u8;
+                                i += 1;
+                            }
+                            16 => {
+                                let prev = lengths[i - 1];
+                                let repeat = 3 + reader.read_bits(2) as usize;
+                                for _ in 0..repeat {
+                                    lengths[i] = prev;
+                                    i += 1;
+                                }
+                            }
+                            17 => {
+                                let repeat = 3 + reader.read_bits(3) as usize;
+                                i += repeat;
+                            }
+                            18 => {
+                                let repeat = 11 + reader.read_bits(7) as usize;
+                                i += repeat;
+                            }
+                            sym => panic!("invalid code-length symbol {sym}"),
+                        }
+                    }
+                    let dist = lengths.split_off(hlit);
+                    (lengths, dist)
+                };
+                let lit_huffman = Huffman::build(&lit_lengths);
+                let dist_huffman = Huffman::build(&dist_lengths);
+                loop {
+                    match lit_huffman.decode(&mut reader) {
+                        sym @ 0..=255 => out.push(sym as u8),
+                        256 => break,
+                        sym @ 257..=285 => {
+                            let idx = (sym - 257) as usize;
+                            let length =
+                                LENGTH_BASE[idx] + reader.read_bits(LENGTH_EXTRA[idx]) as usize;
+                            let dist_symbol = dist_huffman.decode(&mut reader) as usize;
+                            assert!(dist_symbol < 30, "invalid distance symbol {dist_symbol}");
+                            let distance = DIST_BASE[dist_symbol]
+                                + reader.read_bits(DIST_EXTRA[dist_symbol]) as usize;
+                            assert!(distance <= out.len(), "distance beyond output");
+                            for _ in 0..length {
+                                let byte = out[out.len() - distance];
+                                out.push(byte);
+                            }
+                        }
+                        sym => panic!("invalid literal/length symbol {sym}"),
+                    }
+                }
+            }
+            other => panic!("invalid DEFLATE block type {other}"),
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+    out
+}
+
+fn zip_entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let eocd = bytes
+        .windows(4)
+        .rposition(|w| w == [0x50, 0x4b, 0x05, 0x06])
+        .expect("missing ZIP end-of-central-directory record");
+    let total = zip_u16(bytes, eocd + 10);
+    let mut pos = zip_u32(bytes, eocd + 16);
+    let mut entries = Vec::new();
+    for _ in 0..total {
+        assert_eq!(
+            zip_u32(bytes, pos),
+            0x0201_4b50,
+            "bad central directory signature"
+        );
+        let method = zip_u16(bytes, pos + 10);
+        let compressed_size = zip_u32(bytes, pos + 20);
+        let name_len = zip_u16(bytes, pos + 28);
+        let extra_len = zip_u16(bytes, pos + 30);
+        let comment_len = zip_u16(bytes, pos + 32);
+        let local_offset = zip_u32(bytes, pos + 42);
+        let name = String::from_utf8_lossy(&bytes[pos + 46..pos + 46 + name_len]).into_owned();
+        assert_eq!(
+            zip_u32(bytes, local_offset),
+            0x0403_4b50,
+            "bad local file header signature for {name}"
+        );
+        let local_name_len = zip_u16(bytes, local_offset + 26);
+        let local_extra_len = zip_u16(bytes, local_offset + 28);
+        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        let compressed = &bytes[data_start..data_start + compressed_size];
+        let data = match method {
+            0 => compressed.to_vec(),
+            8 => inflate(compressed),
+            other => panic!("unsupported ZIP compression method {other}"),
+        };
+        entries.push((name, data));
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    entries
+}
+
+#[test]
+fn cli_doctor_bundle_writes_valid_zip() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("bus_badger_cli_bundle_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let bundle_path = tmp_dir.join("diagnostics.zip");
+    let bundle_str = bundle_path.to_string_lossy().to_string();
+
+    // `--include-capture` without `--bundle` is rejected with a clear error.
+    let rejected = Command::new(cli_bin())
+        .args(["doctor", "--include-capture", "capture.sr"])
+        .output()
+        .expect("failed to execute bus-badger-cli");
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("--include-capture requires --bundle"),
+        "stderr: {}",
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+
+    let out = Command::new(cli_bin())
+        .args(["doctor", "--bundle", &bundle_str, "--json"])
+        .output()
+        .expect("failed to execute bus-badger-cli");
+    assert!(
+        out.status.success(),
+        "doctor --bundle failed (status={:?}):\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).expect("bundle result must be JSON");
+    assert!(result["size_bytes"].as_u64().unwrap() > 0);
+    let result_entries: Vec<&str> = result["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(result_entries.contains(&"doctor.json"));
+    assert!(result_entries.contains(&"manifest.json"));
+
+    let bytes = std::fs::read(&bundle_path).unwrap();
+    assert_eq!(&bytes[..4], b"PK\x03\x04");
+    assert_eq!(bytes.len() as u64, result["size_bytes"].as_u64().unwrap());
+
+    let entries = zip_entries(&bytes);
+    let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names.contains(&"doctor.json"), "entries: {names:?}");
+    assert!(names.contains(&"manifest.json"), "entries: {names:?}");
+
+    let doctor_text = entries
+        .iter()
+        .find(|(n, _)| n == "doctor.json")
+        .map(|(_, data)| String::from_utf8_lossy(data).into_owned())
+        .unwrap();
+    let doctor: Value = serde_json::from_str(&doctor_text).unwrap();
+    assert_eq!(
+        doctor["version"],
+        Value::String(env!("CARGO_PKG_VERSION").to_string())
+    );
+    assert_eq!(
+        doctor["os"],
+        Value::String(std::env::consts::OS.to_string())
+    );
+    assert_eq!(
+        doctor["arch"],
+        Value::String(std::env::consts::ARCH.to_string())
+    );
+    assert_no_raw_serial_values(&doctor);
+
+    let manifest_text = entries
+        .iter()
+        .find(|(n, _)| n == "manifest.json")
+        .map(|(_, data)| String::from_utf8_lossy(data).into_owned())
+        .unwrap();
+    let manifest: Value = serde_json::from_str(&manifest_text).unwrap();
+    assert_eq!(manifest["schema"], "bus-badger-diagnostics/v1");
+    assert_eq!(
+        manifest["version"],
+        Value::String(env!("CARGO_PKG_VERSION").to_string())
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

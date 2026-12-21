@@ -10,6 +10,7 @@ import "./styles/tokens.css";
 import "./styles/app.css";
 import { App } from "./App";
 import { logFrontendEvent } from "./backend/api";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { StandaloneJsStudio } from "./components/StandaloneJsStudio";
 
 window.addEventListener("error", (ev) => {
@@ -30,5 +31,9 @@ const isStandaloneJs =
   new URLSearchParams(window.location.search).get("standalone") === "js_studio";
 
 createRoot(document.getElementById("root")!).render(
-  <StrictMode>{isStandaloneJs ? <StandaloneJsStudio /> : <App />}</StrictMode>
+  <StrictMode>
+    <ErrorBoundary boundaryName={isStandaloneJs ? "StandaloneJsStudio" : "App"}>
+      {isStandaloneJs ? <StandaloneJsStudio /> : <App />}
+    </ErrorBoundary>
+  </StrictMode>
 );

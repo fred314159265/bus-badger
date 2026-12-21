@@ -168,6 +168,7 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUS_BADGER_SENTRY_DSN: ${{ secrets.BUS_BADGER_SENTRY_DSN }}
           APPIMAGE_EXTRACT_AND_RUN: "1"
         with:
           projectPath: apps/desktop
@@ -182,6 +183,7 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUS_BADGER_SENTRY_DSN: ${{ secrets.BUS_BADGER_SENTRY_DSN }}
           APPIMAGE_EXTRACT_AND_RUN: "1"
         with:
           projectPath: apps/desktop

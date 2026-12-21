@@ -1,0 +1,48 @@
+name: "Desktop UI / Crash Report"
+description: "Report a desktop UI problem or crash"
+title: "[Desktop/Crash] "
+labels: ["desktop", "bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! If the app generated a diagnostic bundle, you can attach the exported `.zip` diagnostic bundle to this issue — please review it first, especially if you opted to include a `.sr` slice, and remove anything you don't want to share publicly.
+  - type: input
+    id: version
+    attributes:
+      label: "App Version"
+      description: "Bus Badger desktop app version (e.g. `0.5.0`)"
+      placeholder: "e.g. 0.5.0"
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: "Environment Summary"
+      description: "OS, architecture, theme (light/dark), and detected USB VID:PIDs — e.g. as pre-filled from the in-app Report Bug flow."
+      placeholder: |
+        OS: Windows 11 x64
+        Arch: x86_64
+        Theme: dark
+        Detected USB VID:PIDs: 2A0E:0031
+    validations:
+      required: false
+  - type: textarea
+    id: summary
+    attributes:
+      label: "What happened / error summary"
+      description: "What you were doing, what went wrong, and any error/crash message shown."
+      placeholder: "e.g. App crashed with a panic / React error boundary screen after opening a capture…"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: "Reproduction steps"
+      description: "Exact steps to reproduce the problem or crash."
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true

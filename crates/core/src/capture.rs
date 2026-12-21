@@ -832,6 +832,32 @@ impl CaptureStore {
         mask
     }
 
+    /// Copy samples `[start_sample, end_sample)` (clamped to this capture) into a new
+    /// `CaptureStore` with the same sample rate and channels. The trigger sample is shifted
+    /// into the slice, or dropped when it falls outside the slice.
+    pub fn slice(&self, start_sample: u64, end_sample: u64) -> Result<CaptureStore> {
+        let start = start_sample.min(self.sample_count);
+        let end = end_sample.min(self.sample_count);
+        if start >= end {
+            return CaptureStore::new(self.sample_rate, self.channels.clone());
+        }
+        let mut out = CaptureStore::new(self.sample_rate, self.channels.clone())?;
+        let mut pos = start;
+        while pos < end {
+            let chunk_len = (end - pos).min(4096) as usize;
+            let chunk: Vec<u64> = (pos..pos + chunk_len as u64)
+                .map(|s| self.sample_mask_at(s))
+                .collect();
+            out.push_interleaved_samples(&chunk);
+            pos += chunk_len as u64;
+        }
+        out.set_trigger_sample(
+            self.trigger_sample
+                .and_then(|t| (t >= start && t < end).then_some(t.saturating_sub(start))),
+        );
+        Ok(out)
+    }
+
     /// Copy raw planar 64-sample words for a channel into a contiguous `Vec<u64>`.
     pub fn channel_words(&self, channel: usize) -> Result<Vec<u64>> {
         self.planes

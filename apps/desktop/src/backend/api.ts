@@ -12,6 +12,7 @@ import type {
   PulseInspection,
   ScriptDiagnostic,
 } from "../types/studio";
+import { isAllowedGitHubIssueUrl } from "../utils/diagnostics";
 import {
   computeSyntheticStats,
   createDemoCapture,
@@ -1235,6 +1236,244 @@ export async function importFx2FirmwareFile(
     path,
     targetFilename: targetFilename ?? null,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry, crash reports & diagnostics bundle (v0.5.0 hardening Step 2A)
+// ---------------------------------------------------------------------------
+
+export type TelemetryDecision = "undecided" | "enabled" | "disabled";
+
+export interface TelemetryStatus {
+  decision: TelemetryDecision;
+  effective_enabled: boolean;
+  endpoint_configured: boolean;
+  env_disabled: boolean;
+  env_disabled_reason: string | null;
+  events_sent_this_session: number;
+  events_dropped_rate_limit: number;
+}
+
+export interface CrashReport {
+  schema: string;
+  id: string;
+  timestamp_ms: number;
+  app: string;
+  version: string;
+  os: string;
+  arch: string;
+  kind: string;
+  source: string;
+  message: string;
+  backtrace: string | null;
+  context: Record<string, string>;
+  telemetry_sent: boolean;
+}
+
+export interface ExportDiagnosticsRequest {
+  dest_path: string;
+  session_id?: string | null;
+  slice_start?: number | null;
+  slice_end?: number | null;
+  session_json?: string | null;
+  include_js_source: boolean;
+}
+
+export interface DiagnosticBundleResult {
+  path: string;
+  size_bytes: number;
+  entries: string[];
+  crash_count: number;
+  included_log: boolean;
+  included_reproducer: boolean;
+}
+
+const TELEMETRY_DECISION_KEY = "bus-badger-telemetry-decision";
+
+function browserTelemetryStatus(decision: TelemetryDecision): TelemetryStatus {
+  return {
+    decision,
+    effective_enabled: false,
+    endpoint_configured: false,
+    env_disabled: false,
+    env_disabled_reason: null,
+    events_sent_this_session: 0,
+    events_dropped_rate_limit: 0,
+  };
+}
+
+function readBrowserTelemetryDecision(): TelemetryDecision {
+  try {
+    if (typeof window === "undefined") return "undecided";
+    const raw = window.localStorage.getItem(TELEMETRY_DECISION_KEY);
+    if (raw === "enabled" || raw === "disabled" || raw === "undecided") return raw;
+    return "undecided";
+  } catch {
+    return "undecided";
+  }
+}
+
+export async function getTelemetryStatus(): Promise<TelemetryStatus> {
+  if (isTauriRuntime()) {
+    return invoke<TelemetryStatus>("get_telemetry_status");
+  }
+  return browserTelemetryStatus(readBrowserTelemetryDecision());
+}
+
+export async function setTelemetryDecision(
+  decision: "enabled" | "disabled"
+): Promise<TelemetryStatus> {
+  if (isTauriRuntime()) {
+    return invoke<TelemetryStatus>("set_telemetry_decision", { decision });
+  }
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(TELEMETRY_DECISION_KEY, decision);
+    }
+  } catch {
+    // storage unavailable — status still reflects the in-memory choice
+  }
+  return browserTelemetryStatus(decision);
+}
+
+export async function previewTelemetrySample(): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("preview_telemetry_sample");
+  }
+  return JSON.stringify(
+    {
+      event_id: "00000000000000000000000000000000",
+      platform: "rust",
+      level: "error",
+      release: "bus-badger@0.5.0",
+      environment: "production",
+      tags: {
+        os: "windows",
+        arch: "x86_64",
+        version: "0.5.0",
+      },
+      exception: {
+        values: [
+          {
+            type: "Error",
+            value: "Example scrubbed error message",
+            stacktrace: {
+              frames: [
+                { filename: "app.js", function: "exampleDecoder", lineno: 1 },
+              ],
+            },
+          },
+        ],
+      },
+      breadcrumbs: {
+        values: [
+          {
+            timestamp: 0,
+            category: "diagnostics",
+            message: "Captured a scrubbed diagnostic event (sample payload)",
+            level: "info",
+          },
+        ],
+      },
+    },
+    null,
+    2
+  );
+}
+
+export async function listPendingCrashReports(): Promise<CrashReport[]> {
+  if (isTauriRuntime()) {
+    return invoke<CrashReport[]>("list_pending_crash_reports");
+  }
+  return [];
+}
+
+export async function dismissCrashReport(id: string): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>("dismiss_crash_report", { id });
+  }
+  return false;
+}
+
+export async function reportFrontendCrash(
+  kind: string,
+  source: string,
+  message: string,
+  backtrace?: string | null
+): Promise<CrashReport | null> {
+  if (!isTauriRuntime()) {
+    console.error(`[${source}] ${message}`, backtrace ?? "");
+    return null;
+  }
+  try {
+    return await invoke<CrashReport>("report_frontend_crash", {
+      kind,
+      source,
+      message,
+      backtrace: backtrace ?? null,
+    });
+  } catch {
+    // Never let crash reporting crash the error boundary recursively.
+    return null;
+  }
+}
+
+export async function sendCrashReportTelemetry(id: string): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>("send_crash_report_telemetry", { id });
+  }
+  return false;
+}
+
+export async function getSanitizedDoctorSummary(): Promise<Record<string, unknown>> {
+  if (isTauriRuntime()) {
+    return invoke<Record<string, unknown>>("get_sanitized_doctor_summary");
+  }
+  return {
+    ok: true,
+    os: "browser",
+    arch: "web",
+    version: "0.5.0",
+    detected_devices: [],
+    native_decoders: ["uart", "spi", "i2c", "can", "onewire"],
+    usb_hint: "Browser preview mode — USB hardware requires the desktop app.",
+  };
+}
+
+export async function pickSaveDiagnosticsZipPath(
+  defaultName: string
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await saveDialog({
+    title: "Save Diagnostics Bundle (.zip)",
+    defaultPath: defaultName,
+    filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function exportDiagnosticsBundle(
+  req: ExportDiagnosticsRequest
+): Promise<DiagnosticBundleResult> {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      "Diagnostics bundle export requires the desktop app (browser preview mode)."
+    );
+  }
+  return invoke<DiagnosticBundleResult>("export_diagnostics_bundle", { req });
+}
+
+export async function openGitHubIssueUrl(url: string): Promise<void> {
+  if (!isAllowedGitHubIssueUrl(url)) {
+    throw new Error(
+      "Refusing to open URL: only https://github.com/fred314159265/bus-badger/issues links are allowed."
+    );
+  }
+  if (isTauriRuntime()) {
+    await invoke<void>("open_github_issue_url", { url });
+    return;
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
 }
 
 

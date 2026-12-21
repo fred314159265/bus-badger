@@ -1,6 +1,7 @@
 pub mod bitplane;
 pub mod capture;
 pub mod compactor;
+pub mod diagnostics;
 pub mod error;
 pub mod io;
 pub mod memory;
@@ -11,11 +12,19 @@ pub mod types;
 pub use bitplane::{BitChunk, BitPlane, ResolvedChunk, BITPLANE_CHUNK_WORDS};
 pub use capture::{CaptureStorageStats, CaptureStore};
 pub use compactor::{CaptureCompactor, CompactorConfig, DEFAULT_SPOOL_TRIGGER_CAP_BYTES};
+pub use diagnostics::{
+    atomic_write_bytes, default_crashes_dir, default_desktop_log_path, default_diagnostics_dir,
+    dismiss_crash_report, install_panic_hook, is_valid_crash_id, list_pending_crash_reports,
+    mark_crash_report_telemetry_sent, read_sanitized_log_tail, sanitize_diagnostic_text,
+    sanitize_json_value, sanitize_session_json_for_slice, write_crash_report,
+    write_diagnostic_bundle_zip, CrashReport, DiagnosticBundleInput, DiagnosticBundleResult,
+};
 pub use error::{CoreError, Result};
 pub use io::{
     export_csv, export_vcd, format_sr_samplerate, load_sr, load_sr_bytes_with_session,
     load_sr_bytes_with_session_progress, load_sr_with_session, load_sr_with_session_progress,
-    parse_sr_samplerate, save_sr, save_sr_with_session, SrLoadProgress,
+    parse_sr_samplerate, save_sr, save_sr_bytes_with_session, save_sr_with_session,
+    save_sr_with_session_to_writer, SrLoadProgress,
 };
 pub use memory::{
     disk_available_bytes, host_memory_info, recommended_capture_budget_bytes,

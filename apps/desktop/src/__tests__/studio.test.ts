@@ -83,6 +83,19 @@ import { buildSrArchiveBytes } from "../utils/srWriter";
 import { computeWheelViewportAction } from "../utils/viewportWheel";
 import { isOverscanCacheFresh, planOverscanWindow } from "../utils/waveformCache";
 import { resolveSignalColorForTheme } from "../utils/themeColors";
+import {
+  buildGitHubIssueUrl,
+  clearCrashRecoverySnapshot,
+  CRASH_RECOVERY_KEY,
+  formatEnvironmentMarkdown,
+  GITHUB_ISSUES_BASE,
+  isAllowedGitHubIssueUrl,
+  readCrashRecoverySnapshot,
+  readPersistedBool,
+  readPersistedNumber,
+  saveCrashRecoverySnapshot,
+  writePersistedSetting,
+} from "../utils/diagnostics";
 
 function makeMinimalTab(overrides: Partial<CaptureTab> = {}): CaptureTab {
   return {
@@ -1712,6 +1725,231 @@ describe("nullable trigger origin, nearest-edge snapping, and session serializat
     const multi = await findNearestEdge(sid, [0, 7, 15], target.sample, 5);
     expect(multi).not.toBeNull();
     expect(multi!.sample).toBe(target.sample);
+  });
+});
+
+describe("diagnostics utils — persisted settings, GitHub URLs, env markdown, crash recovery", () => {
+  function installMockStorage(
+    initial: Record<string, string> = {}
+  ): { restore: () => void; map: Map<string, string> } {
+    const map = new Map<string, string>(Object.entries(initial));
+    const storage = {
+      getItem: (k: string) => (map.has(k) ? (map.get(k) as string) : null),
+      setItem: (k: string, v: string) => {
+        map.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        map.delete(k);
+      },
+      clear: () => map.clear(),
+      key: (i: number) => Array.from(map.keys())[i] ?? null,
+      get length() {
+        return map.size;
+      },
+    };
+    const g = globalThis as unknown as { window?: unknown };
+    const prev = g.window;
+    g.window = { localStorage: storage };
+    return {
+      map,
+      restore: () => {
+        if (prev === undefined) delete g.window;
+        else g.window = prev;
+      },
+    };
+  }
+
+  it("reads persisted bools/numbers with valid values, clamping, and fallbacks", () => {
+    const mock = installMockStorage({
+      "bb-true": "true",
+      "bb-false": "false",
+      "bb-invalid": "yes",
+      "bb-num": "216",
+      "bb-high": "9999",
+      "bb-low": "-5",
+      "bb-nan": "abc",
+    });
+    try {
+      expect(readPersistedBool("bb-true", false)).toBe(true);
+      expect(readPersistedBool("bb-false", true)).toBe(false);
+      expect(readPersistedBool("bb-invalid", true)).toBe(true);
+      expect(readPersistedBool("bb-missing", false)).toBe(false);
+
+      expect(readPersistedNumber("bb-num", 100, 140, 420)).toBe(216);
+      expect(readPersistedNumber("bb-high", 216, 140, 420)).toBe(420);
+      expect(readPersistedNumber("bb-low", 216, 140, 420)).toBe(140);
+      expect(readPersistedNumber("bb-nan", 216, 140, 420)).toBe(216);
+      expect(readPersistedNumber("bb-missing", 216, 140, 420)).toBe(216);
+
+      writePersistedSetting("bb-new", true);
+      expect(readPersistedBool("bb-new", false)).toBe(true);
+      writePersistedSetting("bb-newnum", 300);
+      expect(readPersistedNumber("bb-newnum", 216, 140, 420)).toBe(300);
+      writePersistedSetting("bb-str", "hello");
+      expect(mock.map.get("bb-str")).toBe("hello");
+    } finally {
+      mock.restore();
+    }
+  });
+
+  it("falls back safely when window/storage is undefined (Node Vitest)", () => {
+    const g = globalThis as unknown as { window?: unknown };
+    const prev = g.window;
+    delete g.window;
+    try {
+      expect(readPersistedBool("anything", true)).toBe(true);
+      expect(readPersistedNumber("anything", 216, 140, 420)).toBe(216);
+      expect(() => writePersistedSetting("anything", true)).not.toThrow();
+      expect(readCrashRecoverySnapshot()).toEqual([]);
+      expect(() => clearCrashRecoverySnapshot()).not.toThrow();
+    } finally {
+      if (prev !== undefined) g.window = prev;
+    }
+  });
+
+  it("validates GitHub issue URLs strictly and builds encoded, truncated URLs", () => {
+    expect(isAllowedGitHubIssueUrl(GITHUB_ISSUES_BASE)).toBe(true);
+    expect(
+      isAllowedGitHubIssueUrl(`${GITHUB_ISSUES_BASE}/new?template=desktop-crash.yml`)
+    ).toBe(true);
+    expect(isAllowedGitHubIssueUrl("https://evil.example.com/fake")).toBe(false);
+    expect(
+      isAllowedGitHubIssueUrl(
+        "https://github.com/fred314159265/bus-badger/issues.evil.com/new"
+      )
+    ).toBe(false);
+    expect(
+      isAllowedGitHubIssueUrl("http://github.com/fred314159265/bus-badger/issues/new")
+    ).toBe(false);
+    expect(
+      isAllowedGitHubIssueUrl(`${GITHUB_ISSUES_BASE}/new?title=a b`)
+    ).toBe(false);
+    expect(
+      isAllowedGitHubIssueUrl(`${GITHUB_ISSUES_BASE}/new?title=a\nb`)
+    ).toBe(false);
+    expect(
+      isAllowedGitHubIssueUrl(`${GITHUB_ISSUES_BASE}/${"x".repeat(5000)}`)
+    ).toBe(false);
+
+    const url = buildGitHubIssueUrl({
+      template: "desktop-crash.yml",
+      title: "Crash: a&b ? #frag ümlaut",
+      version: "0.5.0",
+      environment: "windows / x86_64",
+      summary: "line1\nline2 & more",
+      steps: "1. do thing",
+    });
+    expect(isAllowedGitHubIssueUrl(url)).toBe(true);
+    const parsed = new URL(url);
+    expect(parsed.searchParams.get("template")).toBe("desktop-crash.yml");
+    expect(parsed.searchParams.get("title")).toBe("Crash: a&b ? #frag ümlaut");
+    expect(parsed.searchParams.get("version")).toBe("0.5.0");
+    expect(parsed.searchParams.get("summary")).toBe("line1\nline2 & more");
+
+    const huge = buildGitHubIssueUrl({
+      template: "hardware-usb.yml",
+      title: "USB issue",
+      summary: "s".repeat(20_000),
+      steps: "t".repeat(20_000),
+      environment: "e".repeat(5_000),
+    });
+    expect(huge.length).toBeLessThanOrEqual(3800);
+    expect(huge.length).toBeLessThanOrEqual(4096);
+    expect(isAllowedGitHubIssueUrl(huge)).toBe(true);
+  });
+
+  it("formats environment markdown without serials, summarizing devices/decoders/firmware", () => {
+    const md = formatEnvironmentMarkdown({
+      version: "0.5.0",
+      os: "windows",
+      arch: "x86_64",
+      native_decoders: ["uart", "spi", "i2c"],
+      detected_devices: [
+        {
+          model: "DSLogic U2Basic",
+          usb_vid_pid: "2a0e:0029",
+          serial: "SECRET-SERIAL-123",
+        },
+        { model: "Logic 8ch (fx2lafw)", vid_pid: "0925:3881", serial: "OTHERSECRET" },
+      ],
+      fx2lafw_profiles: [{ installed: true }, { installed: false }, { installed: true }],
+      dslogic_bitstreams: [
+        { available: true },
+        { available: true },
+        { available: false },
+      ],
+    });
+    expect(md).toContain("0.5.0");
+    expect(md).toContain("windows / x86_64");
+    expect(md).toContain("uart");
+    expect(md).toContain("DSLogic U2Basic");
+    expect(md).toContain("2a0e:0029");
+    expect(md).toContain("0925:3881");
+    expect(md).not.toContain("SECRET-SERIAL-123");
+    expect(md).not.toContain("OTHERSECRET");
+    expect(md).toContain("2/3");
+  });
+
+  it("round-trips, caps, and clears the crash recovery snapshot", () => {
+    const mock = installMockStorage();
+    try {
+      const scripts = [
+        {
+          tabTitle: "demo.sr",
+          analyzerName: "TMP102 [JS HLA]",
+          kind: "js_hla",
+          fileName: "tmp102.js",
+          source: "export const meta = {};",
+        },
+        { tabTitle: "demo.sr", analyzerName: "Custom", kind: "js_protocol", source: "// x" },
+      ];
+      saveCrashRecoverySnapshot(scripts);
+      expect(readCrashRecoverySnapshot()).toEqual(scripts);
+
+      // Cap at 12 scripts
+      const many = Array.from({ length: 20 }, (_, i) => ({
+        tabTitle: "t.sr",
+        analyzerName: `A${i}`,
+        kind: "js_protocol",
+        source: `// ${i}`,
+      }));
+      saveCrashRecoverySnapshot(many);
+      expect(readCrashRecoverySnapshot()).toHaveLength(12);
+
+      // Cap total JSON at 128 KiB
+      saveCrashRecoverySnapshot([
+        { tabTitle: "t", analyzerName: "Big", kind: "js_hla", source: "x".repeat(300_000) },
+      ]);
+      const stored = mock.map.get(CRASH_RECOVERY_KEY) ?? "";
+      expect(new TextEncoder().encode(stored).length).toBeLessThanOrEqual(128 * 1024);
+      expect(readCrashRecoverySnapshot()[0].source.length).toBeLessThan(300_000);
+
+      // Empty save removes the key
+      saveCrashRecoverySnapshot([]);
+      expect(mock.map.has(CRASH_RECOVERY_KEY)).toBe(false);
+      expect(readCrashRecoverySnapshot()).toEqual([]);
+
+      // Invalid JSON / invalid entries are rejected safely
+      mock.map.set(CRASH_RECOVERY_KEY, "{not json");
+      expect(readCrashRecoverySnapshot()).toEqual([]);
+      mock.map.set(
+        CRASH_RECOVERY_KEY,
+        JSON.stringify([
+          { tabTitle: "t", analyzerName: "Ok", kind: "js_hla", source: "// ok" },
+          { tabTitle: 42, source: "// bad" },
+          "nope",
+        ])
+      );
+      const salvaged = readCrashRecoverySnapshot();
+      expect(salvaged).toHaveLength(1);
+      expect(salvaged[0].analyzerName).toBe("Ok");
+
+      clearCrashRecoverySnapshot();
+      expect(mock.map.has(CRASH_RECOVERY_KEY)).toBe(false);
+      expect(readCrashRecoverySnapshot()).toEqual([]);
+    } finally {
+      mock.restore();
+    }
   });
 });
 

@@ -1,10 +1,15 @@
 use bus_badger_core::{
-    cleanup_stale_spool_files, default_spool_dir, disk_available_bytes, export_csv, export_vcd,
-    host_memory_info, load_sr_bytes_with_session_progress, load_sr_with_session_progress,
+    cleanup_stale_spool_files, default_crashes_dir, default_spool_dir, disk_available_bytes,
+    export_csv, export_vcd, host_memory_info, is_valid_crash_id,
+    load_sr_bytes_with_session_progress, load_sr_with_session_progress, mark_crash_report_telemetry_sent,
     pack_bins, recommended_capture_budget_bytes, recommended_disk_spool_budget_bytes,
-    save_sr_with_session, CaptureStore, ChannelActivityBounds, ChannelStats, DecodedFrame, Edge,
-    GlitchMode, GlitchPulse, PulseMeasurement, SrLoadProgress, TriggerSpec,
+    sanitize_diagnostic_text, sanitize_json_value, sanitize_session_json_for_slice,
+    save_sr_bytes_with_session, save_sr_with_session, write_crash_report, write_diagnostic_bundle_zip,
+    CaptureStore, ChannelActivityBounds, ChannelStats, CrashReport, DecodedFrame,
+    DiagnosticBundleInput, DiagnosticBundleResult, Edge, GlitchMode, GlitchPulse,
+    PulseMeasurement, SrLoadProgress, TriggerSpec,
 };
+mod telemetry;
 use bus_badger_decoders::{DecodeRequest, DecoderMeta, DecoderRegistry};
 use bus_badger_driver_api::{
     CaptureConfig, CaptureMode, CaptureProgress, DeviceInfo, DriverRegistry,
@@ -18,35 +23,40 @@ use std::fs::OpenOptions;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::task::JoinHandle;
 
 const MAX_DESKTOP_LOG_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Log any `Err` from a Tauri command into `desktop.log` before returning it.
+static TELEMETRY_MANAGER: OnceLock<Arc<telemetry::TelemetryManager>> = OnceLock::new();
+static FRONTEND_CRASH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn telemetry_manager() -> Option<Arc<telemetry::TelemetryManager>> {
+    TELEMETRY_MANAGER.get().cloned()
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+/// Log any `Err` from a Tauri command into `desktop.log` before returning it,
+/// and forward a sanitized copy to telemetry when initialized.
 fn log_err<T>(source: &str, result: Result<T, String>) -> Result<T, String> {
     if let Err(ref err) = result {
         append_desktop_log("ERROR", source, err);
+        if let Some(manager) = telemetry_manager() {
+            manager.enqueue_error("backend", source, "error", err, None, None);
+        }
     }
     result
 }
 
 /// Platform-standard path for persistent Bus Badger desktop diagnostics (`desktop.log`).
 pub fn default_desktop_log_path() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from));
-    #[cfg(not(target_os = "windows"))]
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
-        });
-    base.map(|dir| dir.join("bus-badger").join("desktop.log"))
+    bus_badger_core::diagnostics::default_desktop_log_path()
 }
 
 /// Append a single timestamped diagnostic line to `desktop.log` (auto-truncating past 2 MB).
@@ -55,9 +65,14 @@ pub fn append_desktop_log(level: &str, source: &str, message: &str) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let clean = message.replace(['\r', '\n'], " | ");
-    let line = format!("[{ts_ms}] [{level}] [{source}] {clean}\n");
+    let clean = sanitize_diagnostic_text(message).replace(['\r', '\n'], " | ");
+    let clean_source = sanitize_diagnostic_text(source).replace(['\r', '\n'], " | ");
+    let line = format!("[{ts_ms}] [{level}] [{clean_source}] {clean}\n");
     eprint!("{line}");
+
+    if let Some(manager) = telemetry_manager() {
+        manager.record_breadcrumb(level, &clean_source, &clean);
+    }
 
     let Some(path) = default_desktop_log_path() else {
         return;
@@ -138,8 +153,30 @@ async fn import_fx2_firmware_file(
 }
 
 #[tauri::command]
-fn log_frontend_event(level: String, source: String, message: String) {
-    append_desktop_log(&level, &source, &message);
+fn log_frontend_event(
+    state: State<'_, DesktopState>,
+    level: String,
+    source: String,
+    message: String,
+) {
+    let level_upper = level.to_ascii_uppercase();
+    let level_norm = match level_upper.as_str() {
+        "INFO" | "WARN" | "ERROR" | "FATAL" => level_upper.as_str(),
+        _ => "INFO",
+    };
+    let source_capped = truncate_chars(&source, 128);
+    let message_capped = truncate_chars(&message, 8192);
+    append_desktop_log(level_norm, &source_capped, &message_capped);
+    if level_norm == "ERROR" || level_norm == "FATAL" {
+        state.telemetry.enqueue_error(
+            "frontend",
+            &source_capped,
+            &level_norm.to_ascii_lowercase(),
+            &message_capped,
+            None,
+            None,
+        );
+    }
 }
 
 #[tauri::command]
@@ -148,6 +185,7 @@ fn get_desktop_log_path() -> Option<String> {
 }
 
 pub struct DesktopState {
+    telemetry: Arc<telemetry::TelemetryManager>,
     drivers: DriverRegistry,
     decoders: Arc<DecoderRegistry>,
     sessions: RwLock<HashMap<String, Arc<RwLock<CaptureStore>>>>,
@@ -167,7 +205,11 @@ impl DesktopState {
     pub fn new() -> Self {
         // Best-effort cleanup of any orphaned temporary spool files left behind by a prior crash.
         cleanup_stale_spool_files();
+        let telemetry = TELEMETRY_MANAGER
+            .get_or_init(|| Arc::new(telemetry::TelemetryManager::new()))
+            .clone();
         Self {
+            telemetry,
             drivers: bus_badger_drivers::default_registry(),
             decoders: Arc::new(bus_badger_decoders::default_registry()),
             sessions: RwLock::new(HashMap::new()),
@@ -1291,13 +1333,318 @@ async fn run_mcp_activity_tailer<F>(
     }
 }
 
+async fn build_sanitized_doctor_summary(state: &DesktopState) -> Value {
+    let drivers = state.drivers.list_drivers();
+    let devices = state.drivers.scan_all().await;
+    let decoder_metas = state.decoders.list();
+    let native_decoder_ids: Vec<String> =
+        decoder_metas.iter().map(|d| d.id.clone()).collect();
+    let script_decoder_ids: Vec<String> = state
+        .scripts
+        .lock()
+        .map(|guard| {
+            let mut ids: Vec<String> = guard.keys().cloned().collect();
+            ids.sort();
+            ids
+        })
+        .unwrap_or_default();
+
+    let dslogic_bitstreams: Vec<Value> =
+        bus_badger_drivers::dslogic::profiles::DSLOGIC_PROFILES
+            .iter()
+            .map(|p| {
+                let loaded =
+                    bus_badger_drivers::dslogic::profiles::load_bitstream(p.fpga_bitstream);
+                serde_json::json!({
+                    "vid_pid": format!("{:04x}:{:04x}", p.vid, p.pid),
+                    "vendor": p.vendor,
+                    "model": format!("{} ({})", p.model, p.revision),
+                    "bitstream": p.fpga_bitstream,
+                    "available": loaded.is_ok(),
+                    "size_bytes": loaded.as_ref().map(|b| b.len()).unwrap_or(0)
+                })
+            })
+            .collect();
+
+    let fx2_status = bus_badger_drivers::fx2lafw::firmware::fx2lafw_firmware_status();
+    let fx2_profiles =
+        serde_json::to_value(&fx2_status.profiles).unwrap_or_else(|_| serde_json::json!([]));
+    let fx2_firmware_status = serde_json::to_value(&fx2_status).unwrap_or(Value::Null);
+
+    let usb_hint = if cfg!(target_os = "windows") {
+        "Windows: nusb requires WinUSB bound to DSLogic/FX2LP devices (use Zadig if DSView's legacy libusbK/libusb-win32 driver is installed)."
+    } else if cfg!(target_os = "linux") {
+        "Linux: add udev rules granting user access to VID 2a0e (DSLogic) and 0925/1d50/04b4 (FX2LP)."
+    } else {
+        "macOS: native IOKit USB access via nusb requires no extra kernel extensions."
+    };
+
+    let all_bitstreams_ok = dslogic_bitstreams
+        .iter()
+        .all(|b| b.get("available").and_then(Value::as_bool) == Some(true));
+
+    let mut val = serde_json::json!({
+        "ok": all_bitstreams_ok,
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "allow_live_hardware_capture": bus_badger_mcp::is_live_hardware_capture_allowed(),
+        "drivers": drivers,
+        "native_decoders": native_decoder_ids,
+        "native_decoder_details": decoder_metas,
+        "script_decoders": script_decoder_ids,
+        "dslogic_bitstreams": dslogic_bitstreams,
+        "fx2lafw_profiles": fx2_profiles,
+        "fx2lafw_firmware_status": fx2_firmware_status,
+        "detected_devices": devices,
+        "usb_hint": usb_hint,
+    });
+    sanitize_json_value(&mut val);
+    val
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportDiagnosticsRequest {
+    pub dest_path: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub slice_start: Option<u64>,
+    #[serde(default)]
+    pub slice_end: Option<u64>,
+    #[serde(default)]
+    pub session_json: Option<String>,
+    #[serde(default)]
+    pub include_js_source: bool,
+}
+
+#[tauri::command]
+fn get_telemetry_status(state: State<'_, DesktopState>) -> telemetry::TelemetryStatus {
+    state.telemetry.status()
+}
+
+#[tauri::command]
+fn set_telemetry_decision(
+    state: State<'_, DesktopState>,
+    decision: telemetry::TelemetryDecision,
+) -> Result<telemetry::TelemetryStatus, String> {
+    let res = state.telemetry.set_decision(decision);
+    log_err("backend:set_telemetry_decision", res)
+}
+
+#[tauri::command]
+fn preview_telemetry_sample(state: State<'_, DesktopState>) -> String {
+    state.telemetry.preview_sample_event()
+}
+
+#[tauri::command]
+fn list_pending_crash_reports() -> Vec<CrashReport> {
+    match default_crashes_dir() {
+        Some(dir) => bus_badger_core::diagnostics::list_pending_crash_reports(&dir),
+        None => Vec::new(),
+    }
+}
+
+#[tauri::command]
+fn dismiss_crash_report(id: String) -> Result<bool, String> {
+    let dir = default_crashes_dir()
+        .ok_or_else(|| "diagnostics directory unavailable".to_string())?;
+    let res = bus_badger_core::diagnostics::dismiss_crash_report(&dir, &id)
+        .map_err(|e| e.to_string());
+    log_err("backend:dismiss_crash_report", res)
+}
+
+#[tauri::command]
+fn report_frontend_crash(
+    state: State<'_, DesktopState>,
+    kind: String,
+    source: String,
+    message: String,
+    backtrace: Option<String>,
+) -> Result<CrashReport, String> {
+    let timestamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let seq = FRONTEND_CRASH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let kind_clean = {
+        let cleaned = truncate_chars(&sanitize_diagnostic_text(&kind), 64);
+        if cleaned.is_empty() {
+            "frontend-crash".to_string()
+        } else {
+            cleaned
+        }
+    };
+    let mut report = CrashReport {
+        schema: "bus-badger-crash/v1".to_string(),
+        id: format!("fe-{timestamp_ms}-{}-{seq}", std::process::id()),
+        timestamp_ms,
+        app: "bus-badger-desktop".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        kind: kind_clean,
+        source: truncate_chars(&sanitize_diagnostic_text(&source), 4096),
+        message: truncate_chars(&sanitize_diagnostic_text(&message), 4096),
+        backtrace: backtrace
+            .map(|b| truncate_chars(&sanitize_diagnostic_text(&b), 16_384)),
+        context: BTreeMap::new(),
+        telemetry_sent: false,
+    };
+    let dir = default_crashes_dir()
+        .ok_or_else(|| "diagnostics directory unavailable".to_string())?;
+    write_crash_report(&dir, &report).map_err(|e| e.to_string())?;
+    append_desktop_log("FATAL", "frontend:crash", &report.message);
+    if state.telemetry.upload_crash_report(&report)
+        && mark_crash_report_telemetry_sent(&dir, &report.id).is_ok()
+    {
+        report.telemetry_sent = true;
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+fn send_crash_report_telemetry(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<bool, String> {
+    if !is_valid_crash_id(&id) {
+        return Err("invalid crash report id".to_string());
+    }
+    let dir = default_crashes_dir()
+        .ok_or_else(|| "diagnostics directory unavailable".to_string())?;
+    let path = dir.join(format!("{id}.json"));
+    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    if meta.len() > 128 * 1024 {
+        return Err("crash report exceeds maximum allowed size".to_string());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let report: CrashReport =
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let sent = state.telemetry.upload_crash_report(&report);
+    if sent {
+        mark_crash_report_telemetry_sent(&dir, &id).map_err(|e| e.to_string())?;
+    }
+    Ok(sent)
+}
+
+#[tauri::command]
+async fn get_sanitized_doctor_summary(
+    state: State<'_, DesktopState>,
+) -> Result<Value, String> {
+    Ok(build_sanitized_doctor_summary(&state).await)
+}
+
+#[tauri::command]
+async fn export_diagnostics_bundle(
+    state: State<'_, DesktopState>,
+    req: ExportDiagnosticsRequest,
+) -> Result<DiagnosticBundleResult, String> {
+    let doctor_json = build_sanitized_doctor_summary(&state).await;
+    let session_arc = match (&req.session_id, req.slice_start, req.slice_end) {
+        (Some(sid), Some(_), Some(_)) => Some(state.get_session(sid)?),
+        _ => None,
+    };
+    let dest_path = req.dest_path.clone();
+    let session_json = req.session_json.clone();
+    let slice_start = req.slice_start;
+    let slice_end = req.slice_end;
+    let include_js_source = req.include_js_source;
+    let res = tokio::task::spawn_blocking(move || -> Result<DiagnosticBundleResult, String> {
+        let reproducer_sr_bytes = if let (Some(session), Some(start), Some(end)) =
+            (session_arc, slice_start, slice_end)
+        {
+            let end_clamped = end.min(start.saturating_add(2_000_000));
+            let slice_len = end_clamped.saturating_sub(start);
+            let sanitized_session = session_json
+                .as_deref()
+                .and_then(|sj| {
+                    sanitize_session_json_for_slice(sj, start, slice_len, include_js_source)
+                });
+            let sliced = {
+                let store = session
+                    .read()
+                    .map_err(|_| "session lock poisoned".to_string())?;
+                store.slice(start, end_clamped).map_err(|e| e.to_string())?
+            };
+            Some(
+                save_sr_bytes_with_session(&sliced, sanitized_session.as_deref())
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let reproducer_note = if reproducer_sr_bytes.is_some() {
+            Some(format!(
+                "Sliced capture samples {}..{}",
+                slice_start.unwrap_or_default(),
+                slice_end.unwrap_or_default()
+            ))
+        } else {
+            None
+        };
+        write_diagnostic_bundle_zip(
+            Path::new(&dest_path),
+            &DiagnosticBundleInput {
+                app: "bus-badger-desktop".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                doctor_json,
+                desktop_log_path: default_desktop_log_path(),
+                crashes_dir: default_crashes_dir(),
+                reproducer_sr_bytes,
+                reproducer_note,
+            },
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("diagnostics bundle worker failed: {e}"))?;
+    log_err("backend:export_diagnostics_bundle", res)
+}
+
+#[tauri::command]
+fn open_github_issue_url(url: String) -> Result<(), String> {
+    let res = telemetry::open_validated_github_url(&url);
+    log_err("backend:open_github_issue_url", res)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    bus_badger_core::diagnostics::install_panic_hook(
+        "bus-badger-desktop",
+        env!("CARGO_PKG_VERSION"),
+        default_desktop_log_path(),
+    );
     append_desktop_log("INFO", "backend:startup", "Bus Badger Desktop started");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(DesktopState::new())
         .setup(|app| {
+            {
+                let state = app.state::<DesktopState>();
+                if state.telemetry.is_effectively_enabled() {
+                    if let Some(crashes_dir) = default_crashes_dir() {
+                        let telemetry = state.telemetry.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let reports =
+                                bus_badger_core::diagnostics::list_pending_crash_reports(
+                                    &crashes_dir,
+                                );
+                            for report in reports
+                                .into_iter()
+                                .filter(|report| report.kind == "panic")
+                            {
+                                if telemetry.upload_crash_report(&report) {
+                                    let _ = mark_crash_report_telemetry_sent(
+                                        &crashes_dir,
+                                        &report.id,
+                                    );
+                                }
+                            }
+                        });
+                    }
+                }
+            }
             if let Some(log_path) = bus_badger_mcp::activity::default_activity_log_path() {
                 let initial_offset = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
                 let handle = app.handle().clone();
@@ -1346,6 +1693,16 @@ pub fn run() {
             get_fx2_firmware_status,
             install_fx2_firmware,
             import_fx2_firmware_file,
+            get_telemetry_status,
+            set_telemetry_decision,
+            preview_telemetry_sample,
+            list_pending_crash_reports,
+            dismiss_crash_report,
+            report_frontend_crash,
+            send_crash_report_telemetry,
+            get_sanitized_doctor_summary,
+            export_diagnostics_bundle,
+            open_github_issue_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Bus Badger desktop application");

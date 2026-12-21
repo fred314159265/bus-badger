@@ -275,6 +275,14 @@ enum Commands {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+
+        /// Write a shareable diagnostic bundle ZIP to PATH
+        #[arg(long, value_name = "PATH")]
+        bundle: Option<PathBuf>,
+
+        /// Include a .sr capture in the diagnostic bundle (requires `--bundle`, max 25 MiB)
+        #[arg(long, value_name = "SR_PATH")]
+        include_capture: Option<PathBuf>,
     },
 
     /// Run the headless MCP JSON-RPC 2.0 server over stdio
@@ -283,6 +291,11 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    bus_badger_core::diagnostics::install_panic_hook(
+        "bus-badger-cli",
+        env!("CARGO_PKG_VERSION"),
+        None,
+    );
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -611,7 +624,14 @@ async fn main() -> Result<()> {
             }
         }
 
-        Commands::Doctor { json } => {
+        Commands::Doctor {
+            json,
+            bundle,
+            include_capture,
+        } => {
+            if bundle.is_none() && include_capture.is_some() {
+                bail!("--include-capture requires --bundle <PATH>");
+            }
             let drivers = engine.list_drivers();
             let devices = engine.scan_devices().await;
             let decoders = engine.list_decoders();
@@ -658,21 +678,96 @@ async fn main() -> Result<()> {
                 .iter()
                 .all(|b| b.get("available").and_then(Value::as_bool) == Some(true));
 
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "ok": all_bitstreams_ok,
-                        "os": std::env::consts::OS,
-                        "arch": std::env::consts::ARCH,
-                        "drivers": drivers,
-                        "native_decoders": decoders.native_rust.iter().map(|d| &d.id).collect::<Vec<_>>(),
-                        "dslogic_bitstreams": dslogic_bitstreams,
-                        "fx2lafw_profiles": fx2_profiles,
-                        "detected_devices": devices,
-                        "usb_hint": usb_hint
-                    }))?
-                );
+            let doctor_json = serde_json::json!({
+                "ok": all_bitstreams_ok,
+                "version": env!("CARGO_PKG_VERSION"),
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "drivers": serde_json::to_value(&drivers)?,
+                "native_decoders": decoders.native_rust.iter().map(|d| &d.id).collect::<Vec<_>>(),
+                "dslogic_bitstreams": dslogic_bitstreams.clone(),
+                "fx2lafw_profiles": fx2_profiles.clone(),
+                "detected_devices": serde_json::to_value(&devices)?,
+                "usb_hint": usb_hint
+            });
+
+            if let Some(dest_path) = bundle {
+                use std::io::Read as _;
+                const MAX_REPRODUCER_BYTES: u64 = 25 * 1024 * 1024;
+                let reproducer_sr_bytes = match &include_capture {
+                    Some(capture_path) => {
+                        let file = std::fs::File::open(capture_path).with_context(|| {
+                            format!(
+                                "failed to open --include-capture {}",
+                                capture_path.display()
+                            )
+                        })?;
+                        let metadata_len = file
+                            .metadata()
+                            .with_context(|| {
+                                format!(
+                                    "failed to stat --include-capture {}",
+                                    capture_path.display()
+                                )
+                            })?
+                            .len();
+                        if metadata_len > MAX_REPRODUCER_BYTES {
+                            bail!(
+                                "--include-capture {} exceeds maximum size of {} bytes",
+                                capture_path.display(),
+                                MAX_REPRODUCER_BYTES
+                            );
+                        }
+                        let mut bytes = Vec::new();
+                        file.take(MAX_REPRODUCER_BYTES + 1)
+                            .read_to_end(&mut bytes)
+                            .with_context(|| {
+                                format!(
+                                    "failed to read --include-capture {}",
+                                    capture_path.display()
+                                )
+                            })?;
+                        if bytes.len() as u64 > MAX_REPRODUCER_BYTES {
+                            bail!(
+                                "--include-capture {} exceeds maximum size of {} bytes",
+                                capture_path.display(),
+                                MAX_REPRODUCER_BYTES
+                            );
+                        }
+                        Some(bytes)
+                    }
+                    None => None,
+                };
+                let reproducer_note = include_capture
+                    .as_ref()
+                    .map(|p| format!("included capture: {}", p.display()));
+                let result = bus_badger_core::diagnostics::write_diagnostic_bundle_zip(
+                    &dest_path,
+                    &bus_badger_core::diagnostics::DiagnosticBundleInput {
+                        app: "bus-badger-cli".into(),
+                        version: env!("CARGO_PKG_VERSION").into(),
+                        doctor_json,
+                        desktop_log_path:
+                            bus_badger_core::diagnostics::default_desktop_log_path(),
+                        crashes_dir: bus_badger_core::diagnostics::default_crashes_dir(),
+                        reproducer_sr_bytes,
+                        reproducer_note,
+                    },
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                } else {
+                    println!(
+                        "Diagnostic bundle written to {} ({} bytes)",
+                        result.path, result.size_bytes
+                    );
+                    println!("Included files:");
+                    for entry in &result.entries {
+                        println!("  - {entry}");
+                    }
+                }
+            } else if json {
+                println!("{}", serde_json::to_string_pretty(&doctor_json)?);
             } else {
                 println!(
                     "Bus Badger Hardware Doctor ({}/{})",

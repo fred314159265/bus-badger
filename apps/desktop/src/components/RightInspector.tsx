@@ -19,7 +19,12 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { getChannelStatsSync, type BackendDeviceInfo } from "../backend/api";
+import {
+  getChannelStatsSync,
+  getDesktopLogPath,
+  type BackendDeviceInfo,
+  type TelemetryStatus,
+} from "../backend/api";
 import {
   formatDuration,
   formatFrequency,
@@ -78,6 +83,10 @@ interface RightInspectorProps {
   onToggleAutoRunJs: () => void;
   onToggleShowSampleDots: () => void;
   onNotify: (msg: string) => void;
+  telemetryStatus: TelemetryStatus | null;
+  onToggleTelemetry: () => void;
+  onOpenDiagnostics: () => void;
+  onOpenTelemetryInfo: () => void;
 }
 
 function getInlineOptionSummary(a: AnalyzerInstance): string {
@@ -150,6 +159,10 @@ export function RightInspector({
   onToggleAutoRunJs,
   onToggleShowSampleDots,
   onNotify,
+  telemetryStatus,
+  onToggleTelemetry,
+  onOpenDiagnostics,
+  onOpenTelemetryInfo,
 }: RightInspectorProps) {
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [expandedConfigs, setExpandedConfigs] = useState<Record<string, boolean>>({});
@@ -1162,6 +1175,74 @@ export function RightInspector({
                       onClick={onToggleShowSampleDots}
                     >
                       <span className="toggle-thumb" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="analyzer-item">
+                  <div style={{ fontWeight: 600, fontSize: 12 }}>Diagnostics &amp; Privacy</div>
+                  <div className="analyzer-row" style={{ fontSize: 12 }}>
+                    <div>
+                      <div>Anonymous Crash &amp; Error Reports</div>
+                      <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                        {!telemetryStatus
+                          ? "Loading…"
+                          : telemetryStatus.env_disabled
+                            ? `Disabled by ${telemetryStatus.env_disabled_reason ?? "environment"}`
+                            : !telemetryStatus.endpoint_configured
+                              ? "Opt-in saved; no endpoint in this build"
+                              : "Sends scrubbed errors only (never captures)"}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={telemetryStatus?.decision === "enabled"}
+                      aria-label="Anonymous Crash and Error Reports"
+                      className={`toggle-switch${telemetryStatus?.decision === "enabled" ? " on" : ""}`}
+                      onClick={onToggleTelemetry}
+                      disabled={!telemetryStatus || telemetryStatus.env_disabled}
+                    >
+                      <span className="toggle-thumb" />
+                    </button>
+                  </div>
+                  <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
+                    <button
+                      type="button"
+                      className="config-inline-chip"
+                      onClick={onOpenDiagnostics}
+                    >
+                      Export Diagnostics / Report Bug…
+                    </button>
+                    <button
+                      type="button"
+                      className="config-inline-chip"
+                      onClick={onOpenTelemetryInfo}
+                    >
+                      Inspect Sample Payload
+                    </button>
+                    <button
+                      type="button"
+                      className="config-inline-chip"
+                      onClick={() => {
+                        void (async () => {
+                          try {
+                            const path = await getDesktopLogPath();
+                            if (!path) {
+                              onNotify(
+                                "Desktop log path unavailable in browser preview"
+                              );
+                              return;
+                            }
+                            await navigator.clipboard.writeText(path);
+                            onNotify(`Copied log path: ${path}`);
+                          } catch {
+                            onNotify("Clipboard write failed — could not copy log path");
+                          }
+                        })();
+                      }}
+                    >
+                      Copy Log Path
                     </button>
                   </div>
                 </div>

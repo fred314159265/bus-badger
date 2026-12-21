@@ -94,7 +94,7 @@ Need to decode a proprietary sensor, custom RF packet, or application-layer prot
 
 ## CLI & AI (MCP) Automation
 
-The standalone `bus-badger-cli` binary gives you headless access to hardware capture, glitch scanning, and protocol decoding — great for automated hardware-in-the-loop testing or quick bench checks. Its nine subcommands are `devices`, `capture`, `info`, `edges`, `decoders`, `decode`, `glitches`, `doctor`, and `mcp`:
+The standalone `bus-badger-cli` binary gives you headless access to hardware capture, glitch scanning, and protocol decoding — great for automated hardware-in-the-loop testing or quick bench checks. Its ten subcommands are `devices`, `capture`, `info`, `edges`, `decoders`, `decode`, `glitches`, `doctor`, `firmware`, and `mcp`:
 
 ```bash
 # Check connected analyzers, firmware, and decoders

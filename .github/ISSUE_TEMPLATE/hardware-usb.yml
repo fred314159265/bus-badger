@@ -1,0 +1,56 @@
+name: "Hardware / USB Driver Issue"
+description: "Report a problem detecting or capturing from a USB logic analyzer"
+title: "[Hardware/USB] "
+labels: ["hardware", "bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! The more detail below, the faster we can reproduce the USB/driver problem.
+
+        > **Privacy note:** Please do not post secrets, passwords, or device serial numbers unless you intend to share them publicly. Diagnostic bundles are sanitized by default, but please review attachments before posting.
+  - type: input
+    id: device-model
+    attributes:
+      label: "Device model"
+      description: "Analyzer make/model and revision (e.g. DSLogic U2Basic Rev 3, FX2LP clone, Demo Simulator)"
+    validations:
+      required: true
+  - type: input
+    id: usb-vid-pid
+    attributes:
+      label: "USB VID:PID"
+      description: "USB Vendor ID:Product ID as reported by `bus-badger-cli doctor` or `bus-badger-cli devices` (e.g. `2A0E:0031`)"
+      placeholder: "e.g. 2A0E:0031"
+    validations:
+      required: true
+  - type: textarea
+    id: os-driver-status
+    attributes:
+      label: "OS & driver / Zadig / udev status"
+      description: "Operating system and version, Bus Badger version, and driver binding status — on Windows whether the device is bound to WinUSB via Zadig (or still on a vendor/libusb driver); on Linux whether your udev rule is installed and reloaded; on macOS any relevant notes."
+      placeholder: |
+        OS: Windows 11 x64
+        Bus Badger: 0.5.0
+        Driver: WinUSB via Zadig (DSLogic interface) / udev rule installed and reloaded / n/a (macOS)
+    validations:
+      required: true
+  - type: textarea
+    id: doctor-diagnostics
+    attributes:
+      label: "`bus-badger-cli doctor` output / diagnostic bundle"
+      description: "Paste the output of `bus-badger-cli doctor` (or attach the diagnostic `.zip` bundle exported from the desktop app / generated with `bus-badger-cli doctor --bundle <path.zip>`)."
+      placeholder: "Paste `bus-badger-cli doctor` output here, and attach the diagnostic `.zip` bundle if you exported one."
+    validations:
+      required: false
+  - type: textarea
+    id: reproduction-steps
+    attributes:
+      label: "Reproduction steps"
+      description: "Exact steps to reproduce — commands run, capture settings, and what happened vs. what you expected."
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true

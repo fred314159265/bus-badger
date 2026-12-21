@@ -4,19 +4,19 @@
 
 > Goal: Make it effortless for users hitting a bug, USB driver hiccup, decoder mismatch, or crash to give us actionable, privacy-safe reproducers—and close the loop back to fixes.
 
-- [ ] **In-App "Report Bug / Export Diagnostics" Flow (`apps/desktop`)**
+- [x] **In-App "Report Bug / Export Diagnostics" Flow (`apps/desktop`)**
   - Add a top-level Help / Bug Report action that generates a single self-contained `.zip` diagnostic bundle containing:
     - `bus-badger doctor --json` output (OS, arch, Rust/app version, detected USB VID:PIDs, driver bindings, firmware presence—no usernames/paths or serial numbers unless opted in).
     - Recent desktop backend + WebView error logs (ring buffer).
     - Optional **sanitized reproducer slice**: trimmed `.sr` capture around the active viewport or Cursor A–B range + `bus-badger-session.json` (with explicit preview & opt-in checkbox before attaching).
   - Pre-fill a GitHub Issue URL with environment summary + pasteable reproduction steps / CLI command.
-- [ ] **Crash Handling & Recovery (Rust Panic Hook + React ErrorBoundary)**
+- [x] **Crash Handling & Recovery (Rust Panic Hook + React ErrorBoundary)**
   - Install a Rust panic hook in `bus-badger-desktop` and `bus-badger-cli` that writes a structured crash report (`crash-<timestamp>.json`, sanitized backtrace + last command/device state) to the local diagnostics directory without silently swallowing crashes.
   - Wrap the desktop UI in a React `ErrorBoundary` that preserves unsaved JS scripts / session metadata and offers one-click **Copy Crash Report** / **Reload UI** / **Open GitHub Issue**.
   - On next launch after an unexpected crash, surface a non-intrusive banner offering to inspect & submit the pending crash bundle (never auto-uploaded without explicit user consent).
-- [ ] **CLI Support Bundle (`bus-badger doctor --bundle <path.zip>`)**
+- [x] **CLI Support Bundle (`bus-badger doctor --bundle <path.zip>`)**
   - Package system/USB/firmware/decoder diagnostics + optional `.sr` test capture into a shareable zip for headless CLI & MCP users.
-- [ ] **GitHub Issue & Feedback Templates (`.github/ISSUE_TEMPLATE/`)**
+- [x] **GitHub Issue & Feedback Templates (`.github/ISSUE_TEMPLATE/`)**
   - Structured forms for:
     - *Hardware / USB Driver Issue* (device model, VID:PID, OS, Zadig/udev status, `bus-badger doctor` output).
     - *Protocol Decoder Bug* (decoder ID, options, expected vs decoded frames, minimal `.sr` attachment).
@@ -55,5 +55,5 @@
 - [x] GitHub Actions CI across Ubuntu, macOS, and Windows
 - [x] Vitest automated frontend unit tests in `apps/desktop` (wired into CI)
 - [x] Live MCP-to-Desktop activity stream bridge (NDJSON tailer + Tauri `mcp-activity` event)
-- [ ] Release packaging workflow (`.msi` / `.dmg` / `.AppImage` + signed artifacts)
+- [x] Release packaging workflow (`.msi` / `.dmg` / `.AppImage` + signed artifacts) (code signing & notarization still pending)
 - [ ] Keyboard-first command palette (`Ctrl+K`) for jumping to markers, frames, glitches, and actions

@@ -29,14 +29,14 @@ Bus Badger is a modern, cross-platform (macOS + Windows + Linux) open-source log
     ├── decoders/               # Tier-1 compiled Rust decoders (uart, spi, i2c, can, onewire) + signal analysis stats/edges
     ├── script-runtime/         # Tier-2 embedded JS hot-reload decoder & HLA engine (boa_engine)
     ├── mcp/                    # Native JSON-RPC 2.0 MCP stdio server (`bus-badger-mcp`, 17 tools) + session manager
-    └── cli/                    # `bus-badger-cli` binary (devices, capture, info, edges, decoders, decode, glitches, doctor, mcp)
+    └── cli/                    # `bus-badger-cli` binary (devices, capture, info, edges, decoders, decode, glitches, doctor, firmware, mcp)
 ```
 
 ## Core Data Model
 
 ### `CaptureStore` & `SummaryPyramid` (`bus-badger-core`)
 - **Storage:** Planar per-channel bit-packed storage (`Vec<u64>` words per channel, 64 samples/word). Planar storage matches DSLogic's `LA_CROSS_DATA` hardware layout directly (zero transpose overhead on ingest!), uses only `1 bit / sample / channel` (~12.5 MB for 100M samples on 1 channel), and makes single-channel edge scanning `O(words)` using hardware `trailing_zeros()` / XOR word ops (`u64::trailing_zeros`).
-- **Summary Pyramid:** Built incrementally in 32x reduction levels (`level 0 = 32 samples/bin`, `level 1 = 1024`, `level 2 = 32768`, ...). Each bin packs:
+- **Summary Pyramid:** Built incrementally in 32x reduction levels (`level 0 = 1024 samples/bin`, `level 1 = 32768`, `level 2 = 1048576`, ...). Each bin packs:
   - `min_level` (0 or 1),
   - `max_level` (0 or 1),
   - `has_transition` (bool),
@@ -118,7 +118,7 @@ function decode(ctx) {
 ```
 
 ## Roadmap
-- **Phase 1 (shipped):** Core engine, `.sr`/`.vcd`/`.csv` I/O, `DriverRegistry` + `demo` driver, Tier-1 Rust decoders (`uart`, `spi`, `i2c`, `can`, `onewire`), Tier-2 JS/HLA hot-reload runtime, `bus-badger-cli` (9 subcommands), and headless MCP stdio server (`bus-badger-mcp`, 17 deterministic tools + resources + prompts).
+- **Phase 1 (shipped):** Core engine, `.sr`/`.vcd`/`.csv` I/O, `DriverRegistry` + `demo` driver, Tier-1 Rust decoders (`uart`, `spi`, `i2c`, `can`, `onewire`), Tier-2 JS/HLA hot-reload runtime, `bus-badger-cli` (10 subcommands), and headless MCP stdio server (`bus-badger-mcp`, 17 deterministic tools + resources + prompts).
 - **Phase 2 (shipped):** Clean-room pure-Rust `nusb` drivers for DreamSourceLab DSLogic U2Basic (`0x2A0E:0x0029`, `0x0031`, `0x0035`) & DSLogic Plus and Cypress FX2LP/`fx2lafw` analyzers (DSL v2/FX2 control packets, bundled MIT `.bin`/`.fw` firmware, `VTH` DAC scaling, Buffer + Stream + RLE, 16-stage hardware triggers).
 - **Phase 3 (shipped):** Tauri v2 + React + TypeScript + WebGL2/Canvas2D desktop GUI (`apps/desktop/`) with Saleae-class dark/light UX, virtualized Protocol Data Table, live JS decoder editor (JS Studio), and the Desktop MCP Control Center streaming live MCP activity over the NDJSON bridge.
 - **Phase 4 (future):** Expanded Tier-1 decoders (`i2s`, `swd`, `ws2812`), additional hardware drivers (`sipeed-slogic`, `rp2040/rp2350`), and optional `libsigrokdecode` subprocess bridge.

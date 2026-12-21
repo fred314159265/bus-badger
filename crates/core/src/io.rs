@@ -24,7 +24,17 @@ pub fn save_sr_with_session(
     session_json: Option<&str>,
 ) -> Result<()> {
     let file = File::create(path)?;
-    let mut zip = ZipWriter::new(file);
+    save_sr_with_session_to_writer(store, file, session_json)
+}
+
+/// Save a sigrok `.sr` ZIP v2 archive (with optional Bus Badger session sidecar) to any
+/// seekable writer, e.g. a file or an in-memory cursor.
+pub fn save_sr_with_session_to_writer<W: Write + std::io::Seek>(
+    store: &CaptureStore,
+    writer: W,
+    session_json: Option<&str>,
+) -> Result<()> {
+    let mut zip = ZipWriter::new(writer);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
     // 1. version file
@@ -80,6 +90,16 @@ pub fn save_sr_with_session(
 
     zip.finish()?;
     Ok(())
+}
+
+/// Save a sigrok `.sr` ZIP v2 archive (with optional Bus Badger session sidecar) to memory.
+pub fn save_sr_bytes_with_session(
+    store: &CaptureStore,
+    session_json: Option<&str>,
+) -> Result<Vec<u8>> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    save_sr_with_session_to_writer(store, &mut cursor, session_json)?;
+    Ok(cursor.into_inner())
 }
 
 /// Progress snapshot emitted while loading a sigrok `.sr` archive.

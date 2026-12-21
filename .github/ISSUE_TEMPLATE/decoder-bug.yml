@@ -1,0 +1,59 @@
+name: "Protocol Decoder Bug"
+description: "Report incorrect decoding from a built-in or JavaScript protocol decoder"
+title: "[Decoder] "
+labels: ["decoder", "bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! A minimal capture makes decoder bugs much easier to pin down.
+
+        > **Privacy note:** Please do not post secrets or sensitive captured data unless you intend to share it publicly. Review any `.sr` capture or diagnostic bundle before attaching it.
+  - type: input
+    id: decoder-id
+    attributes:
+      label: "Decoder ID (built-in or JS)"
+      description: "Built-in decoder ID (e.g. `uart`, `spi`, `i2c`, `can`, `onewire`) or the ID/name of your JavaScript decoder / HLA. Attach or paste the JS file's `meta` if it is a custom decoder."
+      placeholder: "e.g. uart / my-custom-proto (JS)"
+    validations:
+      required: true
+  - type: textarea
+    id: options-channel-mapping
+    attributes:
+      label: "Options & channel mapping"
+      description: "Decoder options used and how channels were mapped (e.g. `--decoder uart --channel rx=0 --option baud=115200`, or the equivalent desktop settings)."
+      placeholder: |
+        Decoder: uart
+        Options: baud=115200, data_bits=8
+        Channels: rx=0, tx=1
+    validations:
+      required: true
+  - type: textarea
+    id: expected-vs-actual
+    attributes:
+      label: "Expected vs. actual decoded frames"
+      description: "What frames/labels/fields you expected to decode, and what Bus Badger actually produced. Include sample indexes/timestamps if possible."
+      placeholder: |
+        Expected:
+        Actual:
+    validations:
+      required: true
+  - type: textarea
+    id: sr-diagnostic-bundle
+    attributes:
+      label: "Minimal `.sr` capture / diagnostic `.zip` attachment"
+      description: "Attach a minimal `.sr` capture that reproduces the bug (trimmed to the smallest example possible) and/or the diagnostic `.zip` bundle exported from the desktop app or generated with `bus-badger-cli doctor --bundle <path.zip>`. Drag & drop files onto this issue after submitting, or use the attachment in the editor."
+      placeholder: "Describe the attached `.sr` capture / diagnostic bundle (e.g. `minimal-uart-framing-error.sr`, trimmed around the bad frame)."
+    validations:
+      required: false
+  - type: textarea
+    id: reproduction-steps
+    attributes:
+      label: "Reproduction steps"
+      description: "Exact steps to reproduce — capture settings, decoder/HLA configuration, and commands or UI actions."
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true

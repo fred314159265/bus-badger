@@ -21,8 +21,11 @@ bus-badger-drivers.workspace = true
 bus-badger-decoders.workspace = true
 bus-badger-mcp.workspace = true
 bus-badger-script-runtime.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tauri = { version = "2", features = [] }
+ureq.workspace = true
 tauri-plugin-dialog = "2"
 tokio.workspace = true

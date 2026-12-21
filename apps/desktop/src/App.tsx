@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  dismissCrashReport,
   exportCaptureFile,
   findGlitches,
   getHostMemoryInfo,
   getMcpAllowLiveCapture,
   getRecentMcpActivity,
+  getTelemetryStatus,
+  listPendingCrashReports,
   isMcpBridgeAvailable,
   isTauriRuntime,
   listDevices,
@@ -25,7 +28,9 @@ import {
   runNativeDecoder,
   runScriptDecoder,
   saveSrFile,
+  sendCrashReportTelemetry,
   setMcpAllowLiveCapture as persistMcpAllowLiveCapture,
+  setTelemetryDecision,
   stopCapture,
   triggerTestMcpActivity,
   unwatchJsFile,
@@ -35,12 +40,15 @@ import {
   type BackendTriggerSpec,
   type CaptureProgressEvent,
   type CaptureSummaryResult,
+  type CrashReport,
   type FirmwareRequiredPayload,
   type HostMemoryInfo,
   type SrLoadProgressEvent,
+  type TelemetryStatus,
 } from "./backend/api";
 import { BottomWorkbench } from "./components/BottomWorkbench";
 import { ContextualBar } from "./components/ContextualBar";
+import { DiagnosticsModal } from "./components/DiagnosticsModal";
 import { ExportModal, serializeSessionJson } from "./components/ExportModal";
 import { FirmwareInstallModal } from "./components/FirmwareInstallModal";
 import { MinimapStrip } from "./components/MinimapStrip";
@@ -50,6 +58,7 @@ import {
   type JsStudioSyncSnapshot,
 } from "./components/StandaloneJsStudio";
 import { StatusBar } from "./components/StatusBar";
+import { TelemetryConsentModal } from "./components/TelemetryConsentModal";
 import { TopTabBar } from "./components/TopTabBar";
 import { TriggerMatrixDrawer } from "./components/TriggerMatrixDrawer";
 import { WaveformViewport } from "./components/WaveformViewport";
@@ -64,6 +73,12 @@ import {
   normalizeNativeOptions,
   pickDefaultDecoderChannels,
 } from "./utils/decoderConfig";
+import {
+  readPersistedBool,
+  readPersistedNumber,
+  saveCrashRecoverySnapshot,
+  writePersistedSetting,
+} from "./utils/diagnostics";
 import { sanitizeHardwareSettings } from "./utils/hardwareLimits";
 import { getSyntheticCapture } from "./backend/browserFallback";
 import { buildSrArchiveBytes } from "./utils/srWriter";
@@ -792,9 +807,13 @@ export function App() {
   });
   const [tabs, setTabs] = useState<CaptureTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>("");
-  const [gutterWidth, setGutterWidth] = useState<number>(216);
+  const [gutterWidth, setGutterWidth] = useState<number>(() =>
+    readPersistedNumber("bus-badger-gutter-width", 216, 140, 420)
+  );
   const [tabUiStateById, setTabUiStateById] = useState<Record<string, TabUiState>>({});
-  const [compactRows, setCompactRows] = useState<boolean>(false);
+  const [compactRows, setCompactRows] = useState<boolean>(() =>
+    readPersistedBool("bus-badger-compact-rows", false)
+  );
   const [showSampleDots, setShowSampleDots] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem("bus-badger-show-sample-dots") !== "false";
@@ -823,8 +842,16 @@ export function App() {
   const [workbenchWidth, setWorkbenchWidth] = useState<number>(440);
   const [capturingTabId, setCapturingTabId] = useState<string | null>(null);
 
-  const [autoRunJs, setAutoRunJs] = useState<boolean>(true);
+  const [autoRunJs, setAutoRunJs] = useState<boolean>(() =>
+    readPersistedBool("bus-badger-auto-run-js", true)
+  );
   const [exportOpen, setExportOpen] = useState<boolean>(false);
+  const [telemetryStatus, setTelemetryStatus] = useState<TelemetryStatus | null>(null);
+  const [telemetryModalMode, setTelemetryModalMode] =
+    useState<"first_run" | "info" | null>(null);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState<boolean>(false);
+  const [pendingCrashes, setPendingCrashes] = useState<CrashReport[]>([]);
+  const [crashBannerDismissed, setCrashBannerDismissed] = useState<boolean>(false);
   const [dragOverFile, setDragOverFile] = useState<boolean>(false);
   const [firmwarePrompt, setFirmwarePrompt] = useState<{
     payload: FirmwareRequiredPayload;
@@ -920,6 +947,128 @@ export function App() {
       // storage unavailable — preference simply won't persist
     }
   }, [showSampleDots]);
+
+  // Persist compact rows / auto-run JS / gutter width across sessions (v0.5.0)
+  useEffect(() => {
+    writePersistedSetting("bus-badger-compact-rows", compactRows);
+  }, [compactRows]);
+  useEffect(() => {
+    writePersistedSetting("bus-badger-auto-run-js", autoRunJs);
+  }, [autoRunJs]);
+  useEffect(() => {
+    writePersistedSetting("bus-badger-gutter-width", gutterWidth);
+  }, [gutterWidth]);
+
+  // Load telemetry status + pending crash reports on mount; first-run consent
+  // prompt only in Tauri (or ?telemetry_prompt=1) when undecided and not env-disabled.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [status, crashes] = await Promise.all([
+          getTelemetryStatus(),
+          listPendingCrashReports(),
+        ]);
+        if (cancelled) return;
+        setTelemetryStatus(status);
+        setPendingCrashes(crashes);
+        if (
+          (isTauriRuntime() || initialParams.get("telemetry_prompt") === "1") &&
+          status.decision === "undecided" &&
+          !status.env_disabled
+        ) {
+          setTelemetryModalMode("first_run");
+        }
+      } catch {
+        // Telemetry/crash loading is non-fatal — app remains fully usable offline.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [initialParams]);
+
+  // Debounced crash-recovery snapshot of unsaved JS decoder sources.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const scripts = tabs.flatMap((tab) =>
+        tab.analyzers
+          .filter((a) => a.source && a.source.length > 0)
+          .map((a) => ({
+            tabTitle: tab.title,
+            analyzerName: a.name,
+            kind: a.kind,
+            fileName: a.fileName,
+            source: a.source as string,
+          }))
+      );
+      saveCrashRecoverySnapshot(scripts);
+    }, 500);
+    return () => window.clearTimeout(timer);
+  }, [tabs]);
+
+  const handleTelemetryDecision = useCallback(
+    async (decision: "enabled" | "disabled") => {
+      try {
+        const next = await setTelemetryDecision(decision);
+        setTelemetryStatus(next);
+      } catch (err) {
+        notify(`Failed to save telemetry preference: ${String(err)}`);
+      } finally {
+        setTelemetryModalMode(null);
+      }
+    },
+    [notify]
+  );
+
+  const handleToggleTelemetry = useCallback(async () => {
+    if (!telemetryStatus || telemetryStatus.env_disabled) return;
+    const next = telemetryStatus.decision === "enabled" ? "disabled" : "enabled";
+    try {
+      setTelemetryStatus(await setTelemetryDecision(next));
+      notify(
+        next === "enabled"
+          ? "Anonymous crash & error reports enabled (scrubbed errors only)"
+          : "Anonymous crash & error reports disabled"
+      );
+    } catch (err) {
+      notify(`Failed to save telemetry preference: ${String(err)}`);
+    }
+  }, [notify, telemetryStatus]);
+
+  const latestCrash =
+    pendingCrashes.length > 0
+      ? [...pendingCrashes].sort((a, b) => b.timestamp_ms - a.timestamp_ms)[0]
+      : null;
+
+  const handleDismissCrashBanner = useCallback(async () => {
+    if (!latestCrash) return;
+    const id = latestCrash.id;
+    setPendingCrashes((prev) => prev.filter((c) => c.id !== id));
+    setCrashBannerDismissed(true);
+    try {
+      await dismissCrashReport(id);
+    } catch {
+      // Banner already dismissed locally; backend cleanup is best-effort here.
+    }
+  }, [latestCrash]);
+
+  const handleSendCrashReport = useCallback(async () => {
+    if (!latestCrash) return;
+    try {
+      const sent = await sendCrashReportTelemetry(latestCrash.id);
+      if (sent) {
+        setPendingCrashes((prev) =>
+          prev.map((c) => (c.id === latestCrash.id ? { ...c, telemetry_sent: true } : c))
+        );
+        notify("Crash report sent anonymously — thank you");
+      } else {
+        notify("Crash report was not sent (telemetry unavailable or disabled)");
+      }
+    } catch (err) {
+      notify(`Could not send crash report: ${String(err)}`);
+    }
+  }, [latestCrash, notify]);
 
   // Bootstrap initial tabs (Live 16ch DSLogic Plus + Offline 8ch demo_mixed.sr)
   useEffect(() => {
@@ -2942,6 +3091,7 @@ export function App() {
         onNewDemoTab={() => void handleNewTab("demo")}
         onOpenSrFile={() => void handleOpenSrFile()}
         onOpenExport={() => setExportOpen(true)}
+        onOpenDiagnostics={() => setDiagnosticsOpen(true)}
         onToggleTheme={() =>
           setTheme((prev) => {
             const next = prev === "dark" ? "light" : "dark";
@@ -2950,6 +3100,42 @@ export function App() {
           })
         }
       />
+
+      {/* Pending crash recovery banner (non-intrusive, dismissible) */}
+      {pendingCrashes.length > 0 && !crashBannerDismissed && latestCrash && (
+        <div className="crash-recovery-banner" role="status">
+          <span className="crash-recovery-banner-text">
+            <strong style={{ color: "var(--text-primary)" }}>
+              Previous crash detected ({pendingCrashes.length} pending):
+            </strong>{" "}
+            {latestCrash.source}: {latestCrash.message.slice(0, 160)}
+            {latestCrash.message.length > 160 ? "…" : ""}
+          </span>
+          <button
+            type="button"
+            className="btn-chip outlined"
+            onClick={() => setDiagnosticsOpen(true)}
+          >
+            Export &amp; Report Bug
+          </button>
+          {telemetryStatus?.effective_enabled && !latestCrash.telemetry_sent && (
+            <button
+              type="button"
+              className="btn-chip outlined"
+              onClick={() => void handleSendCrashReport()}
+            >
+              Send Report
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn-chip"
+            onClick={() => void handleDismissCrashBanner()}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* .sr Archive Load Progress Bar + Floating Status Card */}
       {loadingSr && (
@@ -3529,6 +3715,10 @@ export function App() {
           onToggleAutoRunJs={() => setAutoRunJs((v) => !v)}
           onToggleShowSampleDots={() => setShowSampleDots((v) => !v)}
           onNotify={notify}
+          telemetryStatus={telemetryStatus}
+          onToggleTelemetry={() => void handleToggleTelemetry()}
+          onOpenDiagnostics={() => setDiagnosticsOpen(true)}
+          onOpenTelemetryInfo={() => setTelemetryModalMode("info")}
         />
       </div>
 
@@ -3568,6 +3758,28 @@ export function App() {
           onSaveSr={handleSaveSrFile}
           onExportCapture={handleExportCapture}
           onClose={() => setExportOpen(false)}
+          onNotify={notify}
+        />
+      )}
+
+      {/* TELEMETRY CONSENT MODAL (first-run opt-in / settings info) */}
+      {telemetryModalMode !== null && telemetryStatus !== null && (
+        <TelemetryConsentModal
+          status={telemetryStatus}
+          mode={telemetryModalMode}
+          onDecide={(decision) => void handleTelemetryDecision(decision)}
+          onClose={() => setTelemetryModalMode(null)}
+        />
+      )}
+
+      {/* DIAGNOSTICS & REPORT BUG MODAL */}
+      {diagnosticsOpen && (
+        <DiagnosticsModal
+          tab={activeTab}
+          pendingCrashes={pendingCrashes}
+          viewportStart={activeTab.viewport.startSample}
+          viewportEnd={activeTab.viewport.endSample}
+          onClose={() => setDiagnosticsOpen(false)}
           onNotify={notify}
         />
       )}

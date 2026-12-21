@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Activity,
+  Bug,
   ChevronDown,
   Download,
   FileText,
@@ -24,6 +25,7 @@ interface TopTabBarProps {
   onNewDemoTab: () => void;
   onOpenSrFile: () => void;
   onOpenExport: () => void;
+  onOpenDiagnostics: () => void;
   onToggleTheme: () => void;
 }
 
@@ -37,6 +39,7 @@ export function TopTabBar({
   onNewDemoTab,
   onOpenSrFile,
   onOpenExport,
+  onOpenDiagnostics,
   onToggleTheme,
 }: TopTabBarProps) {
   const [plusOpen, setPlusOpen] = useState(false);
@@ -201,6 +204,16 @@ export function TopTabBar({
       </div>
 
       <div className="top-right-utils">
+        <button
+          type="button"
+          className="btn-icon"
+          onClick={onOpenDiagnostics}
+          title="Report Bug & Export Diagnostics"
+          aria-label="Report Bug and Export Diagnostics"
+        >
+          <Bug size={13} />
+        </button>
+
         <button
           type="button"
           className="btn-chip"
