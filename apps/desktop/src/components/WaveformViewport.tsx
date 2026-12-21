@@ -426,6 +426,13 @@ export function WaveformViewport({
   // Load 3x-overscanned waveform bins in a single batched binary IPC call (zero JSON, non-starving during drag)
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    if (tab.recordedSampleCount <= 0) {
+      if (binsCacheRef.current?.sessionId === tab.id) {
+        binsCacheRef.current = null;
+        setBinsCache(null);
+      }
+      return;
+    }
     const visibleChannelRows = rows.filter(
       (r): r is Extract<RenderRow, { kind: "channel" }> => r.kind === "channel"
     );
@@ -523,7 +530,7 @@ export function WaveformViewport({
       .filter((r): r is Extract<RenderRow, { kind: "channel" }> => r.kind === "channel")
       .map((r) => r.channel.index);
 
-    if (visibleChannelIndices.length === 0) {
+    if (visibleChannelIndices.length === 0 || tab.recordedSampleCount <= 0) {
       setActivityBounds({});
       return;
     }

@@ -619,13 +619,32 @@ fn send_job(agent: &ureq::Agent, job: &SendJob) {
         )
         .header("X-Sentry-Auth", job.auth_header.as_str())
         .send(job.envelope.as_slice());
-    if let Ok(mut response) = result {
-        let mut drain = Vec::new();
-        let _ = response
-            .body_mut()
-            .as_reader()
-            .take(MAX_RESPONSE_DRAIN_BYTES)
-            .read_to_end(&mut drain);
+    match result {
+        Ok(mut response) => {
+            let status = response.status().as_u16();
+            let mut drain = Vec::new();
+            let _ = response
+                .body_mut()
+                .as_reader()
+                .take(MAX_RESPONSE_DRAIN_BYTES)
+                .read_to_end(&mut drain);
+            if status >= 400 {
+                crate::append_desktop_log(
+                    "WARN",
+                    "telemetry:send",
+                    &format!("Sentry ingest returned HTTP {status}"),
+                );
+            }
+        }
+        Err(err) => {
+            let msg = match err {
+                ureq::Error::StatusCode(code) => {
+                    format!("Sentry ingest returned HTTP {code}")
+                }
+                other => format!("Sentry upload failed: {other}"),
+            };
+            crate::append_desktop_log("WARN", "telemetry:send", &msg);
+        }
     }
 }
 
@@ -1519,6 +1538,26 @@ mod tests {
         };
         assert!(manager.upload_crash_report(&report));
         assert_eq!(manager.dry_run_envelopes().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn envelope_includes_driver_id_tag_when_provided() {
+        let (manager, dir) = enabled_manager("driver_tag");
+        let envelope = manager
+            .build_sentry_envelope(
+                "backend",
+                "backend:run_capture",
+                "error",
+                "hardware I/O error: endpoint stalled",
+                None,
+                Some("dslogic"),
+            )
+            .unwrap();
+        let text = String::from_utf8_lossy(&envelope);
+        let event_line = text.lines().nth(2).unwrap();
+        let event: Value = serde_json::from_str(event_line).unwrap();
+        assert_eq!(event["tags"]["driver_id"], "dslogic");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -459,6 +459,7 @@ async fn run_capture(
         ),
     );
     let is_demo = request.device == "demo" || request.device == "demo:default";
+    let driver_id = request.device.split(':').next().unwrap_or(&request.device);
     // For physical USB devices, cancel any lingering capture and serialize access via
     // `hardware_lock` so rapid Space / Force-Trigger actions never collide on WinUSB.
     let _hw_guard = if !is_demo {
@@ -501,6 +502,14 @@ async fn run_capture(
             other => {
                 let msg = other.to_string();
                 append_desktop_log("ERROR", "backend:open_device", &msg);
+                state.telemetry.enqueue_error(
+                    "backend",
+                    "backend:open_device",
+                    "error",
+                    &msg,
+                    None,
+                    Some(driver_id),
+                );
                 msg
             }
         })?;
@@ -583,6 +592,14 @@ async fn run_capture(
             append_desktop_log("INFO", "backend:run_capture", &msg);
         } else {
             append_desktop_log("ERROR", "backend:run_capture", &msg);
+            state.telemetry.enqueue_error(
+                "backend",
+                "backend:run_capture",
+                "error",
+                &msg,
+                None,
+                Some(driver_id),
+            );
         }
         msg
     })?;
@@ -596,8 +613,32 @@ async fn run_capture(
         (store, info)
     })
     .await
-    .map_err(|e| format!("capture worker failed: {e}"))?;
-    state.insert_session(session_id.clone(), store)?;
+    .map_err(|e| {
+        let msg = format!("capture worker failed: {e}");
+        append_desktop_log("ERROR", "backend:run_capture", &msg);
+        state.telemetry.enqueue_error(
+            "backend",
+            "backend:run_capture",
+            "error",
+            &msg,
+            None,
+            Some(driver_id),
+        );
+        msg
+    })?;
+    state
+        .insert_session(session_id.clone(), store)
+        .inspect_err(|msg| {
+            append_desktop_log("ERROR", "backend:run_capture", msg);
+            state.telemetry.enqueue_error(
+                "backend",
+                "backend:run_capture",
+                "error",
+                msg,
+                None,
+                Some(driver_id),
+            );
+        })?;
     let _ = app.emit(
         "capture-progress",
         CaptureProgressEvent {

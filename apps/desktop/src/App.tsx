@@ -920,9 +920,12 @@ export function App() {
     stop: () => {},
   });
 
-  const notify = useCallback((msg: string) => {
+  const notify = useCallback((msg: string, opts?: { reportTelemetry?: boolean }) => {
     setToast(msg);
-    if (/failed|error|timed out|overflow|invalid|unknown/i.test(msg)) {
+    if (
+      opts?.reportTelemetry !== false &&
+      /failed|error|timed out|overflow|invalid|unknown/i.test(msg)
+    ) {
       logFrontendEvent("ui.toast", msg, "ERROR");
     }
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -2414,7 +2417,7 @@ export function App() {
               notify("Capture stopped");
             }
           } else {
-            notify(`Hardware capture failed: ${msg}`);
+            notify(`Hardware capture failed: ${msg}`, { reportTelemetry: false });
           }
         } finally {
           const doForceRestart = forceRestartRef.current;
@@ -3742,7 +3745,9 @@ export function App() {
               await navigator.clipboard.writeText(cliCommand);
               notify(`Copied CLI: ${cliCommand}`);
             } catch {
-              notify("Clipboard write failed — copy the CLI command manually");
+              notify("Clipboard write failed — copy the CLI command manually", {
+                reportTelemetry: false,
+              });
             }
           })();
         }}
