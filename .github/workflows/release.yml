@@ -24,7 +24,7 @@ jobs:
     outputs:
       publish_tag: ${{ steps.resolve.outputs.publish_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve release tag
         id: resolve
@@ -50,7 +50,7 @@ jobs:
             libssl-dev \
             patchelf
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -72,10 +72,10 @@ jobs:
     if: needs.verify.outputs.publish_tag != ''
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Create or update GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.verify.outputs.publish_tag }}
           name: "Bus Badger ${{ needs.verify.outputs.publish_tag }}"
@@ -106,26 +106,27 @@ jobs:
         include:
           - label: Windows x64
             os: windows-latest
-            target: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
+            cache_key: windows-x64
             bundle_args: ""
+            secondary_bundle_args: ""
             artifact_name: bus-badger-desktop-windows-x64
-          - label: macOS Apple Silicon (arm64)
+          - label: macOS (arm64 + x64)
             os: macos-latest
-            target: aarch64-apple-darwin
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            cache_key: macos
             bundle_args: "--target aarch64-apple-darwin"
-            artifact_name: bus-badger-desktop-macos-arm64
-          - label: macOS Intel (x64)
-            os: macos-latest
-            target: x86_64-apple-darwin
-            bundle_args: "--target x86_64-apple-darwin"
-            artifact_name: bus-badger-desktop-macos-x64
+            secondary_bundle_args: "--target x86_64-apple-darwin"
+            artifact_name: bus-badger-desktop-macos
           - label: Linux x64
             os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
+            cache_key: linux-x64
             bundle_args: ""
+            secondary_bundle_args: ""
             artifact_name: bus-badger-desktop-linux-x64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux Tauri bundling dependencies
         if: runner.os == 'Linux'
@@ -145,7 +146,7 @@ jobs:
             patchelf \
             xdg-utils
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -157,11 +158,11 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: desktop-${{ matrix.target }}
+          key: desktop-${{ matrix.cache_key }}
 
       - name: Build Tauri desktop bundles (and publish to GitHub Release)
         if: needs.verify.outputs.publish_tag != ''
@@ -178,6 +179,21 @@ jobs:
           prerelease: false
           args: ${{ matrix.bundle_args }}
 
+      - name: Build secondary Tauri desktop bundles (and publish to GitHub Release)
+        if: needs.verify.outputs.publish_tag != '' && matrix.secondary_bundle_args != ''
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUS_BADGER_SENTRY_DSN: ${{ secrets.BUS_BADGER_SENTRY_DSN }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ needs.verify.outputs.publish_tag }}
+          releaseName: "Bus Badger ${{ needs.verify.outputs.publish_tag }}"
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.secondary_bundle_args }}
+
       - name: Build Tauri desktop bundles (artifact-only)
         if: needs.verify.outputs.publish_tag == ''
         uses: tauri-apps/tauri-action@v0
@@ -189,8 +205,19 @@ jobs:
           projectPath: apps/desktop
           args: ${{ matrix.bundle_args }}
 
+      - name: Build secondary Tauri desktop bundles (artifact-only)
+        if: needs.verify.outputs.publish_tag == '' && matrix.secondary_bundle_args != ''
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUS_BADGER_SENTRY_DSN: ${{ secrets.BUS_BADGER_SENTRY_DSN }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        with:
+          projectPath: apps/desktop
+          args: ${{ matrix.secondary_bundle_args }}
+
       - name: Upload desktop bundle artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
           path: |
@@ -212,65 +239,80 @@ jobs:
         include:
           - label: Windows x64
             os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive_name: bus-badger-cli-windows-x64.zip
+            targets: x86_64-pc-windows-msvc
+            cache_key: windows-x64
+            artifact_name: bus-badger-cli-windows-x64
             bin_name: bus-badger-cli.exe
-          - label: macOS Apple Silicon (arm64)
+            archive_specs: "x86_64-pc-windows-msvc:bus-badger-cli-windows-x64.zip"
+          - label: macOS (arm64 + x64)
             os: macos-latest
-            target: aarch64-apple-darwin
-            archive_name: bus-badger-cli-macos-arm64.tar.gz
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            cache_key: macos
+            artifact_name: bus-badger-cli-macos
             bin_name: bus-badger-cli
-          - label: macOS Intel (x64)
-            os: macos-latest
-            target: x86_64-apple-darwin
-            archive_name: bus-badger-cli-macos-x64.tar.gz
-            bin_name: bus-badger-cli
+            archive_specs: "aarch64-apple-darwin:bus-badger-cli-macos-arm64.tar.gz x86_64-apple-darwin:bus-badger-cli-macos-x64.tar.gz"
           - label: Linux x64
             os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            archive_name: bus-badger-cli-linux-x64.tar.gz
+            targets: x86_64-unknown-linux-gnu
+            cache_key: linux-x64
+            artifact_name: bus-badger-cli-linux-x64
             bin_name: bus-badger-cli
+            archive_specs: "x86_64-unknown-linux-gnu:bus-badger-cli-linux-x64.tar.gz"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: cli-${{ matrix.target }}
+          key: cli-${{ matrix.cache_key }}
 
-      - name: Build release CLI binary
-        run: cargo build --release --package bus-badger-cli --target ${{ matrix.target }}
-
-      - name: Package CLI archive (Windows)
+      - name: Build and package CLI archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist-cli | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" dist-cli/
-          Copy-Item README.md dist-cli/
-          Compress-Archive -Path dist-cli/* -DestinationPath "${{ matrix.archive_name }}" -Force
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          foreach ($spec in ("${{ matrix.archive_specs }}" -split ' ')) {
+            $parts = $spec -split ':', 2
+            $target = $parts[0]
+            $archive = $parts[1]
+            cargo build --release --package bus-badger-cli --target $target
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (Test-Path dist-cli) { Remove-Item -Recurse -Force dist-cli }
+            New-Item -ItemType Directory -Force -Path dist-cli | Out-Null
+            Copy-Item "target/$target/release/${{ matrix.bin_name }}" dist-cli/
+            Copy-Item README.md dist-cli/
+            Compress-Archive -Path dist-cli/* -DestinationPath "release-assets/$archive" -Force
+          }
 
-      - name: Package CLI archive (macOS / Linux)
+      - name: Build and package CLI archive (macOS / Linux)
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          mkdir -p dist-cli
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" dist-cli/
-          cp README.md dist-cli/
-          tar -czf "${{ matrix.archive_name }}" -C dist-cli .
+          set -euo pipefail
+          mkdir -p release-assets
+          for spec in ${{ matrix.archive_specs }}; do
+            target="${spec%%:*}"
+            archive="${spec#*:}"
+            cargo build --release --package bus-badger-cli --target "$target"
+            rm -rf dist-cli
+            mkdir -p dist-cli
+            cp "target/${target}/release/${{ matrix.bin_name }}" dist-cli/
+            cp README.md dist-cli/
+            tar -czf "release-assets/${archive}" -C dist-cli .
+          done
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.archive_name }}
-          path: ${{ matrix.archive_name }}
+          name: ${{ matrix.artifact_name }}
+          path: release-assets/*
 
       - name: Attach CLI binary to GitHub Release
         if: needs.verify.outputs.publish_tag != ''
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.verify.outputs.publish_tag }}
-          files: ${{ matrix.archive_name }}
+          files: release-assets/*
