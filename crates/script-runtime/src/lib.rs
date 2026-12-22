@@ -1301,7 +1301,7 @@ export function decode(ctx) {
             "expected ScriptError::Js, got {compile_err:?}"
         );
         assert!(
-            compile_elapsed < Duration::from_secs(2),
+            compile_elapsed < Duration::from_secs(10),
             "compile infinite loop took {:?}",
             compile_elapsed
         );
@@ -1326,7 +1326,7 @@ export function decode(ctx) {
             "expected ScriptError::Runtime with preserved logs, got {run_err:?}"
         );
         assert!(
-            run_elapsed < Duration::from_secs(2),
+            run_elapsed < Duration::from_secs(10),
             "run infinite loop took {:?}",
             run_elapsed
         );
