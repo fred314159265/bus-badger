@@ -112,7 +112,7 @@ jobs:
             secondary_bundle_args: ""
             artifact_name: bus-badger-desktop-windows-x64
           - label: macOS (arm64 + x64)
-            os: macos-latest
+            os: macos-15-intel
             targets: aarch64-apple-darwin,x86_64-apple-darwin
             cache_key: macos
             bundle_args: "--target aarch64-apple-darwin"
@@ -245,7 +245,7 @@ jobs:
             bin_name: bus-badger-cli.exe
             archive_specs: "x86_64-pc-windows-msvc:bus-badger-cli-windows-x64.zip"
           - label: macOS (arm64 + x64)
-            os: macos-latest
+            os: macos-15-intel
             targets: aarch64-apple-darwin,x86_64-apple-darwin
             cache_key: macos
             artifact_name: bus-badger-cli-macos
