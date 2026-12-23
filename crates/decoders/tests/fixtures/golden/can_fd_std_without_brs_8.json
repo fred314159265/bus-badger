@@ -17,6 +17,6 @@
     "generated_by": "tools/regen_goldens.py (re-shapes the oracle dump; see README.md)"
   },
   "events": [
-    {"k":"frame","s":4007,"ext":false,"fd":true,"rtr":false,"data":[0,1,2,3,4,5,6,7],"id":66,"dlc":8,"crc":27962996,"ack":true,"e":17319}
+    {"k":"frame","s":4007,"ext":false,"fd":true,"rtr":false,"data":[0,1,2,3,4,5,6,7],"id":66,"brs":false,"esi":false,"dlc":8,"crc":27962996,"crc_type":"CRC-17","ack":true,"e":17319}
   ]
 }

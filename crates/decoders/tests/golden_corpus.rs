@@ -14,8 +14,11 @@
 mod common;
 
 use bus_badger_core::DecodedFrame;
-use common::{golden_names, load_capture, load_golden, run_decoder, Golden};
-use serde_json::Value;
+use common::{
+    can_fd_crc_field, can_fd_reference_bits, golden_names, load_capture, load_golden, run_decoder,
+    Golden,
+};
+use serde_json::{json, Value};
 
 /// One decoded fact in the vocabulary shared by both tools.
 #[derive(Debug, Clone, PartialEq)]
@@ -400,9 +403,19 @@ fn normalise_can_expected(golden: &Golden, end_tolerance: u64) -> Vec<Event> {
         .map(|ev| {
             assert_eq!(kind(ev), "frame", "unknown can golden event kind");
             if ev["fd"].as_bool() == Some(true) {
-                // Deliberate difference: sigrok decodes CAN FD; this decoder is CAN 2.0 only
-                // and must say so explicitly instead of reporting a CRC or stuff error.
-                return Event::new("can_fd_frame_not_supported").at("start", u(ev, "s"), 0);
+                return Event::new(can_fd_frame_facts(
+                    u(ev, "id"),
+                    ev["ext"].as_bool().expect("ext"),
+                    ev["brs"].as_bool().expect("brs"),
+                    ev["esi"].as_bool().expect("esi"),
+                    u(ev, "dlc"),
+                    &value_list(&ev["data"]),
+                    u(ev, "crc"),
+                    ev["crc_type"].as_str().expect("crc_type"),
+                    ev["ack"].as_bool().expect("ack"),
+                ))
+                .at("start", u(ev, "s"), 0)
+                .at("end", u(ev, "e"), end_tolerance);
             }
             Event::new(can_frame_facts(
                 u(ev, "id"),
@@ -434,10 +447,72 @@ fn normalise_can_actual(frames: &[DecodedFrame], end_tolerance: u64) -> Vec<Even
             ))
             .at("start", f.start_sample, 0)
             .at("end", f.end_sample, end_tolerance),
-            "can_fd" => Event::new("can_fd_frame_not_supported").at("start", f.start_sample, 0),
+            "can_fd_frame" => {
+                let data = value_list(&f.fields["data"]);
+                let crc_bits = field_u64(f, "crc_bits") as u32;
+                // The oracle reports the CRC field as transmitted, fixed stuff bits and all.
+                // Rebuild that from what we decoded; it only works for a field without
+                // errors, which is what `can_fd_frame` says it is.
+                assert!(field_bool(f, "stuff_count_parity_ok") && field_bool(f, "fixed_stuff_ok"));
+                let crc_field = can_fd_crc_field(
+                    can_fd_last_bit_before_crc_field(field_u64(f, "dlc"), &data),
+                    field_u64(f, "stuff_count") as u8,
+                    field_u64(f, "crc"),
+                    crc_bits,
+                );
+                Event::new(can_fd_frame_facts(
+                    field_u64(f, "id"),
+                    field_bool(f, "extended"),
+                    field_bool(f, "brs"),
+                    field_bool(f, "esi"),
+                    field_u64(f, "dlc"),
+                    &data,
+                    crc_field,
+                    &format!("CRC-{crc_bits}"),
+                    field_bool(f, "ack"),
+                ))
+                .at("start", f.start_sample, 0)
+                .at("end", f.end_sample, end_tolerance)
+            }
             other => Event::new(format!("{other} ({})", f.label)).at("start", f.start_sample, 0),
         })
         .collect()
+}
+
+// ---- CAN FD ----
+//
+// Deliberate difference: libsigrokdecode does not take the CAN FD CRC field apart. Its "CRC-17
+// sequence" / "CRC-21 sequence" value is the whole field as transmitted: a fixed stuff bit,
+// the stuff count (3 bits, Gray coded) and its parity bit, then the CRC with a fixed stuff bit
+// before every group of four bits (27 or 32 bits in total). It verifies none of it. We report
+// stuff count, parity, CRC and the validity of the fixed stuff bits separately and check all
+// of them. To compare, the transmitted field is rebuilt from our decoded values
+// (`common::can_fd_crc_field`); and `can_fd_real_frames_carry_the_crc_the_standard_prescribes`
+// computes what the field must be from the frame contents alone, independently of both
+// decoders.
+
+#[allow(clippy::too_many_arguments)]
+fn can_fd_frame_facts(
+    id: u64,
+    ext: bool,
+    brs: bool,
+    esi: bool,
+    dlc: u64,
+    data: &[u64],
+    crc_field: u64,
+    crc_type: &str,
+    ack: bool,
+) -> String {
+    format!(
+        "fd_frame id=0x{id:X} ext={ext} brs={brs} esi={esi} dlc={dlc} data=[{}] crc_field=0x{crc_field:X} ({crc_type}) ack={ack}",
+        hex_list(data)
+    )
+}
+
+/// The last bit of the data field (of the DLC when there is no data): the bit the first
+/// fixed stuff bit of the CRC field is the inverse of.
+fn can_fd_last_bit_before_crc_field(dlc: u64, data: &[u64]) -> u8 {
+    (data.last().copied().unwrap_or(dlc) & 1) as u8
 }
 
 /// CRC-15 of a CAN frame for the test side, written as polynomial long division so that it
@@ -781,6 +856,309 @@ fn dallas_crc8(bytes: &[u8]) -> u8 {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Decoders compared event by event in the oracle's own shape (I2S, SWD)
+// ---------------------------------------------------------------------------------------------
+//
+// For these protocols both tools place every position on a clock edge, so there are no
+// tolerances: our frames are converted into exactly the JSON events `regen_goldens.py` writes
+// and must be equal to them. That also allows long dumps to be checked in full without storing
+// them: the golden file holds the first events plus the event count and a digest of the whole
+// dump (`oracle_digest`), and the same digest is computed over our events.
+
+fn event(pairs: &[(&str, Value)]) -> Value {
+    Value::Object(pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+}
+
+/// One event as canonical JSON: sorted keys, no spaces (the form `regen_goldens.py` digests).
+fn canonical_line(event: &Value) -> String {
+    let sorted: std::collections::BTreeMap<&String, &Value> =
+        event.as_object().expect("event is an object").iter().collect();
+    serde_json::to_string(&sorted).expect("event serialises")
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+/// Compare our events with the oracle's: the stored events one by one, then (when the golden
+/// file has one) the count and digest of the whole dump.
+fn compare_exact(golden: &Golden, actual: &[Value]) -> Result<(), String> {
+    let name = &golden.name;
+    let in_stored_part = |ev: &&Value| golden.compare_until.is_none_or(|limit| u(ev, "s") <= limit);
+    let head: Vec<&Value> = actual.iter().filter(in_stored_part).collect();
+    for (idx, (exp, act)) in golden.events.iter().zip(&head).enumerate() {
+        if canonical_line(exp) != canonical_line(act) {
+            let context = |events: &[&Value]| {
+                (idx.saturating_sub(2)..(idx + 3).min(events.len()))
+                    .map(|i| format!("      {} [{i}] {}", if i == idx { ">>" } else { "  " }, canonical_line(events[i])))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            return Err(format!(
+                "{name}: event #{idx} differs\n    oracle (libsigrokdecode):\n{}\n    bus-badger ({}):\n{}",
+                context(&golden.events.iter().collect::<Vec<_>>()),
+                golden.decoder,
+                context(&head)
+            ));
+        }
+    }
+    if golden.events.len() != head.len() {
+        let idx = golden.events.len().min(head.len());
+        return Err(format!(
+            "{name}: oracle has {} stored events, bus-badger has {} in the same span; first unmatched: oracle {:?}, bus-badger {:?}",
+            golden.events.len(),
+            head.len(),
+            golden.events.get(idx).map(canonical_line),
+            head.get(idx).map(|e| canonical_line(e)),
+        ));
+    }
+    if let Some(digest) = &golden.oracle_digest {
+        let text: String = actual.iter().map(|e| canonical_line(e) + "\n").collect();
+        let ours = format!("{:016x}", fnv1a64(text.as_bytes()));
+        if actual.len() != digest.events || ours != digest.fnv1a64 {
+            return Err(format!(
+                "{name}: the stored events match, but the whole dump does not: oracle has {} events with digest {}, bus-badger has {} events with digest {ours}",
+                digest.events,
+                digest.fnv1a64,
+                actual.len()
+            ));
+        }
+    } else {
+        assert!(golden.compare_until.is_none(), "{name}: truncated golden file without a digest");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// I2S
+// ---------------------------------------------------------------------------------------------
+
+/// Both tools: a word runs from the falling SCK edge before its first bit to the falling SCK
+/// edge after its last bit, and (with no word size configured) consists of every bit clocked
+/// between two WS changes. No deliberate differences.
+fn i2s_actual_events(frames: &[DecodedFrame]) -> Vec<Value> {
+    frames
+        .iter()
+        .map(|f| match f.frame_type.as_str() {
+            k @ ("left" | "right") => event(&[
+                ("k", k.into()),
+                ("s", f.start_sample.into()),
+                ("e", f.end_sample.into()),
+                ("v", field_u64(f, "value").into()),
+            ]),
+            // sigrok's wording for the same condition.
+            "word_length_mismatch" => event(&[
+                ("k", "warning".into()),
+                ("s", f.start_sample.into()),
+                ("e", f.end_sample.into()),
+                (
+                    "text",
+                    format!(
+                        "Received {}-bit word, expected {}-bit word",
+                        field_u64(f, "bits"),
+                        field_u64(f, "previous_bits")
+                    )
+                    .into(),
+                ),
+            ]),
+            other => panic!("unmapped i2s frame type '{other}': {f:?}"),
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// SWD
+// ---------------------------------------------------------------------------------------------
+//
+// Both tools sample what the host sends on rising SWCLK edges and what the target sends on
+// falling ones, and place every position on such an edge, so the comparison is exact. The
+// oracle's two outputs are both used: its annotations (request, ACK, data, line reset,
+// JTAG-to-SWD) against our row-0 frames, and its transaction packets against our row-1
+// `transaction` frames.
+//
+// sigrok-test runs the oracle with `initial_pin swclk=0`, which makes a capture that starts
+// with SWCLK high start with a rising edge. We count the clock cycle a range starts in for
+// our own reason (see `swd.rs`), with the same result: the two FTDI captures start on the
+// first clock of a 50-clock line reset, and both tools report it from sample 0.
+//
+// Deliberate differences:
+//
+// * Names. The oracle uses the ADIv5.0 names; we use the ADIv5.2 ones: DPIDR for its
+//   `IDCODE`, and TARGETSEL for its `W RESERVED`. `swd_oracle_request_text` maps them.
+// * The data phase after WAIT or FAULT (only present with overrun detection on). The oracle
+//   starts reading it one clock too early: it sets the same one-edge turnaround for reads
+//   and writes there, where a write has two (the rest of the ACK cycle, then the
+//   turnaround) and a read none. `regen_goldens.py` therefore keeps its reading out of the
+//   events (the ACK and transaction carry `data_phase` instead), and
+//   `swd_ignored_data_phases_are_read_one_clock_later_than_the_oracle_reads_them` shows
+//   who is right from the capture itself.
+// * The data of a transaction that was not acknowledged with OK. The oracle's packet repeats
+//   the value of the transaction before; no data was transferred, and ours has none.
+// * The SWD-to-JTAG select sequence (0xE73C). The oracle only knows JTAG-to-SWD. The ST-Link
+//   capture `swd_stlink_init_write_0xabbabeeb` has one, between two line resets; the oracle
+//   passes over it, and because the sequence ends in three 1 bits its second line reset
+//   starts three clocks before ours. `swd_actual_events` reproduces that start from the
+//   capture's clock edges, so the difference is pinned rather than tolerated, and
+//   `swd_real_captures_contain_what_the_report_says` pins the sequence itself.
+// * Request parity. The oracle computes it and discards the result; we flag a request whose
+//   parity bit is wrong. No real capture has one (asserted below), so this is tested with
+//   synthetic input only.
+
+/// The text of the oracle's request annotation for one of our `request` frames.
+fn swd_oracle_request_text(f: &DecodedFrame) -> String {
+    let read = f.fields["direction"] == "read";
+    let address = field_u64(f, "address");
+    if f.fields["port"] == "AP" {
+        return format!("{} AP{address:x}", if read { "R" } else { "W" });
+    }
+    let register = f.fields["register"].as_str();
+    match (read, address, register) {
+        (true, 0x0, Some("DPIDR")) => "IDCODE".into(),
+        (true, 0x4, Some(name @ ("CTRL/STAT" | "DLCR"))) => format!("R {name}"),
+        (true, 0x8, Some("RESEND")) => "RESEND".into(),
+        (true, 0xC, Some("RDBUFF")) => "RDBUFF".into(),
+        (false, 0x0, Some("ABORT")) => "W ABORT".into(),
+        (false, 0x4, Some(name @ ("CTRL/STAT" | "DLCR"))) => format!("W {name}"),
+        (false, 0x8, Some("SELECT")) => "W SELECT".into(),
+        (false, 0xC, Some("TARGETSEL")) => "W RESERVED".into(),
+        other => panic!("the oracle has no name for {other:?}: {f:?}"),
+    }
+}
+
+fn swd_oracle_ack(f: &DecodedFrame) -> &str {
+    match f.fields["ack"].as_str().expect("ack is a string") {
+        "NO_REPLY" => "NOREPLY",
+        "INVALID" => "ERROR",
+        other => other,
+    }
+}
+
+fn swd_actual_events(golden: &Golden, frames: &[DecodedFrame]) -> Vec<Value> {
+    let capture = load_capture(&golden.capture);
+    let swclk = golden.channels["swclk"];
+    let mut events = Vec::new();
+    // End of the transaction the frames at hand belong to: the clock edge of its last bit.
+    let mut transaction_end = 0u64;
+    // A SWD-to-JTAG sequence that the next line reset follows directly.
+    let mut sequence_before: Option<&DecodedFrame> = None;
+    for (idx, f) in frames.iter().enumerate() {
+        let span = [("s", Value::from(f.start_sample)), ("e", Value::from(f.end_sample))];
+        let sequence = sequence_before.take();
+        match f.frame_type.as_str() {
+            "swd_to_jtag" => sequence_before = Some(f),
+            "line_reset" if sequence.is_some() => {
+                // The oracle does not know the sequence, so the three 1 bits it ends with
+                // (0xE73C, least significant bit first) are the start of its line reset.
+                let sequence = sequence.unwrap();
+                let rising: Vec<u64> = capture
+                    .edges_in_range(swclk, sequence.start_sample, f.start_sample + 1, None)
+                    .expect("clock edges")
+                    .into_iter()
+                    .filter(|edge| edge.level == 1)
+                    .map(|edge| edge.sample)
+                    .collect();
+                assert_eq!(rising.len(), 17, "16 sequence bits, then the first bit of the line reset");
+                assert_eq!((rising[0], rising[15]), (sequence.start_sample, sequence.end_sample));
+                events.push(event(&[("k", "line_reset".into()), ("s", rising[13].into()), span[1].clone()]));
+            }
+            k @ ("line_reset" | "jtag_to_swd") => {
+                events.push(event(&[("k", k.into()), span[0].clone(), span[1].clone()]));
+            }
+            "request" => {
+                assert!(
+                    field_bool(f, "parity_ok"),
+                    "a request with a parity error in a real capture; the oracle cannot say so: {f:?}"
+                );
+                events.push(event(&[
+                    ("k", "request".into()),
+                    span[0].clone(),
+                    span[1].clone(),
+                    ("dir", f.fields["direction"].clone()),
+                    ("text", swd_oracle_request_text(f).into()),
+                ]));
+            }
+            "ack" => {
+                let mut pairs = vec![
+                    ("k", Value::from("ack")),
+                    span[0].clone(),
+                    span[1].clone(),
+                    ("ack", swd_oracle_ack(f).into()),
+                ];
+                let ignored_data_follows = frames
+                    .get(idx + 1)
+                    .is_some_and(|next| next.frame_type == "data" && field_bool(next, "ignored"));
+                if ignored_data_follows {
+                    pairs.push(("data_phase", true.into()));
+                }
+                events.push(event(&pairs));
+            }
+            "data" => {
+                if field_bool(f, "ignored") {
+                    continue;
+                }
+                let value = field_u64(f, "value");
+                events.push(event(&[
+                    ("k", "data".into()),
+                    span[0].clone(),
+                    span[1].clone(),
+                    ("v", value.into()),
+                ]));
+                if !field_bool(f, "parity_ok") {
+                    // The oracle: "<expected><received>" at the clock edge of the parity bit.
+                    let expected = (value as u32).count_ones() % 2;
+                    events.push(event(&[
+                        ("k", "parity_error".into()),
+                        ("s", transaction_end.into()),
+                        ("text", format!("{expected}{}", field_u64(f, "parity")).into()),
+                    ]));
+                }
+            }
+            "transaction" => {
+                transaction_end = f.end_sample;
+                let ack = swd_oracle_ack(f);
+                let mut pairs = vec![
+                    ("k", Value::from("transaction")),
+                    span[0].clone(),
+                    ("port", f.fields["port"].clone()),
+                    ("dir", f.fields["direction"].clone()),
+                    ("addr", f.fields["address"].clone()),
+                    ("ack", ack.into()),
+                ];
+                if ack == "OK" {
+                    pairs.push(span[1].clone());
+                    pairs.push(("data", f.fields["value"].clone()));
+                } else if f.fields.contains_key("ignored_value") {
+                    pairs.push(("data_phase", true.into()));
+                } else {
+                    assert!(
+                        !f.fields.contains_key("value"),
+                        "data without an OK acknowledgement (TARGETSEL) in a real capture; the oracle cannot say so: {f:?}"
+                    );
+                    pairs.push(span[1].clone());
+                }
+                events.push(event(&pairs));
+            }
+            other => panic!("unmapped swd frame type '{other}': {f:?}"),
+        }
+    }
+    // The order `regen_goldens.py` stores events in.
+    let order = |ev: &Value| {
+        let rank = ["line_reset", "jtag_to_swd", "request", "transaction", "ack", "data", "parity_error"]
+            .iter()
+            .position(|k| *k == kind(ev))
+            .expect("known kind");
+        (u(ev, "s"), rank)
+    };
+    events.sort_by_key(order);
+    events
+}
+
+// ---------------------------------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------------------------------
 
@@ -850,6 +1228,12 @@ fn check_case(name: &str) -> Result<(), String> {
     }
     if CAN_UNDERSAMPLED_CASES.contains(&name) {
         return check_can_undersampled_case(name).map(|_| ());
+    }
+    if golden.decoder == "i2s" {
+        return compare_exact(&golden, &i2s_actual_events(&run_decoder(&golden)));
+    }
+    if golden.decoder == "swd" {
+        return compare_exact(&golden, &swd_actual_events(&golden, &run_decoder(&golden)));
     }
     let capture = load_capture(&golden.capture);
     let mut frames = run_decoder(&golden);
@@ -957,7 +1341,25 @@ const CAN_CASES: &[&str] = &[
     "can_mcp2515_125k_bus_load_25percent",
     "can_nmea2000_250k_undersampled",
     "can_fd_std_without_brs_8",
+    "can_fd_std_brs_8",
+    "can_fd_std_without_brs_64",
+    "can_fd_std_brs_64",
+    "can_fd_ext_without_brs_8",
     "can_fd_ext_brs_8",
+    "can_fd_ext_without_brs_64",
+    "can_fd_ext_brs_64",
+];
+
+/// The CAN FD captures: one frame each, sent by a PEAK PCAN-USB Pro FD in ISO mode.
+const CAN_FD_CASES: &[&str] = &[
+    "can_fd_std_without_brs_8",
+    "can_fd_std_brs_8",
+    "can_fd_std_without_brs_64",
+    "can_fd_std_brs_64",
+    "can_fd_ext_without_brs_8",
+    "can_fd_ext_brs_8",
+    "can_fd_ext_without_brs_64",
+    "can_fd_ext_brs_64",
 ];
 
 /// CAN cases compared by `check_can_undersampled_case` instead of event by event.
@@ -968,6 +1370,16 @@ const ONEWIRE_CASES: &[&str] = &[
     "onewire_owfs_owdir",
     "onewire_owfs_ds28ea00",
     "onewire_2xds18b20",
+];
+
+const I2S_CASES: &[&str] = &["i2s_2ch_32bit_8khz_no_samplerate", "i2s_2ch_32bit_8khz"];
+
+const SWD_CASES: &[&str] = &[
+    "swd_ftdi_init_noreply",
+    "swd_ftdi_init_write_0xabbabeeb",
+    "swd_ftdi_init_wait_fault",
+    "swd_stlink_init_write_0xabbabeeb",
+    "swd_stlink_wait_retry",
 ];
 
 #[test]
@@ -995,6 +1407,16 @@ fn onewire_matches_libsigrokdecode_on_real_captures() {
     check_cases(ONEWIRE_CASES);
 }
 
+#[test]
+fn i2s_matches_libsigrokdecode_on_real_captures() {
+    check_cases(I2S_CASES);
+}
+
+#[test]
+fn swd_matches_libsigrokdecode_on_real_captures() {
+    check_cases(SWD_CASES);
+}
+
 /// Pins how much of the undersampled NMEA 2000 capture is actually verified, so that the
 /// comparison in `check_can_undersampled_case` cannot quietly become vacuous.
 #[test]
@@ -1016,6 +1438,55 @@ fn can_undersampled_capture_recovers_every_frame_the_oracle_received_intact() {
             ours_valid_not_in_oracle: 3,
         }
     );
+}
+
+/// Known-answer test for CRC-17, CRC-21, the stuff count and the fixed stuff bits against
+/// real hardware: for each real CAN FD frame, the CRC field the standard prescribes for its
+/// contents (computed by `common::can_fd_reference_bits`, which shares nothing with the decoder)
+/// must be the field that was on the wire (as the oracle read it), and the decoder must have
+/// taken that field apart correctly.
+#[test]
+fn can_fd_real_frames_carry_the_crc_the_standard_prescribes() {
+    let (mut crc17_frames, mut crc21_frames) = (0, 0);
+    for name in CAN_FD_CASES {
+        let golden = load_golden(name);
+        let frames = run_decoder(&golden);
+        assert_eq!((golden.events.len(), frames.len()), (1, 1), "{name}");
+        let (ev, frame) = (&golden.events[0], &frames[0]);
+        let data = value_list(&ev["data"]);
+        let expected = can_fd_reference_bits(
+            u(ev, "id") as u32,
+            ev["ext"].as_bool().unwrap(),
+            ev["brs"].as_bool().unwrap(),
+            ev["esi"].as_bool().unwrap(),
+            u(ev, "dlc") as u8,
+            &data.iter().map(|b| *b as u8).collect::<Vec<u8>>(),
+        );
+        let stuff_bits = expected.stuff_bits;
+        assert_eq!(
+            u(ev, "crc"),
+            expected.crc_field,
+            "{name}: CRC field on the wire (oracle) vs. the one computed from the frame contents"
+        );
+
+        assert_eq!(frame.frame_type, "can_fd_frame", "{name}: {frame:?}");
+        assert_eq!(frame.severity, bus_badger_core::FrameSeverity::Normal, "{name}");
+        assert_eq!(field_u64(frame, "stuff_bits") as usize, stuff_bits, "{name}");
+        assert_eq!(field_u64(frame, "stuff_count") as usize, stuff_bits % 8, "{name}");
+        assert_eq!(field_u64(frame, "stuff_count_expected") as usize, stuff_bits % 8, "{name}");
+        assert_eq!(field_u64(frame, "crc"), field_u64(frame, "crc_expected"), "{name}");
+        for flag in ["crc_ok", "stuff_count_ok", "stuff_count_parity_ok", "fixed_stuff_ok", "form_ok", "ack"] {
+            assert!(field_bool(frame, flag), "{name}: {flag}");
+        }
+        assert_eq!(field_u64(frame, "length") as usize, data.len(), "{name}");
+        match field_u64(frame, "crc_bits") {
+            17 => crc17_frames += 1,
+            21 => crc21_frames += 1,
+            other => panic!("{name}: crc_bits {other}"),
+        }
+    }
+    // Four frames with 8 data bytes (CRC-17) and four with 64 (CRC-21).
+    assert_eq!((crc17_frames, crc21_frames), (4, 4));
 }
 
 /// The parts of the 1-Wire captures the oracle cannot vouch for, checked another way.
@@ -1070,6 +1541,152 @@ fn onewire_bytes_the_oracle_cannot_see_match_the_devices_own_crc() {
     }
 }
 
+/// The deliberate difference about the data phase after WAIT or FAULT, settled from the
+/// capture itself. `swd_ftdi_init_wait_fault` has 52 such phases, all on writes: one WAIT
+/// and 51 FAULT.
+///
+/// * Read where the specification puts the data of a write (after the turnaround), the phase
+///   after the WAIT holds the word the debugger was writing, and all 52 phases have a
+///   correct parity bit.
+/// * The oracle reads every one of them one clock early: its value is ours shifted up by one
+///   bit, with the turnaround bit at the bottom, and it reports a parity error for all 52,
+///   at the clock edge that is really the last data bit.
+#[test]
+fn swd_ignored_data_phases_are_read_one_clock_later_than_the_oracle_reads_them() {
+    let golden = load_golden("swd_ftdi_init_wait_fault");
+    let frames = run_decoder(&golden);
+    let phases = &golden.oracle_ignored_data_phases;
+    assert_eq!(phases.len(), 52);
+    assert_eq!(phases.iter().filter(|p| p["ack"] == "WAIT").count(), 1);
+    assert_eq!(phases.iter().filter(|p| p["ack"] == "FAULT").count(), 51);
+
+    for phase in phases {
+        let at = frames
+            .iter()
+            .position(|f| f.frame_type == "transaction" && f.start_sample == u(phase, "request_s"))
+            .unwrap_or_else(|| panic!("no transaction at {phase}"));
+        let transaction = &frames[at];
+        assert_eq!(transaction.fields["direction"], "write", "{phase}");
+        assert_eq!(transaction.fields["ack"], phase["ack"], "{phase}");
+        // Frame order within a transaction: request, transaction, ack, data.
+        let data = &frames[at + 2];
+        assert_eq!(data.frame_type, "data", "{phase}");
+        assert!(field_bool(data, "ignored"), "{phase}");
+        let ours = field_u64(data, "value");
+        assert_eq!(transaction.fields["ignored_value"], json!(ours));
+        assert!(!transaction.fields.contains_key("value"), "nothing was transferred: {transaction:?}");
+
+        // Our reading is consistent: the parity bit matches the word.
+        assert!(field_bool(data, "parity_ok"), "{phase}: {data:?}");
+        // The oracle's reading is ours, one clock early.
+        let oracle = u(phase, "v");
+        assert_eq!(oracle >> 1, ours & 0x7FFF_FFFF, "{phase}: {data:?}");
+        assert!(u(phase, "s") < data.start_sample && data.start_sample < u(phase, "e"), "{phase}");
+        assert_eq!(u(phase, "parity_s"), data.end_sample, "{phase}: its parity bit is our last data bit");
+        assert_eq!(phase["parity_text"], "01", "{phase}");
+
+        if phase["ack"] == "WAIT" {
+            // The debugger was filling memory with 0xABBABEEB (sigrok-dumps README): the
+            // write before this one, to the same register, was acknowledged with that word.
+            let before = frames[..at]
+                .iter()
+                .rev()
+                .find(|f| f.frame_type == "transaction")
+                .expect("a transaction before the WAIT");
+            assert_eq!(before.fields["ack"], "OK");
+            assert_eq!(before.fields["address"], transaction.fields["address"]);
+            assert_eq!(before.fields["value"], json!(0xABBA_BEEBu32));
+            assert_eq!(ours, 0xABBA_BEEB);
+            assert_eq!(oracle, 0x5775_7DD7);
+        }
+    }
+}
+
+/// Pins what the real SWD captures contain, so that the list of what is verified against
+/// real hardware (and what only against synthetic input) stays true.
+#[test]
+fn swd_real_captures_contain_what_the_report_says() {
+    #[derive(Debug, Default, PartialEq)]
+    struct Seen {
+        line_resets: usize,
+        jtag_to_swd: usize,
+        swd_to_jtag: usize,
+        ok_reads: usize,
+        ok_writes: usize,
+        wait: usize,
+        fault: usize,
+        no_reply: usize,
+        ignored_data_phases: usize,
+    }
+    let seen = |name: &str| {
+        let frames = run_decoder(&load_golden(name));
+        let mut seen = Seen::default();
+        for f in &frames {
+            match f.frame_type.as_str() {
+                "line_reset" => seen.line_resets += 1,
+                "jtag_to_swd" => seen.jtag_to_swd += 1,
+                "swd_to_jtag" => seen.swd_to_jtag += 1,
+                "transaction" => {
+                    match (f.fields["ack"].as_str().unwrap(), f.fields["direction"].as_str().unwrap()) {
+                        ("OK", "read") => seen.ok_reads += 1,
+                        ("OK", _) => seen.ok_writes += 1,
+                        ("WAIT", _) => seen.wait += 1,
+                        ("FAULT", _) => seen.fault += 1,
+                        ("NO_REPLY", _) => seen.no_reply += 1,
+                        other => panic!("{name}: unexpected {other:?}"),
+                    }
+                    if f.fields.contains_key("ignored_value") {
+                        seen.ignored_data_phases += 1;
+                    }
+                    // No real capture has a parity error of either kind.
+                    assert!(field_bool(f, "request_parity_ok"), "{name}: {f:?}");
+                    assert_ne!(f.fields.get("data_parity_ok"), Some(&json!(false)), "{name}: {f:?}");
+                }
+                "request" | "ack" | "data" => {}
+                other => panic!("{name}: unexpected frame type {other}"),
+            }
+        }
+        seen
+    };
+
+    assert_eq!(
+        seen("swd_ftdi_init_noreply"),
+        Seen { line_resets: 2, jtag_to_swd: 1, no_reply: 2, ..Seen::default() }
+    );
+    assert_eq!(
+        seen("swd_ftdi_init_write_0xabbabeeb"),
+        Seen { line_resets: 2, jtag_to_swd: 1, ok_reads: 29, ok_writes: 54, ..Seen::default() }
+    );
+    assert_eq!(
+        seen("swd_ftdi_init_wait_fault"),
+        Seen {
+            line_resets: 2,
+            jtag_to_swd: 1,
+            ok_reads: 1542,
+            ok_writes: 523,
+            wait: 1,
+            fault: 51,
+            ignored_data_phases: 52,
+            ..Seen::default()
+        }
+    );
+    assert_eq!(
+        seen("swd_stlink_init_write_0xabbabeeb"),
+        Seen {
+            line_resets: 4,
+            jtag_to_swd: 1,
+            swd_to_jtag: 1,
+            ok_reads: 85,
+            ok_writes: 158,
+            ..Seen::default()
+        }
+    );
+    assert_eq!(
+        seen("swd_stlink_wait_retry"),
+        Seen { ok_reads: 600, ok_writes: 630, wait: 15, ..Seen::default() }
+    );
+}
+
 /// Every golden file must be exercised by exactly one test, so a newly added (or renamed)
 /// expectation can never be silently skipped.
 #[test]
@@ -1081,6 +1698,8 @@ fn every_golden_file_is_covered_by_a_test() {
         .chain(I2C_CASES)
         .chain(CAN_CASES)
         .chain(ONEWIRE_CASES)
+        .chain(I2S_CASES)
+        .chain(SWD_CASES)
         .map(|s| s.to_string())
         .collect();
     covered.sort();

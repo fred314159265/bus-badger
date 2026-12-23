@@ -6,8 +6,10 @@
 //!
 //! * frame-anchored (UART): anchor on the start edge with [`BitClock::start_at`] and ask for
 //!   the sample point of bit *n* with [`BitClock::sample_index_of`];
-//! * cell-by-cell with resynchronisation (CAN; later CAN FD, USB): step with
-//!   [`BitClock::advance_with_resync`], which re-anchors the cell boundary on a nearby edge.
+//! * cell-by-cell with resynchronisation (CAN and CAN FD): step with
+//!   [`BitClock::advance_with_resync`], which re-anchors the cell boundary on a nearby edge;
+//!   [`BitClock::switch_timing_at_sample_point`] changes the bit rate in the middle of a
+//!   frame (CAN FD).
 //!
 //! [`BitSampler`] reads the bus level at a sample index, with optional inversion.
 
@@ -61,6 +63,23 @@ impl BitClock {
     /// Change the bit time (a bit-rate switch in the middle of a frame).
     pub fn set_bit_samples(&mut self, bit_samples: f64) {
         self.bit_samples = bit_samples;
+    }
+
+    /// Position of the sample point within a bit (`0.5` = centre).
+    pub fn sample_point(&self) -> f64 {
+        self.sample_point
+    }
+
+    /// Switch to another bit time and sample point at the sample point of the current bit
+    /// cell, the way CAN FD switches bit rate inside the BRS and CRC delimiter bits: the
+    /// cell keeps its sample point, and what is left of it is the part of a *new* bit that
+    /// follows the new sample point. The next cell therefore starts
+    /// `(1 - sample_point) * bit_samples` (new values) after the current sample point.
+    pub fn switch_timing_at_sample_point(&mut self, bit_samples: f64, sample_point: f64) {
+        let at = self.cell_start + self.bit_samples * self.sample_point;
+        self.bit_samples = bit_samples;
+        self.sample_point = sample_point;
+        self.cell_start = at - bit_samples * sample_point;
     }
 
     /// Hard synchronisation: the current bit cell starts at `sample`.
@@ -189,6 +208,34 @@ mod tests {
         assert_eq!(clock.sample_index_of(1.0), 1013);
         assert_eq!(clock.sample_index_of(9.0), 1082);
         assert_eq!(clock.boundary_index_of(10.0), 1087);
+    }
+
+    #[test]
+    fn switching_timing_keeps_the_sample_point_and_shortens_the_rest_of_the_cell() {
+        // CAN FD at 100 samples per nominal bit (75 % sample point) switching to 50 samples
+        // per data bit (80 % sample point), as in the BRS bit.
+        let mut clock = BitClock::new(100.0, 0.75, SampleRounding::Floor);
+        clock.start_at(1000);
+        assert_eq!(clock.sample_index(), 1075);
+        clock.switch_timing_at_sample_point(50.0, 0.8);
+        assert_eq!(clock.bit_samples(), 50.0);
+        assert_eq!(clock.sample_point(), 0.8);
+        assert_eq!(clock.sample_index(), 1075, "the current cell keeps its sample point");
+        // The BRS bit ends 20 % of a data bit after its sample point.
+        assert_eq!(clock.boundary_index_of(1.0), 1085);
+        clock.advance();
+        assert_eq!(clock.cell_start(), 1085.0);
+        assert_eq!(clock.sample_index(), 1125);
+        clock.advance();
+        assert_eq!(clock.cell_start(), 1135.0);
+
+        // And back, as in the CRC delimiter: sampled at 80 % of a data bit, followed by the
+        // last 25 % of a nominal bit.
+        clock.switch_timing_at_sample_point(100.0, 0.75);
+        assert_eq!(clock.sample_index(), 1175);
+        clock.advance();
+        assert_eq!(clock.cell_start(), 1200.0);
+        assert_eq!(clock.sample_index(), 1275);
     }
 
     #[test]

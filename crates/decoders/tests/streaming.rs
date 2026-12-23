@@ -68,6 +68,19 @@ fn demo_cases() -> Vec<Case> {
         case("onewire_on_uart", "onewire", &[("owr", 0)], &[]),
         case("onewire_on_pwm_overdrive", "onewire", &[("owr", 7)], &[("speed", json!("overdrive"))]),
         case("uart_unknown_option", "uart", &[("rx", 0)], &[("baud", json!(115_200)), ("baud_rate", json!(9600))]),
+        // I2S on the SPI lines (MOSI as word select): slots of ever-changing length.
+        case("i2s_on_spi_lines", "i2s", &[("sck", 1), ("ws", 2), ("sd", 3)], &[]),
+        case("i2s_on_spi_lines_4bit_left_justified_lsb", "i2s", &[("sck", 1), ("ws", 2), ("sd", 3)], &[
+            ("format", json!("left_justified")),
+            ("word_size", json!(4)),
+            ("bit_order", json!("lsb")),
+        ]),
+        // SWD on lines that are not SWD: whatever happens to look like a request.
+        case("swd_on_spi_clk_and_uart", "swd", &[("swclk", 1), ("swdio", 0)], &[]),
+        case("swd_on_ch5_and_uart_overrun_turnaround_2", "swd", &[("swclk", 5), ("swdio", 0)], &[
+            ("overrun_detection", json!("on")),
+            ("turnaround", json!(2)),
+        ]),
     ]
 }
 
@@ -580,6 +593,10 @@ fn edge_buffer_does_not_grow_with_the_capture() {
         ("i2c", &[("scl", 1), ("sda", 0)], &[]),
         ("can", &[("rx", 0)], &[("bitrate", json!(1_000_000))]),
         ("onewire", &[("owr", 0)], &[("speed", json!("overdrive"))]),
+        // Word select on the chip-select line: slots of 45 and 5 bits.
+        ("i2s", &[("sck", 1), ("ws", 3), ("sd", 2)], &[]),
+        // Random data: some of it reads as requests, and everything after as a transaction.
+        ("swd", &[("swclk", 1), ("swdio", 2)], &[]),
     ];
     for (decoder, channels, options) in runs {
         let mut request = DecodeRequest::new();

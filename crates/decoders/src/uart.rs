@@ -9,6 +9,10 @@ use serde_json::json;
 pub struct UartDecoder;
 
 impl ProtocolDecoder for UartDecoder {
+    fn frame_types(&self) -> &'static [&'static str] {
+        &["data", "framing_error", "parity_error", "break", "unknown_option"]
+    }
+
     fn meta(&self) -> DecoderMeta {
         DecoderMeta {
             id: "uart".into(),

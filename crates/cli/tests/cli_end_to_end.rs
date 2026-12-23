@@ -818,3 +818,221 @@ fn problems_found_while_loading_a_file_are_shown_to_the_user() {
     assert!(!json.stderr.contains("warning:"), "{}", json.stderr);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------------------
+// decode: --max-frames, progress, Ctrl+C
+// ---------------------------------------------------------------------------------------
+
+/// The demo capture's PWM channel read as UART: a frame every 100 samples, so there is
+/// plenty to cut off.
+const BUSY_DECODE: [&str; 7] = ["-d", "uart", "-c", "rx=7", "--option", "baud=115200", "--limit=3"];
+
+#[test]
+fn cli_decode_max_frames_stops_the_decoder_and_says_the_output_is_incomplete() {
+    let (dir, sr) = demo_capture("decode_max_frames");
+    let decode = |extra: &[&str]| {
+        let mut args = vec!["decode", sr.as_str()];
+        args.extend(BUSY_DECODE);
+        args.extend(extra);
+        run_cli(&args)
+    };
+
+    // Without a cap: everything, no note.
+    let complete = decode(&["--json"]);
+    assert_eq!(complete.code, Some(0), "{}", complete.stderr);
+    let doc: Value = serde_json::from_str(&complete.stdout).expect("JSON");
+    assert_eq!(doc["truncated"], false);
+    assert!(doc.get("truncation").is_none(), "{doc}");
+    let total = doc["total_frames"].as_u64().unwrap();
+    assert!(total > 1000, "{doc}");
+    assert!(complete.stderr.is_empty(), "{}", complete.stderr);
+
+    // With a cap: the first frames, marked as truncated in the JSON and noted on stderr.
+    let capped = decode(&["--max-frames", "5", "--json"]);
+    assert_eq!(capped.code, Some(0), "{}", capped.stderr);
+    let doc: Value = serde_json::from_str(&capped.stdout).expect("JSON");
+    assert_eq!(doc["truncated"], true, "{doc}");
+    assert_eq!(doc["truncation"]["reason"], "frame_limit", "{doc}");
+    assert_eq!(doc["truncation"]["max_frames"], 5, "{doc}");
+    assert_eq!(doc["total_frames"], 5, "{doc}");
+    assert_eq!(doc["returned_frames"], 3, "{doc}");
+    assert!(
+        doc["truncation"]["decoded_until_sample"].as_u64().unwrap() < 200_000,
+        "{doc}"
+    );
+    assert!(capped.stderr.contains("--max-frames 5"), "{}", capped.stderr);
+    assert!(capped.stderr.contains("incomplete"), "{}", capped.stderr);
+
+    // The same in text mode: the note is on stderr, the frames on stdout.
+    let text = decode(&["--max-frames", "5"]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert!(text.stdout.contains("5 frame(s) (3 shown)"), "{}", text.stdout);
+    assert!(text.stderr.contains("--max-frames 5"), "{}", text.stderr);
+
+    // A cap of zero frames is a usage error, as JSON when asked for.
+    let zero = decode(&["--max-frames", "0", "--json"]);
+    assert_eq!(zero.code, Some(2));
+    let doc: Value = serde_json::from_str(&zero.stdout).expect("usage error as JSON");
+    assert_eq!(doc["error"]["kind"], "usage");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_decode_progress_goes_to_stderr_and_only_when_asked_for_or_on_a_terminal() {
+    let (dir, sr) = demo_capture("decode_progress");
+    let decode = |extra: &[&str]| {
+        let mut args = vec!["decode", sr.as_str()];
+        args.extend(BUSY_DECODE);
+        args.extend(extra);
+        run_cli(&args)
+    };
+
+    // stderr is a pipe here, so the default (`auto`) shows nothing.
+    let quiet = decode(&["--json"]);
+    assert_eq!(quiet.code, Some(0));
+    assert!(!quiet.stderr.contains("Decoding"), "{}", quiet.stderr);
+
+    // `always` reports as plain lines, and stdout is still exactly one JSON document.
+    let shown = decode(&["--progress", "always", "--json"]);
+    assert_eq!(shown.code, Some(0));
+    assert!(
+        shown.stderr.lines().any(|l| l.starts_with("Decoding: 0% (sample 0 of 200000")),
+        "{}",
+        shown.stderr
+    );
+    assert!(!shown.stderr.contains('\r'), "no in-place updates off a terminal");
+    let doc: Value = serde_json::from_str(&shown.stdout).expect("JSON");
+    assert_eq!(doc["truncated"], false);
+
+    let never = decode(&["--progress", "never"]);
+    assert_eq!(never.code, Some(0));
+    assert!(never.stderr.is_empty(), "{}", never.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ctrl+C during `decode`, without depending on timing.
+///
+/// The script decoder is given as a FIFO. Opening it for writing here returns once the CLI
+/// has opened it for reading, which it does after installing its Ctrl+C handling and
+/// loading the capture; it then waits for the script text. The test sends SIGINT, waits for
+/// the CLI to acknowledge it on stderr, and only then delivers the script. The decode that
+/// follows starts with the interrupt already requested and has to stop cleanly.
+#[cfg(unix)]
+#[test]
+fn cli_decode_interrupted_by_ctrl_c_prints_what_it_has_and_exits_130() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    const SCRIPT: &str = r#"
+const meta = {
+    id: "seen_bytes", name: "Seen bytes", kind: "hla", input_decoder: "uart",
+    channels: [], options: []
+};
+function decode(ctx) {
+    for (const f of ctx.frames) {
+        ctx.emit({ start: f.start_sample, end: f.end_sample, type: "seen", label: "seen", fields: {} });
+    }
+}
+"#;
+
+    let (dir, sr) = demo_capture("decode_interrupt");
+    for json in [true, false] {
+        let fifo = dir.join(format!("script_{json}.js"));
+        assert!(Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success());
+        let mut args = vec![
+            "decode", sr.as_str(), "--script", fifo.to_str().unwrap(),
+            "--input-channel", "rx=7", "--input-option", "baud=115200",
+        ];
+        if json {
+            args.push("--json");
+        }
+        let mut child = Command::new(cli_bin())
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to start bus-badger-cli");
+        let pid = child.id().to_string();
+
+        // Should the CLI never get as far as reading the script, do not hang: end it and
+        // open the FIFO's other end so that the open below returns.
+        let done = Arc::new(AtomicBool::new(false));
+        let watchdog = {
+            let (done, fifo, pid) = (Arc::clone(&done), fifo.clone(), pid.clone());
+            std::thread::spawn(move || {
+                for _ in 0..600 {
+                    if done.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                let _ = Command::new("kill").args(["-KILL", &pid]).status();
+                let _ = std::fs::File::open(&fifo);
+            })
+        };
+
+        let mut script_pipe = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo)
+            .expect("open the script FIFO");
+        assert!(Command::new("kill").args(["-INT", &pid]).status().expect("kill").success());
+
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut acknowledged = false;
+        let mut line = String::new();
+        while stderr.read_line(&mut line).expect("read stderr") > 0 {
+            if line.contains("Interrupted: stopping") {
+                acknowledged = true;
+                break;
+            }
+            line.clear();
+        }
+        assert!(acknowledged, "the CLI did not acknowledge Ctrl+C");
+
+        script_pipe.write_all(SCRIPT.as_bytes()).unwrap();
+        drop(script_pipe);
+
+        let mut stdout = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
+        let mut rest = String::new();
+        stderr.read_to_string(&mut rest).unwrap();
+        let status = child.wait().unwrap();
+        done.store(true, Ordering::SeqCst);
+        watchdog.join().unwrap();
+
+        assert_eq!(status.code(), Some(130), "json={json}\nstdout: {stdout}\nstderr: {rest}");
+        assert!(
+            rest.contains("Interrupted: decoding stopped at sample 0 of 200000 (0 frame(s) decoded)"),
+            "json={json}: {rest}"
+        );
+        assert!(rest.contains("incomplete"), "json={json}: {rest}");
+        assert!(!rest.contains("Error"), "json={json}: {rest}");
+        if json {
+            // Exactly one JSON document, and it says why it is short.
+            let doc: Value = serde_json::from_str(&stdout)
+                .unwrap_or_else(|e| panic!("stdout must be JSON ({e}): {stdout:?}"));
+            assert_eq!(doc["decoder_id"], "seen_bytes", "{doc}");
+            assert_eq!(doc["truncated"], true, "{doc}");
+            assert_eq!(doc["truncation"]["reason"], "cancelled", "{doc}");
+            assert_eq!(doc["total_frames"], 0, "{doc}");
+            assert!(doc.get("ok").is_none(), "not an error document: {doc}");
+        } else {
+            assert!(stdout.starts_with("Decoder `seen_bytes`: 0 frame(s) (0 shown)"), "{stdout}");
+        }
+    }
+
+    // The same command left alone decodes everything and exits 0.
+    let script = dir.join("script.js");
+    std::fs::write(&script, SCRIPT).unwrap();
+    let complete = run_cli(&[
+        "decode", sr.as_str(), "--script", script.to_str().unwrap(),
+        "--input-channel", "rx=7", "--input-option", "baud=115200", "--json",
+    ]);
+    assert_eq!(complete.code, Some(0), "{}", complete.stderr);
+    let doc: Value = serde_json::from_str(&complete.stdout).expect("JSON");
+    assert_eq!(doc["truncated"], false);
+    assert!(doc["total_frames"].as_u64().unwrap() > 1000, "{doc}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

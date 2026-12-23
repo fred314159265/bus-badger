@@ -1,6 +1,6 @@
 use crate::session::{
-    parse_severity, severity_label, DecodeQuery, DecodeRunResult, SessionEngine,
-    DEFAULT_CAPTURE_SLOT,
+    parse_severity, severity_label, DecodeQuery, DecodeRunControl, DecodeRunResult,
+    DecodeTruncation, SessionEngine, DEFAULT_CAPTURE_SLOT,
 };
 use bus_badger_core::SummaryBin;
 use bus_badger_driver_api::{CaptureConfig, CaptureMode};
@@ -24,6 +24,12 @@ const DEFAULT_MAX_CAPTURE_SAMPLES: u64 = 256_000_000;
 const MAX_CAPTURE_SAMPLES_ENV: &str = "BUS_BADGER_MCP_MAX_CAPTURE_SAMPLES";
 const MAX_WAVEFORM_BINS: usize = 4096;
 const MAX_DECODE_LIMIT: usize = 5000;
+/// Frames a decoder may produce in one run unless the call asks for another cap. Decoded
+/// frames are held in memory (and in the decode cache), so a long capture of a fast bus is
+/// cut off here and the result says so.
+pub const DEFAULT_MAX_DECODE_FRAMES: usize = 1_000_000;
+/// The largest frame cap a call may ask for.
+pub const MAX_DECODE_FRAMES: usize = 5_000_000;
 const MAX_EDGES_LIMIT: usize = 5000;
 const MAX_GLITCHES_LIMIT: usize = 2000;
 const MAX_BUS_EVENTS_LIMIT: usize = 2000;
@@ -36,7 +42,7 @@ Recommended workflow:
 2. Call `capture` (or `load_capture` for `.sr` files) to load waveforms into a named session slot (default: 'default').
 3. Inspect `get_capture_info` (includes per-channel stats and `channel_activity` first/last edge bounds) to orient quickly.
 4. Use `query_waveform_bins` (set `compact: true` for RLE-collapsed output), `inspect_edges`, `inspect_bus` (multi-channel timeline + ASCII diagram), `measure_timing` (pulse/delta/edge navigation), and `find_glitches` to investigate signals.
-5. Call `list_decoders` to inspect Tier-1 Rust decoders (`uart`, `spi`, `i2c`, `can`, `onewire` with `emitted_frame_types`) and loaded Tier-2 JS decoders/HLAs, then run `run_decoder` (supports `start_sample`/`end_sample`, `frame_type`, `severity`, `query`, and `format: 'compact'|'summary'|'full'`).
+5. Call `list_decoders` to inspect Tier-1 Rust decoders (`uart`, `spi`, `i2c`, `can` incl. CAN FD, `onewire`, `i2s`, `swd`, each with `emitted_frame_types`) and loaded Tier-2 JS decoders/HLAs, then run `run_decoder` (supports `start_sample`/`end_sample`, `frame_type`, `severity`, `query`, and `format: 'compact'|'summary'|'full'`). A result with `truncated: true` covers only part of the range (see its `truncation`); a decode that takes too long can be stopped with `notifications/cancelled`.
 6. For custom protocols or High-Level Analyzers (HLAs), read resource `bus-badger://docs/script-api` and use `load_script_decoder` (with `run_immediately: true` for atomic compile+test).";
 
 const SCRIPT_API_DOC: &str = r#"# Bus Badger Tier-2 JavaScript Decoder & HLA API Reference
@@ -305,8 +311,9 @@ pub async fn run_stdio_server(engine: SessionEngine) -> std::io::Result<()> {
 /// can still:
 ///
 /// * answer `ping` immediately,
-/// * act on `notifications/cancelled` for the running request (only `capture` can be
-///   interrupted; a cancelled capture stores nothing and, as the specification asks, gets
+/// * act on `notifications/cancelled` for the running request (`capture` and the decoding
+///   tools `run_decoder`, `export_decoded` and `load_script_decoder` can be interrupted; a
+///   cancelled call stores, caches and writes nothing and, as the specification asks, gets
 ///   no response), or drop the named request if it is still waiting in the queue,
 /// * queue everything else to run afterwards.
 ///
@@ -851,17 +858,144 @@ async fn dispatch_tool(
     let Some(args_obj) = args.as_object() else {
         return ToolOutcome::Finished(Err("tool `arguments` must be a JSON object".to_string()));
     };
-    if name == "capture" {
-        return match capture_tool(engine, args_obj, cancel).await {
-            Ok(Some(summary)) => ToolOutcome::Finished(Ok(summary)),
-            Ok(None) => ToolOutcome::Cancelled,
-            Err(msg) => ToolOutcome::Finished(Err(msg)),
-        };
+    let interruptible = match name {
+        "capture" => capture_tool(engine, args_obj, cancel).await,
+        "run_decoder" | "export_decoded" | "load_script_decoder" => {
+            decode_tool(engine, name, args_obj, cancel).await
+        }
+        _ => return ToolOutcome::Finished(dispatch_session_tool(engine, name, args_obj).await),
+    };
+    match interruptible {
+        Ok(Some(result)) => ToolOutcome::Finished(Ok(result)),
+        Ok(None) => ToolOutcome::Cancelled,
+        Err(msg) => ToolOutcome::Finished(Err(msg)),
     }
-    ToolOutcome::Finished(dispatch_session_tool(engine, name, args_obj).await)
 }
 
-/// Every tool except `capture`, none of which can be interrupted once started.
+/// The frame cap a decoding tool call runs under: `max_frames`, or the default.
+fn decode_frame_cap(args_obj: &serde_json::Map<String, Value>) -> Result<usize, String> {
+    match opt_usize(args_obj, "max_frames")? {
+        None => Ok(DEFAULT_MAX_DECODE_FRAMES),
+        Some(n) if (1..=MAX_DECODE_FRAMES).contains(&n) => Ok(n),
+        Some(n) => Err(format!(
+            "invalid `max_frames` {n}: must be between 1 and {MAX_DECODE_FRAMES} (decode a narrower range with `start_sample`/`end_sample` instead)"
+        )),
+    }
+}
+
+/// Run `job` on a blocking thread, so that the server keeps reading its input (and can
+/// answer `ping` and see a cancellation) while a long decode is busy. `Ok(None)` means the
+/// job reported that it was cancelled.
+async fn run_blocking_job<T, F>(job: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> crate::session::Result<T> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(job).await {
+        Ok(result) => result.map_err(|e| e.to_mcp_error_string()),
+        Err(e) => Err(format!("the decode stopped unexpectedly: {e}")),
+    }
+}
+
+/// `None` for a decode the client cancelled: one that stopped because of it, and also one
+/// that still got to its end (a cached result, a script that could not be stopped), since
+/// a cancelled request gets no response either way.
+fn unless_cancelled(res: DecodeRunResult, cancel: &AtomicBool) -> Option<DecodeRunResult> {
+    let cancelled = res.truncation.as_ref().is_some_and(DecodeTruncation::is_cancelled)
+        || cancel.load(Ordering::Relaxed);
+    (!cancelled).then_some(res)
+}
+
+/// The tools that run a decoder. They run off the server's thread, stop when `cancel` is
+/// set (returning `Ok(None)`: nothing cached, written or registered), and stop at a frame
+/// cap, which the result then reports.
+async fn decode_tool(
+    engine: &mut SessionEngine,
+    name: &str,
+    args_obj: &serde_json::Map<String, Value>,
+    cancel: Arc<AtomicBool>,
+) -> Result<Option<Value>, String> {
+    let control = DecodeRunControl {
+        cancel: Some(Arc::clone(&cancel)),
+        max_frames: Some(decode_frame_cap(args_obj)?),
+        progress: None,
+    };
+    match name {
+        "run_decoder" => {
+            let query = parse_decode_query(args_obj, true)?;
+            let format = opt_str(args_obj, "format")?.unwrap_or("full");
+            let job = engine
+                .prepare_decode(&query)
+                .map_err(|e| e.to_mcp_error_string())?;
+            let res = run_blocking_job(move || job.run(control)).await?;
+            let Some(res) = unless_cancelled(res, &cancel) else {
+                return Ok(None);
+            };
+            format_decode_result(&res, format).map(Some)
+        }
+        "export_decoded" => {
+            let path = req_str(args_obj, "path")?;
+            let format = opt_str(args_obj, "format")?.unwrap_or("csv");
+            let mut query = parse_decode_query(args_obj, true)?;
+            if !args_obj.contains_key("limit") {
+                query.limit = usize::MAX;
+            }
+            let overwrite = opt_bool(args_obj, "overwrite")?.unwrap_or(false);
+            let job = engine
+                .prepare_export(&query, path, format, overwrite)
+                .map_err(|e| e.to_mcp_error_string())?;
+            run_blocking_job(move || job.run(control)).await
+        }
+        "load_script_decoder" => {
+            let source = match (opt_str(args_obj, "source")?, opt_str(args_obj, "path")?) {
+                (Some(src), None) => src.to_string(),
+                (None, Some(path)) => std::fs::read_to_string(path)
+                    .map_err(|e| format!("failed to read script file '{path}': {e}"))?,
+                (Some(_), Some(_)) => {
+                    return Err("provide either `source` or `path`, not both".into());
+                }
+                (None, None) => {
+                    return Err("missing required argument `source` (or `path`)".into());
+                }
+            };
+
+            let run_immediately = opt_bool(args_obj, "run_immediately")?.unwrap_or(false);
+            let format = opt_str(args_obj, "format")?.unwrap_or("full");
+
+            let run_query = if run_immediately {
+                Some(parse_decode_query(args_obj, false)?)
+            } else {
+                None
+            };
+
+            let compiled =
+                SessionEngine::compile_script_decoder(source).map_err(|e| e.to_mcp_error_string())?;
+            // The script is registered only after a successful test run, and not at all
+            // when the run is cancelled.
+            let result = match run_query {
+                None => None,
+                Some(query) => {
+                    let job = engine
+                        .prepare_script_test_run(&compiled, query)
+                        .map_err(|e| e.to_mcp_error_string())?;
+                    let res = run_blocking_job(move || job.run(control)).await?;
+                    match unless_cancelled(res, &cancel) {
+                        Some(res) => Some(format_decode_result(&res, format)?),
+                        None => return Ok(None),
+                    }
+                }
+            };
+            let meta = engine.register_script_decoder(compiled);
+            Ok(Some(match result {
+                Some(formatted) => json!({ "loaded": meta, "result": formatted }),
+                None => json!({ "loaded": meta }),
+            }))
+        }
+        other => Err(format!("`{other}` is not a decoding tool")),
+    }
+}
+
+/// Every tool that cannot be interrupted once started.
 async fn dispatch_session_tool(
     engine: &mut SessionEngine,
     name: &str,
@@ -1147,59 +1281,6 @@ async fn dispatch_session_tool(
         }
         "list_decoders" => {
             serde_json::to_value(engine.list_decoders()).map_err(|e| e.to_string())
-        }
-        "run_decoder" => {
-            let query = parse_decode_query(args_obj, true)?;
-            let format = opt_str(args_obj, "format")?.unwrap_or("full");
-            let res = engine
-                .run_decoder_advanced(&query)
-                .map_err(|e| e.to_mcp_error_string())?;
-            format_decode_result(&res, format)
-        }
-        "export_decoded" => {
-            let path = req_str(args_obj, "path")?;
-            let format = opt_str(args_obj, "format")?.unwrap_or("csv");
-            let mut query = parse_decode_query(args_obj, true)?;
-            if !args_obj.contains_key("limit") {
-                query.limit = usize::MAX;
-            }
-            let overwrite = opt_bool(args_obj, "overwrite")?.unwrap_or(false);
-            engine
-                .export_decoded_guarded(&query, path, format, overwrite)
-                .map_err(|e| e.to_mcp_error_string())
-        }
-        "load_script_decoder" => {
-            let source = match (opt_str(args_obj, "source")?, opt_str(args_obj, "path")?) {
-                (Some(src), None) => src.to_string(),
-                (None, Some(path)) => std::fs::read_to_string(path)
-                    .map_err(|e| format!("failed to read script file '{path}': {e}"))?,
-                (Some(_), Some(_)) => {
-                    return Err("provide either `source` or `path`, not both".into());
-                }
-                (None, None) => {
-                    return Err("missing required argument `source` (or `path`)".into());
-                }
-            };
-
-            let run_immediately = opt_bool(args_obj, "run_immediately")?.unwrap_or(false);
-            let format = opt_str(args_obj, "format")?.unwrap_or("full");
-
-            let run_query = if run_immediately {
-                Some(parse_decode_query(args_obj, false)?)
-            } else {
-                None
-            };
-
-            let (meta, maybe_res) = engine
-                .load_and_maybe_run_script_decoder(source, run_query)
-                .map_err(|e| e.to_mcp_error_string())?;
-
-            if let Some(res) = maybe_res {
-                let formatted = format_decode_result(&res, format)?;
-                Ok(json!({ "loaded": meta, "result": formatted }))
-            } else {
-                Ok(json!({ "loaded": meta }))
-            }
         }
         "delete_script_decoder" => {
             let id = req_str(args_obj, "id")?;
@@ -1510,8 +1591,12 @@ fn format_decode_result(res: &DecodeRunResult, format: &str) -> Result<Value, St
                 "has_more": res.has_more,
                 "frame_type_counts": res.frame_type_counts,
                 "severity_counts": res.severity_counts,
+                "truncated": res.truncated,
                 "frames": rows,
             });
+            if let Some(ref truncation) = res.truncation {
+                out["truncation"] = json!(truncation);
+            }
             if let Some(ref txt) = res.uart_text {
                 out["uart_text"] = json!(txt);
             }
@@ -1530,7 +1615,11 @@ fn format_decode_result(res: &DecodeRunResult, format: &str) -> Result<Value, St
                 "severity_counts": res.severity_counts,
                 "first_sample": res.frames.first().map(|f| f.start_sample),
                 "last_sample": res.frames.last().map(|f| f.end_sample),
+                "truncated": res.truncated,
             });
+            if let Some(ref truncation) = res.truncation {
+                out["truncation"] = json!(truncation);
+            }
             if let Some(ref txt) = res.uart_text {
                 out["uart_text"] = json!(txt);
             }
@@ -1892,7 +1981,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_decoders",
-            "description": "List all Tier-1 compiled native Rust decoders (`uart`, `spi`, `i2c`, `can`, `onewire`, including `emitted_frame_types`, channel & option schemas) and Tier-2 hot-loaded JavaScript decoders/HLAs.",
+            "description": "List all Tier-1 compiled native Rust decoders (`uart`, `spi`, `i2c`, `can` incl. CAN FD, `onewire`, `i2s`, `swd`), each with the `emitted_frame_types` it can produce and its channel & option schemas, and Tier-2 hot-loaded JavaScript decoders/HLAs.",
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": { "type": "object", "properties": {} }
         },
@@ -1923,7 +2012,8 @@ fn tool_definitions() -> Value {
                     "query": { "type": "string", "description": "Case-insensitive substring search across frame type, label, and JSON fields" },
                     "format": { "type": "string", "enum": ["full", "compact", "summary"], "default": "full", "description": "'compact' returns tabular rows [start, end, start_us, type, label, severity]; 'summary' returns counts + uart_text only" },
                     "offset": { "type": "integer", "minimum": 0, "default": 0 },
-                    "limit": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 200 }
+                    "limit": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 200 },
+                    "max_frames": { "type": "integer", "minimum": 1, "maximum": 5000000, "default": 1000000, "description": "Frame cap for the decoder itself (before filtering and paging). When it is reached the result has `truncated: true` and `truncation` says how far the decoder got; decode the rest with `start_sample`." }
                 }
             }
         },
@@ -1953,7 +2043,8 @@ fn tool_definitions() -> Value {
                             { "type": "array", "items": { "type": "string", "enum": ["normal", "info", "warning", "error"] } }
                         ]
                     },
-                    "query": { "type": "string" }
+                    "query": { "type": "string" },
+                    "max_frames": { "type": "integer", "minimum": 1, "maximum": 5000000, "default": 1000000, "description": "Frame cap for the decoder. When it is reached the frames decoded so far are still exported, and the result has `truncated: true` and `truncation`." }
                 }
             }
         },
@@ -1976,7 +2067,8 @@ fn tool_definitions() -> Value {
                     "end_sample": { "type": "integer", "minimum": 0 },
                     "frame_type": { "type": "string" },
                     "format": { "type": "string", "enum": ["full", "compact", "summary"], "default": "full" },
-                    "limit": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 200 }
+                    "limit": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 200 },
+                    "max_frames": { "type": "integer", "minimum": 1, "maximum": 5000000, "default": 1000000, "description": "Frame cap for a native decoder the script is stacked on" }
                 }
             }
         },
