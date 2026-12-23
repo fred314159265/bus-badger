@@ -448,6 +448,121 @@ mod tests {
         assert_eq!(no_cs_frames[1].fields["mosi"], json!(0x1234));
     }
 
+    /// Mode-0 SPI capture from raw bits: ch0 = CLK, ch1 = MOSI, ch2 = MISO (inverted MOSI),
+    /// ch3 = CS (active low). Each transaction is a list of MOSI bits; `cs_low_from_start`
+    /// makes the capture begin with CS already asserted, `release_last_cs` controls whether
+    /// CS is deasserted after the last transaction.
+    fn spi_capture_from_bits(
+        transactions: &[&[u8]],
+        cs_low_from_start: bool,
+        release_last_cs: bool,
+    ) -> (CaptureStore, Vec<(u64, u64)>) {
+        let half = 4u64;
+        let bits_total: u64 = transactions.iter().map(|t| t.len() as u64).sum();
+        let total = 64 + bits_total * half * 2 + transactions.len() as u64 * 32 + 64;
+        let mut store = CaptureStore::with_default_channels(1_000_000, 4).unwrap();
+        store.fill_range(0, 0, total, false).unwrap();
+        store.fill_range(1, 0, total, false).unwrap();
+        store.fill_range(2, 0, total, true).unwrap();
+        store.fill_range(3, 0, total, true).unwrap();
+
+        let mut cs_windows = Vec::new();
+        let mut t = 16u64;
+        for (idx, bits) in transactions.iter().enumerate() {
+            let cs_start = if idx == 0 && cs_low_from_start { 0 } else { t };
+            t += half;
+            for &bit in *bits {
+                store.fill_range(1, t, t + half * 2, bit != 0).unwrap();
+                store.fill_range(2, t, t + half * 2, bit == 0).unwrap();
+                store.fill_range(0, t + half, t + half * 2, true).unwrap();
+                t += half * 2;
+            }
+            t += half;
+            let last = idx + 1 == transactions.len();
+            let cs_end = if last && !release_last_cs { total } else { t };
+            store.fill_range(3, cs_start, cs_end, false).unwrap();
+            cs_windows.push((cs_start, cs_end));
+            t += 16;
+        }
+        (store, cs_windows)
+    }
+
+    fn byte_bits(bytes: &[u8]) -> Vec<u8> {
+        bytes
+            .iter()
+            .flat_map(|byte| (0..8).rev().map(move |i| (byte >> i) & 1))
+            .collect()
+    }
+
+    fn decode_spi_mode0(store: &CaptureStore, with_cs: bool) -> Vec<bus_badger_core::DecodedFrame> {
+        let mut request = DecodeRequest::new()
+            .with_channel("clk", 0)
+            .with_channel("mosi", 1)
+            .with_channel("miso", 2);
+        if with_cs {
+            request = request.with_channel("cs", 3);
+        }
+        default_registry().decode("spi", store, &request).unwrap()
+    }
+
+    #[test]
+    fn spi_bits_left_over_at_cs_deassert_are_reported() {
+        let mut first = byte_bits(&[0xA5, 0x3C]);
+        first.extend([1, 0, 1]); // three clock pulses too many
+        let second = byte_bits(&[0x77]);
+        let (store, cs) = spi_capture_from_bits(&[&first, &second], false, true);
+        let frames = decode_spi_mode0(&store, true);
+
+        let words: Vec<u64> = frames
+            .iter()
+            .filter(|f| f.frame_type == "transfer")
+            .map(|f| f.fields["mosi"].as_u64().unwrap())
+            .collect();
+        assert_eq!(words, [0xA5, 0x3C, 0x77]);
+
+        let warnings: Vec<_> = frames.iter().filter(|f| f.frame_type == "incomplete_word").collect();
+        assert_eq!(warnings.len(), 1, "{frames:#?}");
+        let warning = warnings[0];
+        assert_eq!(warning.severity, FrameSeverity::Warning);
+        assert_eq!(warning.label, "Incomplete word: 3 bits of 8 at CS deassert");
+        assert_eq!(warning.fields["bits"], json!(3));
+        assert_eq!(warning.fields["word_size"], json!(8));
+        assert_eq!(warning.fields["mosi_bits"], json!("101"));
+        assert_eq!(warning.fields["miso_bits"], json!("010"));
+        assert_eq!(warning.fields["transaction"], json!(0));
+        assert_eq!(warning.fields["began_before_range"], json!(false));
+        // From the first leftover sampling edge (16 clock periods of 8 samples after the
+        // first one) to the CS rising edge.
+        let first_sampling_edge = cs[0].0 + 4 + 4;
+        assert_eq!(warning.start_sample, first_sampling_edge + 16 * 8);
+        assert_eq!(warning.end_sample, cs[0].1);
+        // Frames stay sorted by start sample.
+        assert!(frames.windows(2).all(|w| w[0].start_sample <= w[1].start_sample));
+
+        // Whole words only: nothing to report.
+        let (clean, _) = spi_capture_from_bits(&[&byte_bits(&[0xA5, 0x3C]), &second], false, true);
+        assert!(decode_spi_mode0(&clean, true).iter().all(|f| f.frame_type != "incomplete_word"));
+
+        // Bits left over because the capture ended while CS was still asserted, or with no
+        // CS line at all, are not a bus problem.
+        let (cut, _) = spi_capture_from_bits(&[&first], false, false);
+        assert!(decode_spi_mode0(&cut, true).iter().all(|f| f.frame_type != "incomplete_word"));
+        assert!(decode_spi_mode0(&store, false).iter().all(|f| f.frame_type != "incomplete_word"));
+
+        // A transaction that was already under way when the capture started.
+        let (late, _) = spi_capture_from_bits(&[&first, &second], true, true);
+        let frames = decode_spi_mode0(&late, true);
+        let warning = frames
+            .iter()
+            .find(|f| f.frame_type == "incomplete_word")
+            .expect("leftover bits reported");
+        assert_eq!(warning.fields["began_before_range"], json!(true));
+        assert_eq!(
+            warning.label,
+            "Incomplete word: 3 bits of 8 at CS deassert (CS was already asserted at the start: word alignment unknown)"
+        );
+    }
+
     #[test]
     fn spi_validates_channels_and_options() {
         let store = CaptureStore::with_default_channels(1_000_000, 2).unwrap();

@@ -218,6 +218,35 @@ fn normalise_spi_expected(golden: &Golden) -> Vec<Event> {
         .collect()
 }
 
+/// Every `incomplete_word` warning we emit on the SPI captures: `(case, start sample, bits)`.
+/// The oracle has no counterpart, so these come from inspecting the captures.
+///
+/// `mx25l1605d_probe.sr` begins with CS already asserted, one bit into the flash chip's
+/// 0x9F (RDID) command: both decoders see 0x3F as the first word, every word of that first
+/// transaction is shifted by one bit, and seven clock pulses are left over when CS rises.
+const SPI_INCOMPLETE_WORDS: &[(&str, u64, u64)] = &[("spi_mx25l1605d_probe", 90, 7)];
+
+fn check_spi_incomplete_words(golden: &Golden, frames: &[DecodedFrame]) -> Result<(), String> {
+    let actual: Vec<(u64, u64)> = frames
+        .iter()
+        .filter(|f| f.frame_type == "incomplete_word")
+        .map(|f| (f.start_sample, field_u64(f, "bits")))
+        .collect();
+    let expected: Vec<(u64, u64)> = SPI_INCOMPLETE_WORDS
+        .iter()
+        .filter(|(case, _, _)| *case == golden.name)
+        .map(|(_, start, bits)| (*start, *bits))
+        .collect();
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "{}: incomplete_word warnings (start, bits): expected {expected:?}, got {actual:?}",
+            golden.name
+        ))
+    }
+}
+
 fn normalise_spi_actual(golden: &Golden, frames: &[DecodedFrame]) -> Vec<Event> {
     let oracle_has_transfers = golden.events.iter().any(|e| kind(e) == "transfer");
     let oracle_has_last_edge = golden.events.iter().any(|e| e.get("last").is_some());
@@ -247,6 +276,11 @@ fn normalise_spi_actual(golden: &Golden, frames: &[DecodedFrame]) -> Vec<Event> 
                 .at("end", f.end_sample, 0),
             ),
             "transaction" => {}
+            // Deliberate difference: bits left over when CS is deasserted in the middle of a
+            // word. libsigrokdecode drops them without a word; we report them. They are not
+            // part of the sequence comparison, but they are not ignored either: see
+            // `SPI_INCOMPLETE_WORDS`.
+            "incomplete_word" => {}
             other => panic!("unmapped spi frame type '{other}': {f:?}"),
         }
     }
@@ -816,10 +850,13 @@ fn check_case(name: &str) -> Result<(), String> {
             normalise_uart_expected(&golden),
             normalise_uart_actual(&golden, &frames),
         ),
-        "spi" => (
-            normalise_spi_expected(&golden),
-            normalise_spi_actual(&golden, &frames),
-        ),
+        "spi" => {
+            check_spi_incomplete_words(&golden, &frames)?;
+            (
+                normalise_spi_expected(&golden),
+                normalise_spi_actual(&golden, &frames),
+            )
+        }
         "i2c" => (
             normalise_i2c_expected(&golden),
             normalise_i2c_actual(&golden, &frames),

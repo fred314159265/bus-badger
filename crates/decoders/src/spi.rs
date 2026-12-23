@@ -1,7 +1,7 @@
 use crate::registry::{
     ChannelDecl, DecodeRequest, DecoderError, DecoderMeta, OptionDecl, ProtocolDecoder, Result,
 };
-use bus_badger_core::{CaptureStore, DecodedFrame};
+use bus_badger_core::{CaptureStore, DecodedFrame, FrameSeverity};
 use serde_json::json;
 
 pub struct SpiDecoder;
@@ -133,32 +133,36 @@ impl ProtocolDecoder for SpiDecoder {
             return Ok(Vec::new());
         }
 
-        // Build active CS intervals (or whole window if CS is omitted).
-        let windows: Vec<(u64, u64)> = if let Some(cs) = cs_ch {
+        // Build active CS intervals (or whole window if CS is omitted). The flag says whether
+        // the interval was ended by CS being deasserted (as opposed to the end of the range).
+        let cs_active_at_start = match cs_ch {
+            Some(cs) => capture.sample_at(cs, start)? == cs_active_level,
+            None => false,
+        };
+        let windows: Vec<(u64, u64, bool)> = if let Some(cs) = cs_ch {
             let mut active_windows = Vec::new();
-            let initial_active = capture.sample_at(cs, start)? == cs_active_level;
-            let mut active_start = if initial_active { Some(start) } else { None };
+            let mut active_start = if cs_active_at_start { Some(start) } else { None };
             for edge in capture.edges_in_range(cs, start, end, None)? {
                 if edge.level == cs_active_level {
                     if active_start.is_none() {
                         active_start = Some(edge.sample);
                     }
                 } else if let Some(s0) = active_start.take() {
-                    active_windows.push((s0, edge.sample));
+                    active_windows.push((s0, edge.sample, true));
                 }
             }
             if let Some(s0) = active_start {
-                active_windows.push((s0, end));
+                active_windows.push((s0, end, false));
             }
             active_windows
         } else {
-            vec![(start, end)]
+            vec![(start, end, false)]
         };
 
         let mut frames = Vec::new();
         let hex_digits = (word_size as usize).div_ceil(4);
 
-        for (tx_idx, (w_start, w_end)) in windows.into_iter().enumerate() {
+        for (tx_idx, (w_start, w_end, cs_deasserted)) in windows.into_iter().enumerate() {
             let clk_edges = capture.edges_in_range(clk_ch, w_start, w_end, None)?;
             let mut bit_count = 0u32;
             let mut word_start = 0u64;
@@ -166,6 +170,9 @@ impl ProtocolDecoder for SpiDecoder {
             let mut miso_val = 0u32;
             let mut tx_mosi_bytes = Vec::new();
             let mut tx_miso_bytes = Vec::new();
+            // Bits of the word in progress, in the order they were clocked.
+            let mut mosi_bits = String::new();
+            let mut miso_bits = String::new();
 
             for edge in clk_edges {
                 if edge.level != sample_edge_level {
@@ -175,6 +182,8 @@ impl ProtocolDecoder for SpiDecoder {
                     word_start = edge.sample;
                     mosi_val = 0;
                     miso_val = 0;
+                    mosi_bits.clear();
+                    miso_bits.clear();
                 }
 
                 let shift = if lsb_first {
@@ -184,14 +193,14 @@ impl ProtocolDecoder for SpiDecoder {
                 };
 
                 if let Some(m) = mosi_ch {
-                    if capture.sample_at(m, edge.sample)? != 0 {
-                        mosi_val |= 1u32 << shift;
-                    }
+                    let bit = capture.sample_at(m, edge.sample)?;
+                    mosi_val |= u32::from(bit) << shift;
+                    mosi_bits.push(if bit != 0 { '1' } else { '0' });
                 }
                 if let Some(m) = miso_ch {
-                    if capture.sample_at(m, edge.sample)? != 0 {
-                        miso_val |= 1u32 << shift;
-                    }
+                    let bit = capture.sample_at(m, edge.sample)?;
+                    miso_val |= u32::from(bit) << shift;
+                    miso_bits.push(if bit != 0 { '1' } else { '0' });
                 }
 
                 bit_count += 1;
@@ -221,6 +230,41 @@ impl ProtocolDecoder for SpiDecoder {
                     frames.push(f);
                     bit_count = 0;
                 }
+            }
+
+            // CS was deasserted in the middle of a word: the bits clocked so far belong to no
+            // word. Say so instead of dropping them. (Bits left over because the capture or
+            // the decode range ended are not a bus problem and are not reported.)
+            if cs_deasserted && bit_count > 0 {
+                let plural = if bit_count == 1 { "" } else { "s" };
+                // When CS was already asserted at the start of the range, the first clock
+                // edges seen were probably not the start of a word: every word of this
+                // transaction may be misaligned, and the leftover bits are the symptom.
+                let began_before_range = tx_idx == 0 && cs_active_at_start;
+                let hint = if began_before_range {
+                    " (CS was already asserted at the start: word alignment unknown)"
+                } else {
+                    ""
+                };
+                let mut warning = DecodedFrame::new(
+                    word_start,
+                    w_end.max(word_start + 1),
+                    "incomplete_word",
+                    format!("Incomplete word: {bit_count} bit{plural} of {word_size} at CS deassert{hint}"),
+                )
+                .with_row(0)
+                .with_severity(FrameSeverity::Warning)
+                .with_field("transaction", json!(tx_idx))
+                .with_field("bits", json!(bit_count))
+                .with_field("word_size", json!(word_size))
+                .with_field("began_before_range", json!(began_before_range));
+                if mosi_ch.is_some() {
+                    warning = warning.with_field("mosi_bits", json!(mosi_bits));
+                }
+                if miso_ch.is_some() {
+                    warning = warning.with_field("miso_bits", json!(miso_bits));
+                }
+                frames.push(warning);
             }
 
             if cs_ch.is_some() && (!tx_mosi_bytes.is_empty() || !tx_miso_bytes.is_empty()) {
