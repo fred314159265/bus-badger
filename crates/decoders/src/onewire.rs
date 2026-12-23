@@ -19,12 +19,24 @@ fn rom_command_name(cmd: u8) -> Option<&'static str> {
     }
 }
 
+/// 1-Wire timing model (Maxim/Analog Devices AN126 / AN937 and the DS18B20 / DS2431 data
+/// sheets), per bus speed.
+///
+/// A time slot starts on a falling edge. The master decides the bit value by sampling the bus
+/// a fixed time after that edge: within 15 us at standard speed (tLOW1 <= 15 us for a
+/// write-1 / read slot, tRDV = 15 us for the slave's answer) and within 2 us in overdrive.
+/// A slave that answers 0 only has to hold the bus low until that sample point, and real
+/// devices release it shortly after (a DS18B20 holds for roughly 26-30 us), so the level at
+/// the sample point is the only thing that distinguishes a slave's 0 from a 1.
 struct TimingThresholds {
     reset_min_us: f64,
     presence_wait_max_us: f64,
     presence_min_us: f64,
     presence_max_us: f64,
-    bit_zero_min_us: f64,
+    /// Offset of the master sample point from the falling edge that starts the slot.
+    sample_point_us: f64,
+    /// Minimum time-slot length (tSLOT min). Edges inside a slot belong to that slot.
+    slot_min_us: f64,
     bit_min_us: f64,
 }
 
@@ -36,7 +48,8 @@ impl TimingThresholds {
                 presence_wait_max_us: 20.0,
                 presence_min_us: 4.0,
                 presence_max_us: 40.0,
-                bit_zero_min_us: 4.0,
+                sample_point_us: 2.0,
+                slot_min_us: 6.0,
                 bit_min_us: 0.3,
             }
         } else {
@@ -45,7 +58,8 @@ impl TimingThresholds {
                 presence_wait_max_us: 120.0,
                 presence_min_us: 30.0,
                 presence_max_us: 300.0,
-                bit_zero_min_us: 30.0,
+                sample_point_us: 15.0,
+                slot_min_us: 60.0,
                 bit_min_us: 0.5,
             }
         }
@@ -89,6 +103,22 @@ impl ProtocolDecoder for OneWireDecoder {
             }
         };
 
+        let sr = capture.sample_rate() as f64;
+        let thresholds = TimingThresholds::for_speed(overdrive);
+        let sample_offset = (thresholds.sample_point_us * 1e-6 * sr).round() as u64;
+        let slot_samples = (thresholds.slot_min_us * 1e-6 * sr).round() as u64;
+        if sample_offset < 2 {
+            let min_rate = (2.0 / (thresholds.sample_point_us * 1e-6)).ceil() as u64;
+            return Err(DecoderError::InvalidOption(
+                "speed".into(),
+                format!(
+                    "sample rate {} Hz is too low for {speed}-speed 1-Wire (need >= {min_rate} Hz to resolve the {} us bit sample point)",
+                    capture.sample_rate(),
+                    thresholds.sample_point_us
+                ),
+            ));
+        }
+
         let start = request.start_sample.unwrap_or(0);
         let end = request
             .end_sample
@@ -97,12 +127,6 @@ impl ProtocolDecoder for OneWireDecoder {
         if start >= end {
             return Ok(Vec::new());
         }
-
-        let sr = capture.sample_rate() as f64;
-        if sr <= 0.0 {
-            return Ok(Vec::new());
-        }
-        let thresholds = TimingThresholds::for_speed(overdrive);
 
         // Extract all low pulses `(fall_sample, rise_sample)` in [start, end).
         let edges = capture.edges_in_range(ch, start, end, None)?;
@@ -129,22 +153,20 @@ impl ProtocolDecoder for OneWireDecoder {
         let mut bit_count: u8 = 0;
         let mut byte_start: u64 = 0;
         let mut expect_rom_cmd = false;
+        // First sample after the current time slot. Low pulses that start before it are part
+        // of that slot (edge chatter, or the slave taking over the bus), not new slots.
+        let mut slot_end: u64 = 0;
 
         let mut idx = 0;
         while idx < pulses.len() {
             let (p_start, p_end) = pulses[idx];
             let dur_us = ((p_end - p_start) as f64 / sr) * 1e6;
 
-            // Reject sub-microsecond glitches below minimum valid slot width.
-            if dur_us < thresholds.bit_min_us {
-                idx += 1;
-                continue;
-            }
-
             if dur_us >= thresholds.reset_min_us {
                 // Any partial byte before a reset is discarded.
                 bit_buf = 0;
                 bit_count = 0;
+                slot_end = 0;
 
                 // Check next pulse for a slave presence detect pulse.
                 let mut presence = false;
@@ -191,8 +213,25 @@ impl ProtocolDecoder for OneWireDecoder {
                 continue;
             }
 
-            // Data bit slot (LSB-first): short low pulse = 1, long low pulse = 0.
-            let bit = u8::from(dur_us < thresholds.bit_zero_min_us);
+            // Still inside the previous time slot: not a new bit.
+            if p_start < slot_end {
+                idx += 1;
+                continue;
+            }
+
+            // Reject sub-microsecond glitches below minimum valid slot width.
+            if dur_us < thresholds.bit_min_us {
+                idx += 1;
+                continue;
+            }
+
+            // Data bit slot (LSB-first). The bit is the bus level at the master sample point.
+            let sample_pos = p_start + sample_offset;
+            if sample_pos >= end {
+                break;
+            }
+            let bit = capture.sample_at(ch, sample_pos)?;
+            slot_end = p_start + slot_samples;
             if bit_count == 0 {
                 byte_start = p_start;
             }

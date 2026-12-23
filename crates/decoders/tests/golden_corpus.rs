@@ -454,17 +454,30 @@ fn normalise_onewire_actual(frames: &[&DecodedFrame]) -> Vec<Event> {
         .collect()
 }
 
-/// Compare a 1-Wire case. Returns our frames that fall into stretches the oracle could not
-/// decode (see below), so the caller can check them against the specification instead.
-fn check_onewire_case(name: &str) -> Result<Vec<DecodedFrame>, String> {
+/// What `check_onewire_case` could not compare against the oracle.
+struct OnewireUnverified {
+    /// Our byte frames inside stretches where the oracle discarded time slots.
+    in_dropped_slot_stretches: Vec<DecodedFrame>,
+    /// Our byte frames whose last time slot is cut off by the end of the capture.
+    cut_by_capture_end: Vec<DecodedFrame>,
+    /// Every byte value we decoded, in order.
+    all_bytes: Vec<u8>,
+}
+
+/// Compare a 1-Wire case. Returns our frames the oracle has no opinion on (see below), so the
+/// caller can check them against the specification / the device's own CRC instead.
+fn check_onewire_case(name: &str) -> Result<OnewireUnverified, String> {
     let golden = load_golden(name);
+    let capture = load_capture(&golden.capture);
     let frames = run_decoder(&golden);
 
     // Oracle defect, not ours: sigrok discards every time slot whose successor starts less
     // than 60 us after it ("Time slot not long enough ... Don't output invalid bit"), so after
     // the first such slot its bit stream for that reset-delimited segment is missing bits and
-    // its byte grouping is meaningless. `regen_goldens.py` marks that point with an
-    // `oracle_dropped_slots` event; from there until the next reset we have no oracle.
+    // its byte grouping is meaningless. In the OWFS captures the "short slots" are 1-sample
+    // chatter glitches on the rising edge of ordinary slots. `regen_goldens.py` marks the
+    // point with an `oracle_dropped_slots` event; from there until the next reset we have no
+    // oracle.
     let mut expected_events: Vec<Value> = Vec::new();
     let mut blind: Vec<(u64, u64)> = Vec::new();
     for (i, ev) in golden.events.iter().enumerate() {
@@ -480,11 +493,28 @@ fn check_onewire_case(name: &str) -> Result<Vec<DecodedFrame>, String> {
         }
     }
     let in_blind = |f: &DecodedFrame| {
-        f.frame_type != "reset" && blind.iter().any(|(lo, hi)| f.end_sample > *lo && f.start_sample < *hi)
+        f.frame_type != "reset"
+            && blind.iter().any(|(lo, hi)| f.end_sample > *lo && f.start_sample < *hi)
     };
-    let comparable: Vec<&DecodedFrame> = frames.iter().filter(|f| !in_blind(f)).collect();
 
+    let mut comparable: Vec<&DecodedFrame> = frames.iter().filter(|f| !in_blind(f)).collect();
+
+    // Deliberate difference: sigrok only reports a bit once its whole 60 us time slot has
+    // been seen, so a byte whose last slot is cut off by the end of the capture is missing
+    // from the oracle. We decide each bit at the 15 us sample point and therefore still
+    // report that byte. Only the very last frame can be affected, and only when the capture
+    // ends less than one slot after it.
     let expected = normalise_onewire_expected(&expected_events);
+    let slot_samples = capture.sample_rate() * 60 / 1_000_000;
+    let mut cut_by_capture_end = Vec::new();
+    if comparable.len() == expected.len() + 1 {
+        let last = comparable[comparable.len() - 1];
+        if last.frame_type != "reset" && capture.sample_count() - last.end_sample < slot_samples {
+            cut_by_capture_end.push(last.clone());
+            comparable.pop();
+        }
+    }
+
     let actual = normalise_onewire_actual(&comparable);
     compare(&golden, &expected, &actual)?;
 
@@ -496,7 +526,32 @@ fn check_onewire_case(name: &str) -> Result<Vec<DecodedFrame>, String> {
             ));
         }
     }
-    Ok(frames.iter().filter(|f| in_blind(f)).cloned().collect())
+    Ok(OnewireUnverified {
+        in_dropped_slot_stretches: frames.iter().filter(|f| in_blind(f)).cloned().collect(),
+        cut_by_capture_end,
+        all_bytes: frames
+            .iter()
+            .filter(|f| f.frame_type != "reset")
+            .map(|f| field_u64(f, "value") as u8)
+            .collect(),
+    })
+}
+
+/// Dallas/Maxim 1-Wire CRC-8 (X^8 + X^5 + X^4 + 1), as computed by the devices themselves.
+fn dallas_crc8(bytes: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &byte in bytes {
+        let mut b = byte;
+        for _ in 0..8 {
+            let mix = (crc ^ b) & 1;
+            crc >>= 1;
+            if mix != 0 {
+                crc ^= 0x8C;
+            }
+            b >>= 1;
+        }
+    }
+    crc
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -635,22 +690,6 @@ const KNOWN_DEFECTS: &[(&str, &str)] = &[
         "can_fd_ext_brs_8",
         "CAN FD frames are decoded as garbage CAN 2.0 frames / stuff errors",
     ),
-    (
-        "onewire_owfs_ds18b20",
-        "slave read-0 slots (low for 15-30 us) are decoded as 1",
-    ),
-    (
-        "onewire_owfs_owdir",
-        "slave read-0 slots (low for 15-30 us) are decoded as 1",
-    ),
-    (
-        "onewire_owfs_ds28ea00",
-        "slave read-0 slots (low for 15-30 us) are decoded as 1",
-    ),
-    (
-        "onewire_2xds18b20",
-        "slave read-0 slots (low for 15-30 us) are decoded as 1",
-    ),
 ];
 
 fn check_cases(names: &[&str]) {
@@ -739,6 +778,58 @@ fn can_matches_libsigrokdecode_on_real_captures() {
 #[test]
 fn onewire_matches_libsigrokdecode_on_real_captures() {
     check_cases(ONEWIRE_CASES);
+}
+
+/// The parts of the 1-Wire captures the oracle cannot vouch for, checked another way.
+///
+/// Both OWFS captures end in the middle of the last time slot of a "Read Scratchpad" (0xBE)
+/// reply, so libsigrokdecode never reports the ninth scratchpad byte. That byte is the CRC-8
+/// the sensor computed over the other eight, which gives an oracle that is independent of
+/// both decoders: if we sampled any of the 72 bits wrongly the CRC would not match.
+#[test]
+fn onewire_bytes_the_oracle_cannot_see_match_the_devices_own_crc() {
+    for name in ["onewire_owfs_ds18b20", "onewire_owfs_ds28ea00"] {
+        let unverified = check_onewire_case(name).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            unverified.cut_by_capture_end.len(),
+            1,
+            "{name}: expected exactly the final scratchpad byte to be cut by the capture end"
+        );
+        let n = unverified.all_bytes.len();
+        let scratchpad = &unverified.all_bytes[n - 9..];
+        assert_eq!(
+            unverified.all_bytes[n - 10],
+            0xBE,
+            "{name}: the capture should end with a Read Scratchpad reply"
+        );
+        assert_eq!(
+            dallas_crc8(&scratchpad[..8]),
+            scratchpad[8],
+            "{name}: scratchpad {scratchpad:02X?} fails the sensor's CRC-8"
+        );
+    }
+
+    // Stretches where libsigrokdecode discarded slots (DS18B20 capture only): after the
+    // Convert T command (0x44) the master polls the bus with read slots until the conversion
+    // has finished. Not oracle-verified: the expectation comes from inspecting the waveform,
+    // where every one of those slots is a plain ~12 us read-1 pulse, some of them with a
+    // 1-sample glitch on the rising edge (the glitches are what the oracle trips over).
+    let ds18b20 = check_onewire_case("onewire_owfs_ds18b20").unwrap_or_else(|e| panic!("{e}"));
+    assert!(!ds18b20.in_dropped_slot_stretches.is_empty());
+    for frame in &ds18b20.in_dropped_slot_stretches {
+        assert_eq!(
+            field_u64(frame, "value"),
+            0xFF,
+            "poll slot byte in the oracle-blind stretch: {frame:?}"
+        );
+    }
+    for name in ["onewire_owfs_owdir", "onewire_owfs_ds28ea00", "onewire_2xds18b20"] {
+        let unverified = check_onewire_case(name).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            unverified.in_dropped_slot_stretches.is_empty(),
+            "{name}: the oracle is expected to cover the whole capture"
+        );
+    }
 }
 
 /// Every golden file must be exercised by exactly one test, so a newly added (or renamed)

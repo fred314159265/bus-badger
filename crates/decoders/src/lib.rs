@@ -1022,6 +1022,137 @@ mod tests {
         assert_eq!(frames[6].fields["value"], json!(0x28));
     }
 
+    /// Build a 1-Wire capture from explicit time slots. Each slot is a list of
+    /// `(low_start_us, low_len_us)` pulses relative to the slot start, plus the slot length.
+    fn synthesize_onewire_slots(
+        sample_rate: u64,
+        reset_us: f64,
+        presence: (f64, f64),
+        slots: &[(&[(f64, f64)], f64)],
+    ) -> CaptureStore {
+        let us = |v: f64| -> u64 { ((v * 1e-6) * (sample_rate as f64)).round() as u64 };
+        let mut pulses: Vec<(u64, u64)> = Vec::new();
+        let mut t = us(50.0);
+        pulses.push((t, t + us(reset_us)));
+        t += us(reset_us) + us(presence.0);
+        pulses.push((t, t + us(presence.1)));
+        t += us(presence.1) + us(reset_us);
+        for (lows, slot_len) in slots {
+            for (start, len) in *lows {
+                pulses.push((t + us(*start), t + us(*start) + us(*len)));
+            }
+            t += us(*slot_len);
+        }
+        let mut store = CaptureStore::with_default_channels(sample_rate, 1).unwrap();
+        store.fill_range(0, 0, t + us(200.0), true).unwrap();
+        for (s, e) in pulses {
+            store.fill_range(0, s, e, false).unwrap();
+        }
+        store
+    }
+
+    /// Regression: a slave answers a read slot with 0 by holding the bus low only until
+    /// shortly after the master sample point (15 us). Real DS18B20s hold for 26-30 us (see the
+    /// golden corpus). The decoder used to call every low pulse under 30 us a 1.
+    #[test]
+    fn onewire_standard_slave_read_zero_slots_decode_as_zero() {
+        // 0xCC written by the master, then a byte read from the slave: bits (LSB first)
+        // 1,0,1,0,0,1,1,0 = 0x65, where each 0 is a short slave-held low.
+        let w1: &[(f64, f64)] = &[(0.0, 6.0)];
+        let w0: &[(f64, f64)] = &[(0.0, 65.0)];
+        let r1: &[(f64, f64)] = &[(0.0, 10.0)];
+        let r0_short: &[(f64, f64)] = &[(0.0, 17.0)];
+        let r0_typ: &[(f64, f64)] = &[(0.0, 28.0)];
+        let slots: Vec<(&[(f64, f64)], f64)> = vec![
+            // 0xCC = 0,0,1,1,0,0,1,1 LSB first
+            (w0, 80.0), (w0, 80.0), (w1, 80.0), (w1, 80.0),
+            (w0, 80.0), (w0, 80.0), (w1, 80.0), (w1, 80.0),
+            (r1, 70.0), (r0_short, 70.0), (r1, 70.0), (r0_typ, 70.0),
+            (r0_typ, 70.0), (r1, 70.0), (r1, 70.0), (r0_short, 70.0),
+        ];
+        let store = synthesize_onewire_slots(2_000_000, 500.0, (30.0, 100.0), &slots);
+        let frames = default_registry()
+            .decode("onewire", &store, &DecodeRequest::new().with_channel("owr", 0))
+            .unwrap();
+        let values: Vec<u64> = frames
+            .iter()
+            .filter(|f| f.frame_type != "reset")
+            .map(|f| f.fields["value"].as_u64().unwrap())
+            .collect();
+        assert_eq!(values, vec![0xCC, 0x65], "{frames:?}");
+    }
+
+    /// Regression: same defect at overdrive speed, where the master samples within 2 us and
+    /// the old threshold treated every low pulse under 4 us as a 1.
+    #[test]
+    fn onewire_overdrive_slave_read_zero_slots_decode_as_zero() {
+        let w1: &[(f64, f64)] = &[(0.0, 1.0)];
+        let w0: &[(f64, f64)] = &[(0.0, 8.0)];
+        let r0: &[(f64, f64)] = &[(0.0, 3.2)];
+        let slots: Vec<(&[(f64, f64)], f64)> = vec![
+            // 0x3C = 0,0,1,1,1,1,0,0 LSB first
+            (w0, 12.0), (w0, 12.0), (w1, 12.0), (w1, 12.0),
+            (w1, 12.0), (w1, 12.0), (w0, 12.0), (w0, 12.0),
+            // 0x0F read back: 1,1,1,1 then four slave zeros
+            (w1, 12.0), (w1, 12.0), (w1, 12.0), (w1, 12.0),
+            (r0, 12.0), (r0, 12.0), (r0, 12.0), (r0, 12.0),
+        ];
+        let store = synthesize_onewire_slots(20_000_000, 56.0, (4.0, 12.0), &slots);
+        let frames = default_registry()
+            .decode(
+                "onewire",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("owr", 0)
+                    .with_option("speed", json!("overdrive")),
+            )
+            .unwrap();
+        let values: Vec<u64> = frames
+            .iter()
+            .filter(|f| f.frame_type != "reset")
+            .map(|f| f.fields["value"].as_u64().unwrap())
+            .collect();
+        assert_eq!(values, vec![0x3C, 0x0F], "{frames:?}");
+    }
+
+    /// Regression: chatter on the slow rising edge of a slot (a 1-sample high/low glitch, as
+    /// seen in the OWFS DS18B20 capture of the golden corpus) used to count as an extra bit.
+    #[test]
+    fn onewire_rising_edge_chatter_inside_a_slot_is_not_an_extra_bit() {
+        let clean1: &[(f64, f64)] = &[(0.0, 12.0)];
+        let chatter1: &[(f64, f64)] = &[(0.0, 10.0), (11.0, 1.0)];
+        let w0: &[(f64, f64)] = &[(0.0, 60.0)];
+        let slots: Vec<(&[(f64, f64)], f64)> = vec![
+            // 0xF5 = 1,0,1,0,1,1,1,1 LSB first, three of the ones with edge chatter
+            (chatter1, 67.0), (w0, 67.0), (clean1, 67.0), (w0, 67.0),
+            (chatter1, 67.0), (chatter1, 67.0), (clean1, 67.0), (clean1, 67.0),
+            // 0xFF so a spurious extra bit would shift into a second byte
+            (clean1, 67.0), (clean1, 67.0), (clean1, 67.0), (clean1, 67.0),
+            (clean1, 67.0), (clean1, 67.0), (clean1, 67.0), (clean1, 67.0),
+        ];
+        let store = synthesize_onewire_slots(1_000_000, 500.0, (30.0, 100.0), &slots);
+        let frames = default_registry()
+            .decode("onewire", &store, &DecodeRequest::new().with_channel("owr", 0))
+            .unwrap();
+        let values: Vec<u64> = frames
+            .iter()
+            .filter(|f| f.frame_type != "reset")
+            .map(|f| f.fields["value"].as_u64().unwrap())
+            .collect();
+        assert_eq!(values, vec![0xF5, 0xFF], "{frames:?}");
+    }
+
+    #[test]
+    fn onewire_rejects_sample_rates_that_cannot_resolve_the_sample_point() {
+        // 15 us sample point needs at least two samples: 100 kHz (10 us/sample) is too slow.
+        let store = CaptureStore::with_default_channels(100_000, 1).unwrap();
+        let err = default_registry()
+            .decode("onewire", &store, &DecodeRequest::new().with_channel("owr", 0))
+            .unwrap_err();
+        assert!(matches!(err, DecoderError::InvalidOption(_, _)), "{err}");
+        assert!(err.to_string().contains("sample rate"), "{err}");
+    }
+
     #[test]
     fn onewire_decodes_overdrive_and_validates_speed_option() {
         let store = synthesize_onewire(
