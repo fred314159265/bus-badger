@@ -1,3 +1,4 @@
+use crate::stream::{self, DecodeControl, DecodeSummary, FrameSink};
 use bus_badger_core::{CaptureStore, DecodedFrame, FrameSeverity};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,6 +78,24 @@ impl DecodeRequest {
     pub fn with_option(mut self, id: impl Into<String>, value: Value) -> Self {
         self.options.insert(id.into(), value);
         self
+    }
+
+    /// Decode only `[start, end)` (`None` = from the first / to the last sample).
+    pub fn with_range(mut self, start: Option<u64>, end: Option<u64>) -> Self {
+        self.start_sample = start;
+        self.end_sample = end;
+        self
+    }
+
+    /// The sample range `[start, end)` this request covers on `capture`, clamped to the
+    /// capture length; `None` when it is empty.
+    pub fn sample_range(&self, capture: &CaptureStore) -> Option<(u64, u64)> {
+        let start = self.start_sample.unwrap_or(0);
+        let end = self
+            .end_sample
+            .unwrap_or(capture.sample_count())
+            .min(capture.sample_count());
+        (start < end).then_some((start, end))
     }
 
     pub fn required_channel(&self, id: &str) -> Result<usize> {
@@ -178,14 +197,9 @@ impl DecodeRequest {
     /// One warning frame per unknown option key, placed on the first sample of the decoded
     /// range. Empty when every option is known, or when the range is empty.
     pub fn unknown_option_frames(&self, meta: &DecoderMeta, capture: &CaptureStore) -> Vec<DecodedFrame> {
-        let start = self.start_sample.unwrap_or(0);
-        let end = self
-            .end_sample
-            .unwrap_or(capture.sample_count())
-            .min(capture.sample_count());
-        if start >= end {
+        let Some((start, _)) = self.sample_range(capture) else {
             return Vec::new();
-        }
+        };
         let valid: Vec<&str> = meta.options.iter().map(|decl| decl.id.as_str()).collect();
         self.unknown_option_keys(meta)
             .into_iter()
@@ -242,7 +256,28 @@ pub(crate) fn with_unknown_option_warnings(
 /// Tier-1 compiled native Rust protocol decoder trait.
 pub trait ProtocolDecoder: Send + Sync {
     fn meta(&self) -> DecoderMeta;
+
+    /// Decode the requested range and return every frame.
     fn decode(&self, capture: &CaptureStore, request: &DecodeRequest) -> Result<Vec<DecodedFrame>>;
+
+    /// Decode the requested range, handing each frame to `sink` as soon as it is known, in
+    /// the order `decode` returns them. `control` adds cancellation, progress reporting and
+    /// a frame cap; the returned summary says how many frames were delivered and whether
+    /// the decode ran to the end of the range.
+    ///
+    /// The built-in decoders stream: they hold neither the frames nor the signal edges of
+    /// the whole capture. The default implementation is for decoders that only implement
+    /// `decode`: it decodes everything first and then feeds the sink.
+    fn decode_stream(
+        &self,
+        capture: &CaptureStore,
+        request: &DecodeRequest,
+        sink: &mut dyn FrameSink,
+        control: DecodeControl<'_>,
+    ) -> Result<DecodeSummary> {
+        let frames = self.decode(capture, request)?;
+        stream::replay(frames, capture, request, sink, control)
+    }
 }
 
 #[derive(Default)]
@@ -279,6 +314,21 @@ impl DecoderRegistry {
             .get(decoder_id)
             .ok_or_else(|| DecoderError::NotFound(decoder_id.to_string()))?;
         dec.decode(capture, request)
+    }
+
+    /// Streaming decode by decoder id; see [`ProtocolDecoder::decode_stream`].
+    pub fn decode_stream(
+        &self,
+        decoder_id: &str,
+        capture: &CaptureStore,
+        request: &DecodeRequest,
+        sink: &mut dyn FrameSink,
+        control: DecodeControl<'_>,
+    ) -> Result<DecodeSummary> {
+        let dec = self
+            .get(decoder_id)
+            .ok_or_else(|| DecoderError::NotFound(decoder_id.to_string()))?;
+        dec.decode_stream(capture, request, sink, control)
     }
 
     /// Strict validation of a request's option keys against the decoder's declared options

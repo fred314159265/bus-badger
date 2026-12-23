@@ -1,7 +1,8 @@
 use crate::registry::{
     ChannelDecl, DecodeRequest, DecoderMeta, OptionDecl, ProtocolDecoder, Result,
 };
-use bus_badger_core::{CaptureStore, DecodedFrame, Edge, FrameSeverity};
+use crate::stream::{self, DecodeControl, DecodeSummary, Emitter, Flow, FrameSink};
+use bus_badger_core::{CaptureStore, DecodedFrame, Edge, EdgeCursor, FrameSeverity};
 use serde_json::json;
 
 pub struct I2cDecoder;
@@ -319,13 +320,51 @@ impl ProtocolDecoder for I2cDecoder {
     }
 
     fn decode(&self, capture: &CaptureStore, request: &DecodeRequest) -> Result<Vec<DecodedFrame>> {
-        let frames = self.decode_frames(capture, request)?;
-        Ok(crate::registry::with_unknown_option_warnings(
-            &self.meta(),
-            capture,
-            request,
-            frames,
-        ))
+        let result = self.decode_frames(capture, request).map(|frames| {
+            crate::registry::with_unknown_option_warnings(&self.meta(), capture, request, frames)
+        });
+        // While both implementations exist, every decode in the unit tests is checked
+        // against the streaming path.
+        #[cfg(test)]
+        stream::assert_stream_matches(self, capture, request, &result);
+        result
+    }
+
+    fn decode_stream(
+        &self,
+        capture: &CaptureStore,
+        request: &DecodeRequest,
+        sink: &mut dyn FrameSink,
+        control: DecodeControl<'_>,
+    ) -> Result<DecodeSummary> {
+        let scl_ch = request.required_channel("scl")?;
+        let sda_ch = request.required_channel("sda")?;
+        let glitch_filter_ns = request.option_u64("glitch_filter_ns", 0)?;
+        // A pulse must last at least this many samples to be seen (1 = every pulse).
+        let min_pulse_samples = ((glitch_filter_ns as u128 * capture.sample_rate() as u128)
+            .div_ceil(1_000_000_000))
+        .min(u64::MAX as u128) as u64;
+
+        stream::run(&self.meta(), capture, request, sink, control, |start, end, out| {
+            let mut scl = FilteredEdges::new(
+                EdgeCursor::new(capture, scl_ch, start, end)?,
+                min_pulse_samples,
+            );
+            let mut sda = FilteredEdges::new(
+                EdgeCursor::new(capture, sda_ch, start, end)?,
+                min_pulse_samples,
+            );
+            // Line levels just before the first sample of the range.
+            let before = start.saturating_sub(1);
+            let mut machine = I2cMachine::new(
+                capture.sample_at(scl_ch, before)?,
+                capture.sample_at(sda_ch, before)?,
+                end,
+            );
+            let result = stream_i2c(&mut machine, &mut scl, &mut sda, out);
+            out.note_edge_buffer(scl.peak_buffered_edges() + sda.peak_buffered_edges());
+            result
+        })
     }
 }
 
@@ -384,4 +423,97 @@ impl I2cDecoder {
 
         Ok(frames)
     }
+}
+
+/// An edge stream with pulses shorter than `min_samples` removed.
+///
+/// A pulse is a pair of consecutive edges; when they are closer together than `min_samples`
+/// both are dropped, so the line appears to have stayed at its level. One edge is held back
+/// until the next one shows whether the two form such a pulse.
+struct FilteredEdges<'a> {
+    cursor: EdgeCursor<'a>,
+    min_samples: u64,
+    held: Option<Edge>,
+    ready: Option<Edge>,
+}
+
+impl<'a> FilteredEdges<'a> {
+    fn new(cursor: EdgeCursor<'a>, min_samples: u64) -> Self {
+        Self {
+            cursor,
+            min_samples,
+            held: None,
+            ready: None,
+        }
+    }
+
+    fn fill(&mut self) -> bus_badger_core::Result<()> {
+        while self.ready.is_none() {
+            let Some(edge) = self.cursor.next_edge()? else {
+                self.ready = self.held.take();
+                break;
+            };
+            if self.min_samples <= 1 {
+                self.ready = Some(edge);
+                break;
+            }
+            match self.held {
+                Some(prev) if edge.sample - prev.sample < self.min_samples => self.held = None,
+                Some(prev) => {
+                    self.ready = Some(prev);
+                    self.held = Some(edge);
+                }
+                None => self.held = Some(edge),
+            }
+        }
+        Ok(())
+    }
+
+    fn peek(&mut self) -> bus_badger_core::Result<Option<Edge>> {
+        self.fill()?;
+        Ok(self.ready)
+    }
+
+    fn next_if_at(&mut self, sample: u64) -> bus_badger_core::Result<Option<Edge>> {
+        self.fill()?;
+        Ok(match self.ready {
+            Some(edge) if edge.sample == sample => self.ready.take(),
+            _ => None,
+        })
+    }
+
+    fn peak_buffered_edges(&self) -> usize {
+        self.cursor.peak_buffered_edges() + 2
+    }
+}
+
+/// Feed the merged SCL/SDA edge streams to the state machine, delivering frames as they
+/// are produced.
+fn stream_i2c(
+    machine: &mut I2cMachine,
+    scl: &mut FilteredEdges<'_>,
+    sda: &mut FilteredEdges<'_>,
+    out: &mut Emitter<'_, '_>,
+) -> Flow {
+    let mut frames = Vec::new();
+    loop {
+        let sample = match (scl.peek()?, sda.peek()?) {
+            (Some(a), Some(b)) => a.sample.min(b.sample),
+            (Some(a), None) => a.sample,
+            (None, Some(b)) => b.sample,
+            (None, None) => break,
+        };
+        out.checkpoint(sample)?;
+        let scl_edge = scl.next_if_at(sample)?.map(|e| e.level);
+        let sda_edge = sda.next_if_at(sample)?.map(|e| e.level);
+        machine.step(sample, scl_edge, sda_edge, &mut frames);
+        for frame in frames.drain(..) {
+            out.emit(frame)?;
+        }
+    }
+    machine.finish(&mut frames);
+    for frame in frames.drain(..) {
+        out.emit(frame)?;
+    }
+    Ok(())
 }

@@ -1,7 +1,8 @@
 use crate::registry::{
     ChannelDecl, DecodeRequest, DecoderError, DecoderMeta, OptionDecl, ProtocolDecoder, Result,
 };
-use bus_badger_core::{CaptureStore, DecodedFrame, FrameSeverity};
+use crate::stream::{self, DecodeControl, DecodeSummary, Emitter, Flow, FrameSink};
+use bus_badger_core::{CaptureStore, DecodedFrame, EdgeCursor, FrameSeverity};
 use serde_json::json;
 
 pub struct OneWireDecoder;
@@ -90,13 +91,30 @@ impl ProtocolDecoder for OneWireDecoder {
     }
 
     fn decode(&self, capture: &CaptureStore, request: &DecodeRequest) -> Result<Vec<DecodedFrame>> {
-        let frames = self.decode_frames(capture, request)?;
-        Ok(crate::registry::with_unknown_option_warnings(
-            &self.meta(),
-            capture,
-            request,
-            frames,
-        ))
+        let result = self.decode_frames(capture, request).map(|frames| {
+            crate::registry::with_unknown_option_warnings(&self.meta(), capture, request, frames)
+        });
+        // While both implementations exist, every decode in the unit tests is checked
+        // against the streaming path.
+        #[cfg(test)]
+        stream::assert_stream_matches(self, capture, request, &result);
+        result
+    }
+
+    fn decode_stream(
+        &self,
+        capture: &CaptureStore,
+        request: &DecodeRequest,
+        sink: &mut dyn FrameSink,
+        control: DecodeControl<'_>,
+    ) -> Result<DecodeSummary> {
+        let cfg = OneWireConfig::parse(capture, request)?;
+        stream::run(&self.meta(), capture, request, sink, control, |start, end, out| {
+            let mut pulses = LowPulses::new(capture, cfg.ch, start, end)?;
+            let result = stream_onewire(capture, &cfg, end, &mut pulses, out);
+            out.note_edge_buffer(pulses.cursor.peak_buffered_edges());
+            result
+        })
     }
 }
 
@@ -284,4 +302,233 @@ impl OneWireDecoder {
 
         Ok(frames)
     }
+}
+
+/// Validated 1-Wire options and the timing derived from them.
+struct OneWireConfig {
+    ch: usize,
+    speed: &'static str,
+    thresholds: TimingThresholds,
+    /// Sample rate in Hz.
+    sr: f64,
+    /// Master sample point, in samples after the falling edge of a slot.
+    sample_offset: u64,
+    /// Minimum slot length in samples.
+    slot_samples: u64,
+}
+
+impl OneWireConfig {
+    fn parse(capture: &CaptureStore, request: &DecodeRequest) -> Result<Self> {
+        let ch = request.required_channel("owr")?;
+        let (speed, overdrive) = match request.option_str("speed", "standard")? {
+            "standard" => ("standard", false),
+            "overdrive" => ("overdrive", true),
+            other => {
+                return Err(DecoderError::InvalidOption(
+                    "speed".into(),
+                    format!("unsupported speed '{other}' (expected 'standard' or 'overdrive')"),
+                ))
+            }
+        };
+
+        let sr = capture.sample_rate() as f64;
+        let thresholds = TimingThresholds::for_speed(overdrive);
+        let sample_offset = (thresholds.sample_point_us * 1e-6 * sr).round() as u64;
+        let slot_samples = (thresholds.slot_min_us * 1e-6 * sr).round() as u64;
+        if sample_offset < 2 {
+            let min_rate = (2.0 / (thresholds.sample_point_us * 1e-6)).ceil() as u64;
+            return Err(DecoderError::InvalidOption(
+                "speed".into(),
+                format!(
+                    "sample rate {} Hz is too low for {speed}-speed 1-Wire (need >= {min_rate} Hz to resolve the {} us bit sample point)",
+                    capture.sample_rate(),
+                    thresholds.sample_point_us
+                ),
+            ));
+        }
+        Ok(Self {
+            ch,
+            speed,
+            thresholds,
+            sr,
+            sample_offset,
+            slot_samples,
+        })
+    }
+}
+
+/// The low pulses `(fall_sample, rise_sample)` of a line, one at a time, with one pulse of
+/// look-ahead. A low level that has not ended by the end of the range is not a pulse.
+struct LowPulses<'a> {
+    cursor: EdgeCursor<'a>,
+    low_start: Option<u64>,
+    peeked: Option<(u64, u64)>,
+}
+
+impl<'a> LowPulses<'a> {
+    fn new(capture: &'a CaptureStore, ch: usize, start: u64, end: u64) -> bus_badger_core::Result<Self> {
+        let low_start = if capture.sample_at(ch, start)? == 0 {
+            Some(start)
+        } else {
+            None
+        };
+        Ok(Self {
+            cursor: EdgeCursor::new(capture, ch, start, end)?,
+            low_start,
+            peeked: None,
+        })
+    }
+
+    fn scan(&mut self) -> bus_badger_core::Result<Option<(u64, u64)>> {
+        while let Some(e) = self.cursor.next_edge()? {
+            if e.level == 0 {
+                if self.low_start.is_none() {
+                    self.low_start = Some(e.sample);
+                }
+            } else if let Some(ls) = self.low_start.take() {
+                if e.sample > ls {
+                    return Ok(Some((ls, e.sample)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn next_pulse(&mut self) -> bus_badger_core::Result<Option<(u64, u64)>> {
+        match self.peeked.take() {
+            Some(pulse) => Ok(Some(pulse)),
+            None => self.scan(),
+        }
+    }
+
+    fn peek(&mut self) -> bus_badger_core::Result<Option<(u64, u64)>> {
+        if self.peeked.is_none() {
+            self.peeked = self.scan()?;
+        }
+        Ok(self.peeked)
+    }
+}
+
+fn stream_onewire(
+    capture: &CaptureStore,
+    cfg: &OneWireConfig,
+    end: u64,
+    pulses: &mut LowPulses<'_>,
+    out: &mut Emitter<'_, '_>,
+) -> Flow {
+    let thresholds = &cfg.thresholds;
+    let sr = cfg.sr;
+    let mut bit_buf: u8 = 0;
+    let mut bit_count: u8 = 0;
+    let mut byte_start: u64 = 0;
+    let mut expect_rom_cmd = false;
+    // First sample after the current time slot. Low pulses that start before it are part
+    // of that slot (edge chatter, or the slave taking over the bus), not new slots.
+    let mut slot_end: u64 = 0;
+
+    while let Some((p_start, p_end)) = pulses.next_pulse()? {
+        out.checkpoint(p_start)?;
+        let dur_us = ((p_end - p_start) as f64 / sr) * 1e6;
+
+        if dur_us >= thresholds.reset_min_us {
+            // Any partial byte before a reset is discarded.
+            bit_buf = 0;
+            bit_count = 0;
+            slot_end = 0;
+
+            // Check next pulse for a slave presence detect pulse.
+            let mut presence = false;
+            let mut presence_us: Option<f64> = None;
+            let mut frame_end = p_end;
+
+            if let Some((n_start, n_end)) = pulses.peek()? {
+                let gap_us = ((n_start - p_end) as f64 / sr) * 1e6;
+                let n_dur_us = ((n_end - n_start) as f64 / sr) * 1e6;
+                if gap_us <= thresholds.presence_wait_max_us
+                    && n_dur_us >= thresholds.presence_min_us
+                    && n_dur_us <= thresholds.presence_max_us
+                {
+                    presence = true;
+                    presence_us = Some((n_dur_us * 100.0).round() / 100.0);
+                    frame_end = n_end;
+                    pulses.next_pulse()?; // Consume presence pulse
+                }
+            }
+
+            expect_rom_cmd = presence;
+            let severity = if presence {
+                FrameSeverity::Info
+            } else {
+                FrameSeverity::Warning
+            };
+            let label = if presence {
+                "RESET + PRESENCE".to_string()
+            } else {
+                "RESET (NO PRESENCE)".to_string()
+            };
+
+            out.emit(
+                DecodedFrame::new(p_start, frame_end, "reset", label)
+                    .with_severity(severity)
+                    .with_field("presence", json!(presence))
+                    .with_field("reset_us", json!((dur_us * 100.0).round() / 100.0))
+                    .with_field("presence_us", json!(presence_us))
+                    .with_field("speed", json!(cfg.speed)),
+            )?;
+            continue;
+        }
+
+        // Still inside the previous time slot: not a new bit.
+        if p_start < slot_end {
+            continue;
+        }
+
+        // Reject sub-microsecond glitches below minimum valid slot width.
+        if dur_us < thresholds.bit_min_us {
+            continue;
+        }
+
+        // Data bit slot (LSB-first). The bit is the bus level at the master sample point.
+        let sample_pos = p_start + cfg.sample_offset;
+        if sample_pos >= end {
+            break;
+        }
+        let bit = capture.sample_at(cfg.ch, sample_pos)?;
+        slot_end = p_start + cfg.slot_samples;
+        if bit_count == 0 {
+            byte_start = p_start;
+        }
+        bit_buf |= bit << bit_count;
+        bit_count += 1;
+
+        if bit_count == 8 {
+            let value = bit_buf;
+            let hex = format!("0x{value:02X}");
+            let rom_cmd = if expect_rom_cmd {
+                expect_rom_cmd = false;
+                rom_command_name(value)
+            } else {
+                None
+            };
+
+            let (frame_type, label, severity) = if let Some(name) = rom_cmd {
+                ("rom_command", format!("{name} ({hex})"), FrameSeverity::Info)
+            } else {
+                ("data", hex.clone(), FrameSeverity::Normal)
+            };
+
+            let mut frame = DecodedFrame::new(byte_start, p_end, frame_type, label)
+                .with_severity(severity)
+                .with_field("value", json!(value))
+                .with_field("hex", json!(hex));
+            if let Some(cmd) = rom_cmd {
+                frame = frame.with_field("command", json!(cmd));
+            }
+            out.emit(frame)?;
+
+            bit_buf = 0;
+            bit_count = 0;
+        }
+    }
+    Ok(())
 }

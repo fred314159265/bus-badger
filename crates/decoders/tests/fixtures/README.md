@@ -44,6 +44,20 @@ the commit above), so they are redistributed here as public-domain material.
 | `onewire/ds28ea00.sr` | `onewire/owfs/ds28ea00.sr` | same setup, DS28EA00 temperature read | `2dd2de938bfd33e9e630b6bd52f8b9e9d9a35a56e233afb26dce822a9e5dee37` |
 | `onewire/2xds18b20.sr` | `onewire/ds18b20/2xds18b20.sr` | two DS18B20 on an STM32F103 bit-banged master, Saleae Logic clone @ 1 MHz | `8f9c7fe5e016e157974631f9ee41abdb2d368c99ed67d22da3c90f2639f2a2b4` |
 
+## Demo capture (`demo/demo_mixed_4mhz.sr`)
+
+Not a real capture: it is the output of Bus Badger's own built-in demo driver (synthetic UART on
+D0, SPI on D1..D4, I2C on D5/D6, PWM with glitches on D7), 400 000 samples at 4 MHz. It was
+written with
+
+```
+bus-badger-cli capture --device demo --rate 4000000 --samples 400000 --output demo_mixed_4mhz.sr
+```
+
+SHA-256 `5c676ea7e2d712272067eb1445e7c4e2836e77c303b271ae3895a331a1e6b9c2`. There is no oracle
+for it; `tests/streaming.rs` uses it (together with every capture above) only to pin decoder
+output, including decoders deliberately pointed at signals that are not theirs.
+
 ## Expectations (`golden/*.json`)
 
 The oracle is **libsigrokdecode**, the sigrok project's protocol decoders: a separate code base
@@ -103,3 +117,19 @@ them):
 How each event is matched against Bus Badger's frames — including every place where the two
 tools deliberately differ and the position tolerances — is documented in
 `tests/golden_corpus.rs`.
+
+## Frame snapshots (`snapshots/frames.json`)
+
+`tests/streaming.rs` decodes the demo capture and every golden case three times each (whole
+capture, a window in the middle, a window over the tail) and compares the complete frame list —
+every field of every frame — with this file. Per case it stores the frame count and one FNV-1a
+64-bit digest per block of 64 frames, so a mismatch is reported with the block it falls in
+without storing the frames themselves.
+
+The file was recorded from the decoders' original batch implementations, immediately before they
+were replaced by the streaming implementations, so it is what keeps the two provably identical.
+It says nothing about whether the frames are *correct*; that is the golden corpus' job.
+
+After an intended change in decoder output, re-record with
+`BUS_BADGER_UPDATE_SNAPSHOTS=1 cargo test -p bus-badger-decoders --test streaming` and review the
+diff of this file together with the golden-corpus results.

@@ -1,13 +1,19 @@
+pub mod bitclock;
 pub mod can;
 pub mod i2c;
 pub mod onewire;
 pub mod registry;
 pub mod spi;
+pub mod stream;
 pub mod uart;
 
+pub use bitclock::{BitClock, BitSampler, SampleRounding, SyncEdges};
 pub use registry::{
     ChannelDecl, DecodeRequest, DecoderError, DecoderMeta, DecoderRegistry, OptionDecl,
     ProtocolDecoder, Result,
+};
+pub use stream::{
+    DecodeControl, DecodeProgress, DecodeSummary, FnSink, FrameSink, SinkControl, StopReason,
 };
 
 /// Build a `DecoderRegistry` populated with all Tier-1 compiled Rust decoders.
