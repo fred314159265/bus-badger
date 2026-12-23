@@ -238,21 +238,6 @@ fn valid_options_text(meta: &DecoderMeta) -> String {
     }
 }
 
-/// Put the warnings about unknown option keys in front of a decoder's frames.
-pub(crate) fn with_unknown_option_warnings(
-    meta: &DecoderMeta,
-    capture: &CaptureStore,
-    request: &DecodeRequest,
-    frames: Vec<DecodedFrame>,
-) -> Vec<DecodedFrame> {
-    let mut warnings = request.unknown_option_frames(meta, capture);
-    if warnings.is_empty() {
-        return frames;
-    }
-    warnings.extend(frames);
-    warnings
-}
-
 /// Tier-1 compiled native Rust protocol decoder trait.
 pub trait ProtocolDecoder: Send + Sync {
     fn meta(&self) -> DecoderMeta;

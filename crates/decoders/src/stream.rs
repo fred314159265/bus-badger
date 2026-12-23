@@ -5,7 +5,7 @@
 //! [`crate::DecoderRegistry::decode_stream`]. The classic
 //! [`crate::ProtocolDecoder::decode`] is the same decode collected into a `Vec`.
 
-use crate::registry::{DecodeRequest, DecoderError, DecoderMeta, Result};
+use crate::registry::{DecodeRequest, DecoderError, DecoderMeta, ProtocolDecoder, Result};
 use bus_badger_core::{CaptureStore, CoreError, DecodedFrame};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -328,24 +328,14 @@ pub(crate) fn replay(
     out.finish(result)
 }
 
-/// Test-only cross-check used while the original implementations still exist: the
-/// streaming path must give the same frames, or the same error, as `result`.
-#[cfg(test)]
-pub(crate) fn assert_stream_matches<D: crate::registry::ProtocolDecoder + ?Sized>(
+/// Run a streaming decode to completion and return its frames: the body of every
+/// decoder's `decode`.
+pub(crate) fn collect<D: ProtocolDecoder + ?Sized>(
     decoder: &D,
     capture: &CaptureStore,
     request: &DecodeRequest,
-    result: &Result<Vec<DecodedFrame>>,
-) {
-    let mut streamed = Vec::new();
-    let summary = decoder.decode_stream(capture, request, &mut streamed, DecodeControl::default());
-    match (result, summary) {
-        (Ok(frames), Ok(summary)) => {
-            assert_eq!(&streamed, frames, "streaming decode differs from the original decode");
-            assert_eq!(summary.frames_emitted, frames.len());
-            assert_eq!(summary.stop_reason, StopReason::Completed);
-        }
-        (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
-        (a, b) => panic!("original decode gave {a:?}, streaming decode gave {b:?}"),
-    }
+) -> Result<Vec<DecodedFrame>> {
+    let mut frames = Vec::new();
+    decoder.decode_stream(capture, request, &mut frames, DecodeControl::new())?;
+    Ok(frames)
 }

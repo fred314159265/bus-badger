@@ -1940,6 +1940,39 @@ mod tests {
     }
 
     #[test]
+    fn can_follows_a_transmitter_whose_clock_is_three_percent_slow() {
+        // The decoder is told 10 kbit/s (100 samples per bit); the node sends 103 samples
+        // per bit. The data makes the wire alternate five dominant and five recessive bits,
+        // so the recessive -> dominant edges the clock synchronises on are ten bits apart
+        // and each arrives 0.3 bit times late. The clock has to follow an edge that far
+        // out: once it lets one pass, the error only grows until a bit is read twice.
+        let frames = [
+            plain_can_frame(0x555, &[0x83, 0xE0, 0xF8, 0x3E, 0x0F, 0x83, 0xE0, 0xF8]),
+            plain_can_frame(0x2AA, &[0x0F, 0x83, 0xE0, 0xF8]),
+        ];
+        let mut bits = vec![1u8; 16];
+        let mut longest_gap = 0;
+        for frame in &frames {
+            let wire = build_can_wire_bits(frame);
+            let falls: Vec<usize> = (1..wire.len()).filter(|&i| wire[i - 1] == 1 && wire[i] == 0).collect();
+            longest_gap = longest_gap.max(falls.windows(2).map(|w| w[1] - w[0]).max().unwrap());
+            bits.extend(wire);
+            bits.extend([1u8; 12]);
+        }
+        assert_eq!(longest_gap, 10, "the test data must contain ten-bit gaps between falling edges");
+
+        let store = can_capture_from_bits(1_000_000, 103, &bits);
+        let decoded = decode_can(&store, 10_000);
+        assert_eq!(decoded.len(), 2, "{decoded:#?}");
+        for (frame, spec) in decoded.iter().zip(&frames) {
+            assert_eq!(frame.frame_type, "can_frame", "{frame:#?}");
+            assert_eq!(frame.severity, FrameSeverity::Normal);
+            assert_eq!(frame.fields["id"], json!(spec.id));
+            assert_eq!(frame.fields["data"], json!(spec.data));
+        }
+    }
+
+    #[test]
     fn can_recovers_a_stuff_bit_captured_as_a_single_sample() {
         // Seen in a real NMEA 2000 capture at two samples per bit: a recessive stuff bit
         // between two dominant runs is only one sample wide (slow rising edge), and the

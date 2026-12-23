@@ -264,30 +264,6 @@ fn ten_bit_address_frame(start: u64, end: u64, addr: u16, is_read: bool, ack: bo
         .with_field("ten_bit", json!(true))
 }
 
-/// Remove pulses shorter than `min_samples` from a line's edge list.
-///
-/// A pulse is a pair of consecutive edges; when they are closer together than `min_samples`
-/// both are dropped, so the line appears to have stayed at its level.
-fn remove_short_pulses(edges: Vec<Edge>, min_samples: u64) -> Vec<Edge> {
-    if min_samples <= 1 {
-        return edges;
-    }
-    let mut out = Vec::with_capacity(edges.len());
-    let mut held: Option<Edge> = None;
-    for edge in edges {
-        match held {
-            Some(prev) if edge.sample - prev.sample < min_samples => held = None,
-            Some(prev) => {
-                out.push(prev);
-                held = Some(edge);
-            }
-            None => held = Some(edge),
-        }
-    }
-    out.extend(held);
-    out
-}
-
 impl ProtocolDecoder for I2cDecoder {
     fn meta(&self) -> DecoderMeta {
         DecoderMeta {
@@ -320,14 +296,7 @@ impl ProtocolDecoder for I2cDecoder {
     }
 
     fn decode(&self, capture: &CaptureStore, request: &DecodeRequest) -> Result<Vec<DecodedFrame>> {
-        let result = self.decode_frames(capture, request).map(|frames| {
-            crate::registry::with_unknown_option_warnings(&self.meta(), capture, request, frames)
-        });
-        // While both implementations exist, every decode in the unit tests is checked
-        // against the streaming path.
-        #[cfg(test)]
-        stream::assert_stream_matches(self, capture, request, &result);
-        result
+        stream::collect(self, capture, request)
     }
 
     fn decode_stream(
@@ -365,63 +334,6 @@ impl ProtocolDecoder for I2cDecoder {
             out.note_edge_buffer(scl.peak_buffered_edges() + sda.peak_buffered_edges());
             result
         })
-    }
-}
-
-impl I2cDecoder {
-    fn decode_frames(&self, capture: &CaptureStore, request: &DecodeRequest) -> Result<Vec<DecodedFrame>> {
-        let scl_ch = request.required_channel("scl")?;
-        let sda_ch = request.required_channel("sda")?;
-        let glitch_filter_ns = request.option_u64("glitch_filter_ns", 0)?;
-
-        let start = request.start_sample.unwrap_or(0);
-        let end = request
-            .end_sample
-            .unwrap_or(capture.sample_count())
-            .min(capture.sample_count());
-        if start >= end {
-            return Ok(Vec::new());
-        }
-
-        // A pulse must last at least this many samples to be seen (1 = every pulse).
-        let min_pulse_samples = ((glitch_filter_ns as u128 * capture.sample_rate() as u128)
-            .div_ceil(1_000_000_000))
-        .min(u64::MAX as u128) as u64;
-
-        let scl_edges = remove_short_pulses(
-            capture.edges_in_range(scl_ch, start, end, None)?,
-            min_pulse_samples,
-        );
-        let sda_edges = remove_short_pulses(
-            capture.edges_in_range(sda_ch, start, end, None)?,
-            min_pulse_samples,
-        );
-
-        // Line levels just before the first sample of the range.
-        let before = start.saturating_sub(1);
-        let mut machine = I2cMachine::new(
-            capture.sample_at(scl_ch, before)?,
-            capture.sample_at(sda_ch, before)?,
-            end,
-        );
-
-        let mut frames = Vec::new();
-        let mut scl_iter = scl_edges.into_iter().peekable();
-        let mut sda_iter = sda_edges.into_iter().peekable();
-        loop {
-            let sample = match (scl_iter.peek(), sda_iter.peek()) {
-                (Some(a), Some(b)) => a.sample.min(b.sample),
-                (Some(a), None) => a.sample,
-                (None, Some(b)) => b.sample,
-                (None, None) => break,
-            };
-            let scl_edge = scl_iter.next_if(|e| e.sample == sample).map(|e| e.level);
-            let sda_edge = sda_iter.next_if(|e| e.sample == sample).map(|e| e.level);
-            machine.step(sample, scl_edge, sda_edge, &mut frames);
-        }
-        machine.finish(&mut frames);
-
-        Ok(frames)
     }
 }
 

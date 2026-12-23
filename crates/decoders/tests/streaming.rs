@@ -255,6 +255,10 @@ fn decoded_frames_match_the_recorded_snapshots() {
 // Equivalence of the two entry points
 // ---------------------------------------------------------------------------------------------
 
+/// `decode` and `decode_stream` must deliver the same frames in the same order. (`decode` is
+/// now `decode_stream` collected into a `Vec`, so this guards the wrapper and the summary;
+/// that the streaming implementations match the ones they replaced is what the snapshots
+/// above pin.)
 #[test]
 fn streaming_decode_produces_exactly_the_frames_of_decode() {
     let mut non_trivial = 0;
@@ -554,8 +558,9 @@ fn dense_capture(samples: usize) -> CaptureStore {
 }
 
 /// The point of the streaming path: the number of edges a decoder holds in memory depends
-/// on the cursor's batch size, not on how many edges the capture has. The old path
-/// materialised every edge of the range (two `u64`-sized fields each) before decoding.
+/// on the cursor's batch size, not on how many edges the capture has. (Before streaming,
+/// the decoders read every edge of the range into a `Vec` before decoding.) The figure
+/// checked is `DecodeSummary::peak_buffered_edges`, which the edge cursors count themselves.
 #[test]
 fn edge_buffer_does_not_grow_with_the_capture() {
     // Both are long enough to fill a cursor batch on every line (the slowest line, the chip
@@ -601,7 +606,7 @@ fn edge_buffer_does_not_grow_with_the_capture() {
         let short_summary = run(&short);
         let long_summary = run(&long);
 
-        // How many edges the old implementation would have materialised.
+        // How many edges reading the busiest line up front would put in memory.
         let total_edges: usize = channels
             .iter()
             .map(|(_, ch)| long.edges_in_range(*ch, 0, long.sample_count(), None).unwrap().len())
