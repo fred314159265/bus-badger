@@ -2,7 +2,7 @@
 //! captures whose chunks are compressed or spilled to disk.
 
 use bus_badger_core::{
-    export_csv, export_csv_range, export_vcd, load_sr, load_sr_bytes_with_options,
+    export_csv, export_csv_range, export_vcd, load_sr_bytes_with_options,
     load_sr_bytes_with_session, save_sr, save_sr_bytes_with_session, BitChunk, CaptureCompactor,
     CaptureStore, ChannelInfo, CompactorConfig, CoreError, SrLoadOptions, SrLoadWarning,
 };
@@ -349,6 +349,7 @@ fn unreadable_spilled_data_fails_exports_and_keeps_the_old_file() {
 #[cfg(unix)]
 #[test]
 fn saving_keeps_symlinks_and_permissions() {
+    use bus_badger_core::load_sr;
     use std::os::unix::fs::PermissionsExt;
     let dir = TempDir::new("symlink");
     let (real, link) = (dir.file("real.sr"), dir.file("link.sr"));

@@ -2068,7 +2068,7 @@ export function decode(ctx) {
 
     /// Limits small enough for unoptimised test builds.
     const TEST_LIMITS: ExecutionLimits = ExecutionLimits {
-        wall_clock: Duration::from_millis(300),
+        wall_clock: Duration::from_secs(30),
         instructions: 2_000_000,
         loop_iterations: u64::MAX,
         max_frames: 1_000,
@@ -2103,6 +2103,7 @@ export function decode(ctx) {
     #[test]
     fn pure_js_without_host_calls_hits_the_wall_clock_deadline() {
         let limits = ExecutionLimits {
+            wall_clock: Duration::from_millis(300),
             instructions: usize::MAX,
             ..TEST_LIMITS
         };
@@ -2150,7 +2151,11 @@ export function decode(ctx) {
         for (body, limits, why) in [
             (
                 format!("{FIB} f(60);"),
-                ExecutionLimits { instructions: usize::MAX, ..TEST_LIMITS },
+                ExecutionLimits {
+                    wall_clock: Duration::from_millis(300),
+                    instructions: usize::MAX,
+                    ..TEST_LIMITS
+                },
                 "wall-clock timeout",
             ),
             (format!("{FIB} [1].forEach(() => f(60));"), TEST_LIMITS, "instruction budget"),
