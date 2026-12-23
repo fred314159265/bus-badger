@@ -39,10 +39,59 @@ impl Default for McpPolicy {
     }
 }
 
+/// File name of the live-capture policy inside [`user_state_dir`].
+const POLICY_FILE_NAME: &str = "mcp-policy.json";
+/// File name of the activity log inside [`user_state_dir`].
+const ACTIVITY_FILE_NAME: &str = "mcp-activity.ndjson";
+/// Names used by releases up to 0.5.1, which kept both files directly in the shared
+/// temporary directory.
+const LEGACY_POLICY_FILE_NAME: &str = "bus-badger-mcp-policy.json";
+const LEGACY_ACTIVITY_FILE_NAME: &str = "bus-badger-mcp-activity.ndjson";
+
+/// Per-user Bus Badger state directory for `os` (a `std::env::consts::OS` value), resolved
+/// through `env` so the rules can be tested for every platform from one host.
+///
+/// * Windows: `%LOCALAPPDATA%\bus-badger` (falling back to `%APPDATA%`)
+/// * macOS: `~/Library/Application Support/bus-badger`
+/// * elsewhere: `$XDG_STATE_HOME/bus-badger`, or `~/.local/state/bus-badger`
+///
+/// Returns `None` when the needed environment variables are missing or relative.
+fn user_state_dir_for(
+    os: &str,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let absolute = |name: &str| {
+        env(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let base = match os {
+        "windows" => absolute("LOCALAPPDATA").or_else(|| absolute("APPDATA")),
+        "macos" => absolute("HOME").map(|h| h.join("Library").join("Application Support")),
+        _ => absolute("XDG_STATE_HOME")
+            .or_else(|| absolute("HOME").map(|h| h.join(".local").join("state"))),
+    };
+    base.map(|dir| dir.join("bus-badger"))
+}
+
+/// Per-user directory holding the MCP policy and activity files. Unlike the temporary
+/// directory used by earlier releases, other local users cannot write here.
+pub fn user_state_dir() -> Option<PathBuf> {
+    user_state_dir_for(std::env::consts::OS, &|name| std::env::var_os(name))
+}
+
+/// Where releases up to 0.5.1 kept the policy file (the shared temporary directory).
+pub fn legacy_policy_path() -> PathBuf {
+    std::env::temp_dir().join(LEGACY_POLICY_FILE_NAME)
+}
+
 /// Resolve the NDJSON file path used for MCP-to-Desktop activity streaming.
 ///
-/// Set `BUS_BADGER_MCP_ACTIVITY_LOG=none` to disable activity logging,
-/// or point it at a custom path (e.g. in tests or multi-user setups).
+/// Defaults to `mcp-activity.ndjson` in [`user_state_dir`]. Set
+/// `BUS_BADGER_MCP_ACTIVITY_LOG=none` to disable activity logging, or point it at a custom
+/// path (e.g. in tests). Only if no per-user directory can be determined (no home
+/// directory in the environment) does it fall back to the temporary directory.
 pub fn default_activity_log_path() -> Option<PathBuf> {
     if let Ok(val) = std::env::var("BUS_BADGER_MCP_ACTIVITY_LOG") {
         let trimmed = val.trim();
@@ -51,20 +100,66 @@ pub fn default_activity_log_path() -> Option<PathBuf> {
         }
         return Some(PathBuf::from(trimmed));
     }
-    Some(std::env::temp_dir().join("bus-badger-mcp-activity.ndjson"))
+    Some(match user_state_dir() {
+        Some(dir) => dir.join(ACTIVITY_FILE_NAME),
+        None => std::env::temp_dir().join(LEGACY_ACTIVITY_FILE_NAME),
+    })
+}
+
+fn policy_path_override() -> Option<PathBuf> {
+    let val = std::env::var("BUS_BADGER_MCP_POLICY_PATH").ok()?;
+    let trimmed = val.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
 /// Resolve the JSON policy file path used to gate live hardware capture from MCP.
 ///
-/// Override with `BUS_BADGER_MCP_POLICY_PATH` in tests or multi-user setups.
+/// Defaults to `mcp-policy.json` in [`user_state_dir`]; override with
+/// `BUS_BADGER_MCP_POLICY_PATH` in tests or unusual setups. Only if no per-user directory
+/// can be determined does it fall back to the temporary directory.
 pub fn default_policy_path() -> PathBuf {
-    if let Ok(val) = std::env::var("BUS_BADGER_MCP_POLICY_PATH") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+    if let Some(path) = policy_path_override() {
+        return path;
+    }
+    match user_state_dir() {
+        Some(dir) => dir.join(POLICY_FILE_NAME),
+        None => legacy_policy_path(),
+    }
+}
+
+fn read_policy_file(path: &Path) -> Option<McpPolicy> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<McpPolicy>(&raw).ok()
+}
+
+/// The decision behind [`is_live_hardware_capture_allowed`], with every input explicit.
+///
+/// `legacy_policy` is the pre-0.5.2 file in the shared temporary directory. It is only
+/// honoured when it *forbids* live capture: a user who switched the safety off with an
+/// older release stays protected until the desktop app rewrites the policy in the per-user
+/// location, while a legacy file that *allows* capture carries no weight, because other
+/// local users may be able to write to that directory.
+fn resolve_live_capture_allowed(
+    env_override: Option<&str>,
+    policy: &Path,
+    legacy_policy: Option<&Path>,
+) -> bool {
+    if let Some(val) = env_override {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => return true,
+            "0" | "false" | "no" | "off" => return false,
+            _ => {}
         }
     }
-    std::env::temp_dir().join("bus-badger-mcp-policy.json")
+    if let Some(policy) = read_policy_file(policy) {
+        return policy.allow_live_hardware_capture;
+    }
+    if let Some(legacy) = legacy_policy.and_then(read_policy_file) {
+        if !legacy.allow_live_hardware_capture {
+            return false;
+        }
+    }
+    true
 }
 
 /// Check whether MCP is currently permitted to arm physical USB hardware analyzers.
@@ -72,22 +167,15 @@ pub fn default_policy_path() -> PathBuf {
 /// Precedence:
 /// 1. `BUS_BADGER_MCP_ALLOW_LIVE_CAPTURE` env var (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`)
 /// 2. `default_policy_path()` JSON file written by the Desktop MCP Control Center
-/// 3. Defaults to `true` when running standalone/headless with no policy file present.
+/// 3. A policy file left in the temporary directory by a release up to 0.5.1, but only if
+///    it forbids live capture (ignored when `BUS_BADGER_MCP_POLICY_PATH` is set)
+/// 4. Defaults to `true` when running standalone/headless with no policy file present.
 pub fn is_live_hardware_capture_allowed() -> bool {
-    if let Ok(val) = std::env::var("BUS_BADGER_MCP_ALLOW_LIVE_CAPTURE") {
-        match val.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => return true,
-            "0" | "false" | "no" | "off" => return false,
-            _ => {}
-        }
-    }
-    let path = default_policy_path();
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(policy) = serde_json::from_str::<McpPolicy>(&raw) {
-            return policy.allow_live_hardware_capture;
-        }
-    }
-    true
+    let env_override = std::env::var("BUS_BADGER_MCP_ALLOW_LIVE_CAPTURE").ok();
+    let policy = default_policy_path();
+    let legacy = legacy_policy_path();
+    let legacy = (policy_path_override().is_none() && legacy != policy).then_some(legacy);
+    resolve_live_capture_allowed(env_override.as_deref(), &policy, legacy.as_deref())
 }
 
 /// Persist the live hardware capture safety policy to `default_policy_path()`.
@@ -95,10 +183,23 @@ pub fn write_live_hardware_capture_policy(allow: bool) -> std::io::Result<()> {
     write_policy_to_path(&default_policy_path(), allow)
 }
 
+/// Create `dir` and any missing parents. On Unix, directories created here are private to
+/// the user (`0700`); directories that already exist keep their permissions.
+fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
 /// Persist the live hardware capture safety policy to an explicit path.
 pub fn write_policy_to_path(path: &Path, allow: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = create_private_dir_all(parent);
     }
     let payload = serde_json::to_string_pretty(&McpPolicy {
         allow_live_hardware_capture: allow,
@@ -464,7 +565,7 @@ fn summarize_tool_ok(
 /// Append a single JSON line for `event` to `path`.
 pub fn append_activity_event(path: &Path, event: &McpActivityEvent) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = create_private_dir_all(parent);
     }
     let mut line = serde_json::to_string(event)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -521,4 +622,149 @@ pub fn read_recent_activity(path: &Path, limit: usize) -> (Vec<McpActivityEvent>
     }
     events.reverse();
     (events, offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn env_of(vars: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
+        move |name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| OsString::from(v))
+        }
+    }
+
+    #[test]
+    fn policy_and_activity_files_live_in_a_per_user_directory_on_every_platform() {
+        // `Path::is_absolute` follows the host's rules, so each platform's rule is asserted
+        // with paths that are absolute on the host running the test.
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                user_state_dir_for("macos", &env_of(&[("HOME", "/Users/ada")])),
+                Some(PathBuf::from("/Users/ada/Library/Application Support/bus-badger"))
+            );
+            assert_eq!(
+                user_state_dir_for("linux", &env_of(&[("HOME", "/home/ada")])),
+                Some(PathBuf::from("/home/ada/.local/state/bus-badger"))
+            );
+            assert_eq!(
+                user_state_dir_for(
+                    "linux",
+                    &env_of(&[("HOME", "/home/ada"), ("XDG_STATE_HOME", "/var/state/ada")])
+                ),
+                Some(PathBuf::from("/var/state/ada/bus-badger"))
+            );
+            // A relative XDG_STATE_HOME is invalid per the XDG spec and is skipped.
+            assert_eq!(
+                user_state_dir_for(
+                    "linux",
+                    &env_of(&[("HOME", "/home/ada"), ("XDG_STATE_HOME", "state")])
+                ),
+                Some(PathBuf::from("/home/ada/.local/state/bus-badger"))
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                user_state_dir_for(
+                    "windows",
+                    &env_of(&[
+                        ("LOCALAPPDATA", r"C:\Users\ada\AppData\Local"),
+                        ("APPDATA", r"C:\Users\ada\AppData\Roaming"),
+                    ])
+                ),
+                Some(PathBuf::from(r"C:\Users\ada\AppData\Local\bus-badger"))
+            );
+            assert_eq!(
+                user_state_dir_for(
+                    "windows",
+                    &env_of(&[("APPDATA", r"C:\Users\ada\AppData\Roaming")])
+                ),
+                Some(PathBuf::from(r"C:\Users\ada\AppData\Roaming\bus-badger"))
+            );
+        }
+        // Nothing to go on: the caller falls back to the temporary directory.
+        assert_eq!(user_state_dir_for("linux", &env_of(&[])), None);
+        assert_eq!(user_state_dir_for("macos", &env_of(&[("HOME", "")])), None);
+        assert_eq!(user_state_dir_for("windows", &env_of(&[])), None);
+
+        // On this host the defaults are no longer directly inside the shared temp dir
+        // (unless an override or a missing home directory says otherwise).
+        if std::env::var_os("BUS_BADGER_MCP_POLICY_PATH").is_none() {
+            if let Some(dir) = user_state_dir() {
+                assert_eq!(default_policy_path(), dir.join("mcp-policy.json"));
+                assert_ne!(default_policy_path(), legacy_policy_path());
+            }
+        }
+    }
+
+    fn policy_file(dir: &Path, name: &str, allow: bool) -> PathBuf {
+        let path = dir.join(name);
+        write_policy_to_path(&path, allow).unwrap();
+        path
+    }
+
+    #[test]
+    fn live_capture_policy_precedence_and_legacy_location() {
+        let dir = std::env::temp_dir().join(format!(
+            "bus_badger_mcp_policy_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.json");
+        let allow = policy_file(&dir, "allow.json", true);
+        let deny = policy_file(&dir, "deny.json", false);
+
+        // No policy anywhere: live capture stays allowed (unchanged default).
+        assert!(resolve_live_capture_allowed(None, &missing, None));
+        assert!(resolve_live_capture_allowed(None, &missing, Some(&missing)));
+
+        // The per-user policy file decides.
+        assert!(!resolve_live_capture_allowed(None, &deny, None));
+        assert!(resolve_live_capture_allowed(None, &allow, None));
+
+        // A legacy temp-dir policy still protects a user who switched live capture off...
+        assert!(!resolve_live_capture_allowed(None, &missing, Some(&deny)));
+        // ...but never overrides the per-user file, in either direction.
+        assert!(resolve_live_capture_allowed(None, &allow, Some(&deny)));
+        assert!(!resolve_live_capture_allowed(None, &deny, Some(&allow)));
+        // A legacy "allow" carries no weight of its own (same result as no file).
+        assert!(resolve_live_capture_allowed(None, &missing, Some(&allow)));
+
+        // The environment variable wins over every file; unknown values are ignored.
+        assert!(resolve_live_capture_allowed(Some("1"), &deny, Some(&deny)));
+        assert!(!resolve_live_capture_allowed(Some(" OFF "), &allow, None));
+        assert!(!resolve_live_capture_allowed(Some("maybe"), &deny, None));
+
+        // An unreadable (corrupt) policy file is treated like a missing one.
+        let corrupt = dir.join("corrupt.json");
+        std::fs::write(&corrupt, "{ not json").unwrap();
+        assert!(resolve_live_capture_allowed(None, &corrupt, None));
+        assert!(!resolve_live_capture_allowed(None, &corrupt, Some(&deny)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directories_created_for_state_files_are_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "bus_badger_mcp_private_dir_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let nested = root.join("bus-badger");
+        write_policy_to_path(&nested.join("mcp-policy.json"), false).unwrap();
+        for dir in [&root, &nested] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode & 0o077, 0, "{} is accessible to others ({mode:o})", dir.display());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

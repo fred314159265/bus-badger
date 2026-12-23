@@ -504,6 +504,7 @@ dependencies = [
 name = "bus-badger-mcp"
 version = "0.5.1"
 dependencies = [
+ "async-trait",
  "bus-badger-core",
  "bus-badger-decoders",
  "bus-badger-driver-api",

@@ -48,6 +48,7 @@ impl DemoDriver {
                     hardware_triggers: false,
                     max_stages: 0,
                     supports_pre_trigger_ratio: false,
+                    software_triggers: false,
                 },
             },
         }

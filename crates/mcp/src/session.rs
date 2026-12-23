@@ -3,19 +3,31 @@ use bus_badger_core::{
     DecodedFrame, Edge, FrameSeverity, GlitchMode, GlitchPulse, PulseMeasurement, SummaryBin,
 };
 use bus_badger_decoders::{DecodeRequest, DecoderMeta, DecoderRegistry};
-use bus_badger_driver_api::{CaptureConfig, DeviceInfo, DriverRegistry, DriverSummary};
+use bus_badger_driver_api::{
+    stop_reason, AccessStatus, CaptureConfig, DeviceDiagnostic, DeviceInfo, DriverDiagnostics,
+    DriverRegistry, DriverSummary, ScanFailure,
+};
 use bus_badger_script_runtime::{
     ScriptDecoder, ScriptDecoderKind, ScriptDecoderMeta, ScriptDiagnostic,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 pub const DEFAULT_CAPTURE_SLOT: &str = "default";
+
+/// Default cap on how many captures one session keeps in memory at once.
+pub const DEFAULT_MAX_CAPTURE_SLOTS: usize = 16;
+
+/// How many distinct decode results the session keeps for paging.
+const DECODE_CACHE_MAX_ENTRIES: usize = 8;
+/// Total decoded frames kept across cached results. The most recent result is always kept
+/// (it was just materialised anyway); older ones are dropped until the total fits.
+const DECODE_CACHE_MAX_FRAMES: usize = 2_000_000;
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -45,6 +57,10 @@ pub enum SessionError {
 
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+
+    /// A save or export was asked not to replace an existing file, and one is in the way.
+    #[error("refusing to overwrite existing file '{}'", .0.display())]
+    FileExists(std::path::PathBuf),
 }
 
 impl SessionError {
@@ -64,6 +80,9 @@ impl SessionError {
                 }
                 serde_json::to_string_pretty(&payload).unwrap_or_else(|_| self.to_string())
             }
+            SessionError::FileExists(_) => format!(
+                "{self}: choose a different path, or pass `overwrite: true` to replace it"
+            ),
             other => other.to_string(),
         }
     }
@@ -281,16 +300,176 @@ pub struct BusChannelRef {
     pub name: String,
 }
 
+/// One thing `doctor` found wrong, with the single action that fixes it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DoctorIssue {
+    pub driver_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    /// `"scan_error"`, `"host_check"`, or a device access status such as
+    /// `"permission_denied"`, `"busy"`, `"wrong_os_driver"`, `"firmware_missing"`, `"other"`.
+    pub kind: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+/// What every registered driver reported about its own health, folded into one verdict.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DoctorDiagnosis {
+    /// `true` only when every driver could scan, every host-side prerequisite is present
+    /// and every detected device could be opened and claimed.
+    pub ok: bool,
+    pub drivers: Vec<DriverDiagnostics>,
+    pub scan_errors: Vec<ScanFailure>,
+    pub device_checks: Vec<DeviceDiagnostic>,
+    pub issues: Vec<DoctorIssue>,
+}
+
+impl DoctorDiagnosis {
+    /// Fold per-driver diagnostics into the overall verdict and a flat list of issues.
+    pub fn from_drivers(drivers: Vec<DriverDiagnostics>) -> Self {
+        let mut scan_errors = Vec::new();
+        let mut device_checks = Vec::new();
+        let mut issues = Vec::new();
+        for d in &drivers {
+            if let Some(err) = &d.scan_error {
+                scan_errors.push(ScanFailure {
+                    driver_id: d.driver_id.clone(),
+                    error: err.clone(),
+                });
+                issues.push(DoctorIssue {
+                    driver_id: d.driver_id.clone(),
+                    device_id: None,
+                    kind: "scan_error".into(),
+                    summary: format!(
+                        "The {} driver could not look for devices: {err}",
+                        d.driver_name
+                    ),
+                    fix: Some(scan_error_fix().to_string()),
+                });
+            }
+            for check in d.checks.iter().filter(|c| !c.ok) {
+                issues.push(DoctorIssue {
+                    driver_id: d.driver_id.clone(),
+                    device_id: None,
+                    kind: "host_check".into(),
+                    summary: check.detail.clone(),
+                    fix: check.fix.clone(),
+                });
+            }
+            for dev in &d.devices {
+                device_checks.push(dev.clone());
+                if dev.status != AccessStatus::Ok {
+                    issues.push(DoctorIssue {
+                        driver_id: d.driver_id.clone(),
+                        device_id: Some(dev.device_id.clone()),
+                        kind: dev.status.as_str().into(),
+                        summary: dev.detail.clone(),
+                        fix: dev.fix.clone(),
+                    });
+                }
+            }
+        }
+        Self {
+            ok: drivers.iter().all(DriverDiagnostics::is_ok),
+            drivers,
+            scan_errors,
+            device_checks,
+            issues,
+        }
+    }
+
+    /// Add the diagnosis to a `doctor` JSON object: sets `ok` and adds the
+    /// `driver_diagnostics`, `scan_errors`, `device_checks` and `issues` fields.
+    pub fn merge_into(&self, doctor_json: &mut Value) {
+        if let Some(obj) = doctor_json.as_object_mut() {
+            obj.insert("ok".into(), json!(self.ok));
+            obj.insert("driver_diagnostics".into(), json!(self.drivers));
+            obj.insert("scan_errors".into(), json!(self.scan_errors));
+            obj.insert("device_checks".into(), json!(self.device_checks));
+            obj.insert("issues".into(), json!(self.issues));
+        }
+    }
+}
+
+fn scan_error_fix() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "Check that USB is available to this process (`ls /sys/bus/usb/devices`); inside a container or sandbox, pass the USB bus through."
+    } else {
+        "Check that USB is available to this process and retry; if it persists, attach `bus-badger-cli doctor --bundle doctor.zip` to a bug report."
+    }
+}
+
+/// One-line, OS-specific USB setup note kept for the pre-existing `usb_hint` doctor field.
+/// The per-device `device_checks` / `issues` fields carry the actual diagnosis.
+pub fn usb_setup_note() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Windows: analyzers must be bound to WinUSB (use Zadig if DSView's legacy libusbK/libusb-win32 driver is installed). See `device_checks` for what is bound now."
+    } else if cfg!(target_os = "linux") {
+        "Linux: install the udev rules printed by `bus-badger-cli doctor --print-udev-rules` into /etc/udev/rules.d/60-bus-badger.rules. See `device_checks` for whether each device is accessible now."
+    } else {
+        "macOS: native IOKit USB access via nusb requires no extra kernel extensions. See `device_checks` for whether each device is accessible now."
+    }
+}
+
 struct CaptureSlot {
     store: CaptureStore,
     session_json: Option<String>,
     markers: Vec<SessionMarker>,
     source: String,
     next_marker_seq: u64,
+    /// Unique per stored capture for the lifetime of the engine; part of every decode
+    /// cache key.
+    generation: u64,
+}
+
+/// A finished acquisition that has not been stored in a slot yet.
+struct AcquiredCapture {
+    store: CaptureStore,
+    source: String,
+    warnings: Vec<String>,
+}
+
+/// Warnings for requested features the selected device cannot honour.
+fn unsupported_feature_warnings(dev_info: &DeviceInfo, config: &CaptureConfig) -> Vec<String> {
+    let mut warnings = Vec::new();
+    // Software-triggered devices (fx2lafw) do honour the trigger; only warn when the device
+    // has no trigger support of either kind.
+    if config.trigger.is_some() && !dev_info.capabilities.triggers.supports_triggers() {
+        warnings.push(format!(
+            "Device '{}' does not support triggers; trigger specification was ignored.",
+            dev_info.id
+        ));
+    }
+    if !config.enabled_channels.is_empty() && dev_info.driver_id == "demo" {
+        warnings.push(format!(
+            "Device '{}' always captures all {} synthetic channels; `enabled_channels` was ignored.",
+            dev_info.id, dev_info.capabilities.max_channels
+        ));
+    }
+    if config.voltage_threshold.is_some() && dev_info.capabilities.voltage_threshold.is_none() {
+        warnings.push(format!(
+            "Device '{}' does not have an adjustable logic threshold; `voltage_threshold` was ignored.",
+            dev_info.id
+        ));
+    }
+    if config.rle_compression && !dev_info.capabilities.supports_rle {
+        warnings.push(format!(
+            "Device '{}' does not support hardware RLE compression; `rle_compression` was ignored.",
+            dev_info.id
+        ));
+    }
+    warnings
 }
 
 impl CaptureSlot {
-    fn new(store: CaptureStore, source: String, session_json: Option<String>) -> Self {
+    fn new(
+        store: CaptureStore,
+        source: String,
+        session_json: Option<String>,
+        generation: u64,
+    ) -> Self {
         let markers = session_json
             .as_deref()
             .map(|raw| extract_markers_from_session_json(raw, store.sample_rate()))
@@ -302,6 +481,7 @@ impl CaptureSlot {
             markers,
             source,
             next_marker_seq,
+            generation,
         }
     }
 
@@ -390,6 +570,89 @@ pub struct SessionEngine {
     script_decoders: BTreeMap<String, ScriptDecoder>,
     captures: BTreeMap<String, CaptureSlot>,
     active_slot: Option<String>,
+    max_capture_slots: usize,
+    next_generation: u64,
+    decode_cache: Mutex<DecodeCache>,
+}
+
+/// Everything a full (unfiltered, unpaged) decode run depends on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecodeCacheKey {
+    slot: String,
+    generation: u64,
+    /// Canonical JSON of decoder id, channel map, options, input stack and sample window
+    /// (`BTreeMap`s serialise in key order, so equal requests give equal strings).
+    request: String,
+}
+
+/// A full decode result: every frame the decoder produced, plus its log lines.
+type SharedDecode = (Arc<Vec<DecodedFrame>>, Arc<Vec<String>>);
+
+struct DecodeCacheEntry {
+    key: DecodeCacheKey,
+    frames: Arc<Vec<DecodedFrame>>,
+    logs: Arc<Vec<String>>,
+}
+
+/// Small most-recently-used cache of full decode results, so paging and filtering one
+/// decode does not run the decoder again for every page.
+#[derive(Default)]
+struct DecodeCache {
+    /// Most recently used first.
+    entries: VecDeque<DecodeCacheEntry>,
+    hits: u64,
+    misses: u64,
+}
+
+impl DecodeCache {
+    fn get(&mut self, key: &DecodeCacheKey) -> Option<SharedDecode> {
+        let Some(pos) = self.entries.iter().position(|e| &e.key == key) else {
+            self.misses += 1;
+            return None;
+        };
+        self.hits += 1;
+        let entry = self.entries.remove(pos)?;
+        let out = (entry.frames.clone(), entry.logs.clone());
+        self.entries.push_front(entry);
+        Some(out)
+    }
+
+    fn insert(&mut self, entry: DecodeCacheEntry) {
+        self.entries.retain(|e| e.key != entry.key);
+        self.entries.push_front(entry);
+        self.entries.truncate(DECODE_CACHE_MAX_ENTRIES);
+        let mut total = 0usize;
+        let mut keep = 0usize;
+        for (i, e) in self.entries.iter().enumerate() {
+            total = total.saturating_add(e.frames.len());
+            if i > 0 && total > DECODE_CACHE_MAX_FRAMES {
+                break;
+            }
+            keep = i + 1;
+        }
+        self.entries.truncate(keep);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn drop_generation(&mut self, generation: u64) {
+        self.entries.retain(|e| e.key.generation != generation);
+    }
+}
+
+/// Counters describing the decode cache, for diagnostics and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DecodeCacheStats {
+    /// Decode requests answered from a cached full result.
+    pub hits: u64,
+    /// Decode requests that had to run the decoder.
+    pub misses: u64,
+    /// Full decode results currently held.
+    pub entries: usize,
+    /// Decoded frames currently held across all cached results.
+    pub cached_frames: usize,
 }
 
 impl SessionEngine {
@@ -400,6 +663,39 @@ impl SessionEngine {
             script_decoders: BTreeMap::new(),
             captures: BTreeMap::new(),
             active_slot: None,
+            max_capture_slots: DEFAULT_MAX_CAPTURE_SLOTS,
+            next_generation: 0,
+            decode_cache: Mutex::new(DecodeCache::default()),
+        }
+    }
+
+    /// Maximum number of captures this session keeps at once (default
+    /// [`DEFAULT_MAX_CAPTURE_SLOTS`]).
+    pub fn max_capture_slots(&self) -> usize {
+        self.max_capture_slots
+    }
+
+    /// Change the slot cap. Values below 1 are treated as 1; captures already held are
+    /// never dropped by lowering it.
+    pub fn set_max_capture_slots(&mut self, max: usize) {
+        self.max_capture_slots = max.max(1);
+    }
+
+    fn decode_cache(&self) -> std::sync::MutexGuard<'_, DecodeCache> {
+        // The cache holds only derived data, so a poisoned lock is safe to keep using.
+        self.decode_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Decode cache counters (see [`DecodeCacheStats`]).
+    pub fn decode_cache_stats(&self) -> DecodeCacheStats {
+        let cache = self.decode_cache();
+        DecodeCacheStats {
+            hits: cache.hits,
+            misses: cache.misses,
+            entries: cache.entries.len(),
+            cached_frames: cache.entries.iter().map(|e| e.frames.len()).sum(),
         }
     }
 
@@ -446,6 +742,17 @@ impl SessionEngine {
         self.drivers.scan_all().await
     }
 
+    /// Scan every driver, keeping the error of each driver that could not enumerate.
+    pub async fn scan_devices_detailed(&self) -> bus_badger_driver_api::ScanReport {
+        self.drivers.scan_all_detailed().await
+    }
+
+    /// Run every driver's own diagnostics (host prerequisites plus a non-destructive
+    /// open + claim of each detected device) and fold them into one verdict.
+    pub async fn diagnose(&self) -> DoctorDiagnosis {
+        DoctorDiagnosis::from_drivers(self.drivers.diagnose_all().await)
+    }
+
     pub async fn capture(
         &mut self,
         device_selector: &str,
@@ -462,62 +769,137 @@ impl SessionEngine {
         config: &CaptureConfig,
     ) -> Result<CaptureSummary> {
         let slot_key = normalize_slot_name(slot_name)?;
-        let mut dev = self.drivers.open_device(device_selector).await?;
-        let dev_info = dev.info().clone();
-
-        // Collect honest warnings for features the selected device cannot honor.
-        let mut warnings = Vec::new();
-        if config.trigger.is_some() && !dev_info.capabilities.triggers.hardware_triggers {
-            warnings.push(format!(
-                "Device '{}' does not support hardware triggers; trigger specification was ignored.",
-                dev_info.id
-            ));
-        }
-        if !config.enabled_channels.is_empty() && dev_info.driver_id == "demo" {
-            warnings.push(format!(
-                "Device '{}' always captures all {} synthetic channels; `enabled_channels` was ignored.",
-                dev_info.id, dev_info.capabilities.max_channels
-            ));
-        }
-        if config.voltage_threshold.is_some() && dev_info.capabilities.voltage_threshold.is_none() {
-            warnings.push(format!(
-                "Device '{}' does not have an adjustable logic threshold; `voltage_threshold` was ignored.",
-                dev_info.id
-            ));
-        }
-        if config.rle_compression && !dev_info.capabilities.supports_rle {
-            warnings.push(format!(
-                "Device '{}' does not support hardware RLE compression; `rle_compression` was ignored.",
-                dev_info.id
-            ));
-        }
-
-        let store = dev.capture(config).await?;
-        self.captures.insert(
-            slot_key.clone(),
-            CaptureSlot::new(store, format!("device:{}", dev_info.id), None),
-        );
-        self.active_slot = Some(slot_key);
-        let mut summary = self.capture_summary()?;
-        summary.warnings = warnings;
-        Ok(summary)
+        self.ensure_slot_available(&slot_key)?;
+        let acquired = self.acquire(device_selector, config, None).await?;
+        self.install_capture(slot_key, acquired)
     }
 
+    /// Capture into the default slot with cooperative cancellation. Setting `cancel` stops
+    /// the acquisition and **keeps** whatever was captured so far (the CLI's Ctrl+C path).
     pub async fn capture_cancellable(
         &mut self,
         device_selector: &str,
         config: &CaptureConfig,
         cancel: Arc<AtomicBool>,
     ) -> Result<CaptureSummary> {
+        let slot_key = DEFAULT_CAPTURE_SLOT.to_string();
+        self.ensure_slot_available(&slot_key)?;
+        let acquired = self.acquire(device_selector, config, Some(cancel)).await?;
+        self.install_capture(slot_key, acquired)
+    }
+
+    /// Capture into `slot_name` with cooperative cancellation where a cancelled request has
+    /// **no effect**: if `cancel` is set by the time the device returns, the partial samples
+    /// are dropped, the slot keeps its previous contents and `Ok(None)` is returned.
+    ///
+    /// This is the MCP `notifications/cancelled` path. Whether a capture actually stops
+    /// early depends on the driver honouring the flag (`dslogic` and `fx2lafw` poll it in
+    /// their acquisition loops; the synthetic `demo` generator does not).
+    pub async fn capture_into_slot_discard_on_cancel(
+        &mut self,
+        slot_name: &str,
+        device_selector: &str,
+        config: &CaptureConfig,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Option<CaptureSummary>> {
+        let slot_key = normalize_slot_name(slot_name)?;
+        self.ensure_slot_available(&slot_key)?;
+        let acquired = self
+            .acquire(device_selector, config, Some(cancel.clone()))
+            .await;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        self.install_capture(slot_key, acquired?).map(Some)
+    }
+
+    /// Refuse to create a slot beyond `max_capture_slots`; replacing an existing slot is
+    /// always allowed.
+    fn ensure_slot_available(&self, slot_key: &str) -> Result<()> {
+        if self.captures.contains_key(slot_key) || self.captures.len() < self.max_capture_slots {
+            return Ok(());
+        }
+        let existing: Vec<&str> = self.captures.keys().map(String::as_str).collect();
+        Err(SessionError::InvalidRequest(format!(
+            "capture slot limit reached: this session already holds {} captures (maximum {}). Reuse an existing slot name or free one with `manage_session` action `delete_capture` (existing slots: {}).",
+            self.captures.len(),
+            self.max_capture_slots,
+            existing.join(", ")
+        )))
+    }
+
+    /// Open the device, run the capture and gather every warning about it. Shared by all
+    /// capture entry points so none of them can drop the warnings.
+    async fn acquire(
+        &self,
+        device_selector: &str,
+        config: &CaptureConfig,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<AcquiredCapture> {
         let mut dev = self.drivers.open_device(device_selector).await?;
-        let dev_id = dev.info().id.clone();
-        let store = dev.capture_streaming(config, None, cancel, None).await?;
-        self.captures.insert(
-            DEFAULT_CAPTURE_SLOT.to_string(),
-            CaptureSlot::new(store, format!("device:{dev_id}"), None),
-        );
-        self.active_slot = Some(DEFAULT_CAPTURE_SLOT.to_string());
-        self.capture_summary()
+        let dev_info = dev.info().clone();
+        let mut warnings = unsupported_feature_warnings(&dev_info, config);
+
+        let store = match cancel {
+            Some(cancel) => dev.capture_streaming(config, None, cancel, None).await?,
+            None => dev.capture(config).await?,
+        };
+
+        // Driver notes about this capture (capped pre-trigger, why it ended early, ...).
+        let driver_warnings = dev.take_capture_warnings();
+        let driver_explained = !driver_warnings.is_empty();
+        warnings.extend(driver_warnings);
+        // A capture that ended on a fault must never look like a clean one, even if the
+        // driver had nothing more specific to say.
+        if let Some(code) = store.stop_reason() {
+            if stop_reason::is_fault(code) && !driver_explained {
+                let what = stop_reason::describe(code).unwrap_or("the capture ended early");
+                warnings.push(format!(
+                    "Partial capture ({code}): {what}. Only {} of the requested {} samples were acquired.",
+                    store.sample_count(),
+                    config.sample_count
+                ));
+            }
+        }
+
+        Ok(AcquiredCapture {
+            store,
+            source: format!("device:{}", dev_info.id),
+            warnings,
+        })
+    }
+
+    fn install_capture(
+        &mut self,
+        slot_key: String,
+        acquired: AcquiredCapture,
+    ) -> Result<CaptureSummary> {
+        let slot = self.new_slot(acquired.store, acquired.source, None);
+        self.replace_slot(slot_key.clone(), slot);
+        self.active_slot = Some(slot_key);
+        let mut summary = self.capture_summary()?;
+        summary.warnings = acquired.warnings;
+        Ok(summary)
+    }
+
+    /// Store `slot` under `slot_key`, releasing decode results cached for the capture it
+    /// replaces.
+    fn replace_slot(&mut self, slot_key: String, slot: CaptureSlot) {
+        if let Some(old) = self.captures.insert(slot_key, slot) {
+            self.decode_cache().drop_generation(old.generation);
+        }
+    }
+
+    /// Build a slot with a fresh capture generation, so cached decodes of whatever the slot
+    /// held before can never be served for the new samples.
+    fn new_slot(
+        &mut self,
+        store: CaptureStore,
+        source: String,
+        session_json: Option<String>,
+    ) -> CaptureSlot {
+        self.next_generation += 1;
+        CaptureSlot::new(store, source, session_json, self.next_generation)
     }
 
     pub fn load_sr_file(&mut self, path: impl AsRef<Path>) -> Result<CaptureSummary> {
@@ -530,6 +912,7 @@ impl SessionEngine {
         path: impl AsRef<Path>,
     ) -> Result<CaptureSummary> {
         let slot_key = normalize_slot_name(slot_name)?;
+        self.ensure_slot_available(&slot_key)?;
         let path_ref = path.as_ref();
 
         // Give a clear format error instead of leaking a raw ZIP EOCD error for .vcd/.csv.
@@ -544,33 +927,44 @@ impl SessionEngine {
 
         let (mut store, sidecar) = load_sr_with_session(path_ref)?;
         store.build_pyramids();
-        self.captures.insert(
-            slot_key.clone(),
-            CaptureSlot::new(
-                store,
-                format!("file:{}", path_ref.display()),
-                sidecar,
-            ),
-        );
+        let slot = self.new_slot(store, format!("file:{}", path_ref.display()), sidecar);
+        self.replace_slot(slot_key.clone(), slot);
         self.active_slot = Some(slot_key);
         self.capture_summary()
     }
 
+    /// Save the active capture, replacing `path` if it already exists.
     pub fn save_active(&self, path: impl AsRef<Path>, format: &str) -> Result<()> {
+        self.save_active_guarded(path, format, true)
+    }
+
+    /// Save the active capture. With `overwrite == false` an existing `path` is left
+    /// untouched and the call fails; the check and the creation of the file are one atomic
+    /// step, so a file that appears in between is not clobbered either.
+    pub fn save_active_guarded(
+        &self,
+        path: impl AsRef<Path>,
+        format: &str,
+        overwrite: bool,
+    ) -> Result<()> {
         let (_, slot) = self.active_slot_ref()?;
-        match format.to_ascii_lowercase().as_str() {
+        let path = path.as_ref();
+        let format = format.to_ascii_lowercase();
+        if !matches!(format.as_str(), "sr" | "sigrok" | "vcd" | "csv") {
+            return Err(SessionError::InvalidRequest(format!(
+                "unsupported export format '{format}' (expected sr, vcd, or csv)"
+            )));
+        }
+        let reservation = NewFileReservation::acquire(path, overwrite)?;
+        match format.as_str() {
             "sr" | "sigrok" => {
                 let sidecar = slot.merged_session_json();
                 save_sr_with_session(&slot.store, path, sidecar.as_deref())?;
             }
             "vcd" => export_vcd(&slot.store, path)?,
-            "csv" => export_csv(&slot.store, path)?,
-            other => {
-                return Err(SessionError::InvalidRequest(format!(
-                    "unsupported export format '{other}' (expected sr, vcd, or csv)"
-                )))
-            }
+            _ => export_csv(&slot.store, path)?,
         }
+        reservation.commit();
         Ok(())
     }
 
@@ -996,8 +1390,16 @@ impl SessionEngine {
     pub fn load_script_decoder(&mut self, source: String) -> Result<ScriptDecoderMeta> {
         let compiled = ScriptDecoder::compile(source)?;
         let meta = compiled.meta.clone();
-        self.script_decoders.insert(meta.id.clone(), compiled);
+        self.register_script_decoder(compiled);
         Ok(meta)
+    }
+
+    /// Register (or replace) a script decoder. Cached decodes may have been produced by the
+    /// script it replaces, or by a stack that includes it, so they are all dropped.
+    fn register_script_decoder(&mut self, compiled: ScriptDecoder) {
+        self.decode_cache().clear();
+        self.script_decoders
+            .insert(compiled.meta.id.clone(), compiled);
     }
 
     /// Compile a JS decoder/HLA and optionally run it immediately BEFORE registering it.
@@ -1013,16 +1415,20 @@ impl SessionEngine {
         if let Some(mut query) = run_query {
             query.decoder_id = meta.id.clone();
             let res = self.run_decoder_with_candidate(&query, Some(&compiled))?;
-            self.script_decoders.insert(meta.id.clone(), compiled);
+            self.register_script_decoder(compiled);
             Ok((meta, Some(res)))
         } else {
-            self.script_decoders.insert(meta.id.clone(), compiled);
+            self.register_script_decoder(compiled);
             Ok((meta, None))
         }
     }
 
     pub fn delete_script_decoder(&mut self, id: &str) -> bool {
-        self.script_decoders.remove(id).is_some()
+        let removed = self.script_decoders.remove(id).is_some();
+        if removed {
+            self.decode_cache().clear();
+        }
+        removed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1064,45 +1470,84 @@ impl SessionEngine {
         query: &DecodeQuery,
         candidate: Option<&ScriptDecoder>,
     ) -> Result<DecodeRunResult> {
-        let (_, slot) = self.active_slot_ref()?;
+        let (slot_name, slot) = self.active_slot_ref()?;
         let store = &slot.store;
 
-        let mut visited = HashSet::new();
-        let (mut all_frames, logs) = self.execute_decoder_recursive(
-            store,
-            &query.decoder_id,
-            &query.channels,
-            &query.options,
-            query.input_decoder.as_deref(),
-            query.input_channels.as_ref(),
-            query.input_options.as_ref(),
-            query.start_sample,
-            query.end_sample,
-            candidate,
-            &mut visited,
-        )?;
+        // A script that is being loaded and test-run is not registered yet, so its results
+        // must neither come from nor go into the cache (a registered script may share its id).
+        let cache_key = match candidate {
+            Some(_) => None,
+            None => Some(DecodeCacheKey {
+                slot: slot_name.to_string(),
+                generation: slot.generation,
+                request: serde_json::to_string(&(
+                    &query.decoder_id,
+                    &query.channels,
+                    &query.options,
+                    &query.input_decoder,
+                    &query.input_channels,
+                    &query.input_options,
+                    query.start_sample,
+                    query.end_sample,
+                ))
+                .map_err(|e| SessionError::InvalidRequest(e.to_string()))?,
+            }),
+        };
+
+        let cached = cache_key
+            .as_ref()
+            .and_then(|key| self.decode_cache().get(key));
+        let (all_frames, logs) = match cached {
+            Some(hit) => hit,
+            None => {
+                let mut visited = HashSet::new();
+                let (frames, logs) = self.execute_decoder_recursive(
+                    store,
+                    &query.decoder_id,
+                    &query.channels,
+                    &query.options,
+                    query.input_decoder.as_deref(),
+                    query.input_channels.as_ref(),
+                    query.input_options.as_ref(),
+                    query.start_sample,
+                    query.end_sample,
+                    candidate,
+                    &mut visited,
+                )?;
+                let frames = Arc::new(frames);
+                let logs = Arc::new(logs);
+                if let Some(key) = cache_key {
+                    self.decode_cache().insert(DecodeCacheEntry {
+                        key,
+                        frames: frames.clone(),
+                        logs: logs.clone(),
+                    });
+                }
+                (frames, logs)
+            }
+        };
 
         // Enforce sample window filtering uniformly (covers JS protocol decoders & HLAs too).
-        if query.start_sample.is_some() || query.end_sample.is_some() {
-            let win_start = query.start_sample.unwrap_or(0);
-            let win_end = query.end_sample.unwrap_or(u64::MAX);
-            all_frames.retain(|f| f.end_sample > win_start && f.start_sample < win_end);
-        }
+        let win_start = query.start_sample.unwrap_or(0);
+        let win_end = query.end_sample.unwrap_or(u64::MAX);
+        let windowed = query.start_sample.is_some() || query.end_sample.is_some();
+        let in_window =
+            |f: &DecodedFrame| !windowed || (f.end_sample > win_start && f.start_sample < win_end);
 
-        // Compute rollups BEFORE frame_type/severity/query filtering? Actually computing on the
-        // post-window matched set (before pagination) is super informative; let's compute
-        // type/severity counts across all windowed frames before filtering, then apply filters.
+        // Type/severity rollups cover every frame in the window, before the
+        // frame_type/severity/query filters and before pagination.
         let mut frame_type_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut severity_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for f in &all_frames {
+        for f in all_frames.iter().filter(|f| in_window(f)) {
             *frame_type_counts.entry(f.frame_type.clone()).or_insert(0) += 1;
             let sev_key = severity_label(f.severity).to_string();
             *severity_counts.entry(sev_key).or_insert(0) += 1;
         }
 
         let query_lower = query.query.as_deref().map(|q| q.to_ascii_lowercase());
-        let filtered: Vec<DecodedFrame> = all_frames
-            .into_iter()
+        let filtered: Vec<&DecodedFrame> = all_frames
+            .iter()
+            .filter(|f| in_window(f))
             .filter(|f| {
                 if let Some(ft) = query.frame_type.as_deref() {
                     if f.frame_type != ft {
@@ -1162,6 +1607,7 @@ impl SessionEngine {
             .into_iter()
             .skip(query.offset)
             .take(query.limit)
+            .cloned()
             .collect();
         let returned_frames = page.len();
         let has_more = query.offset.saturating_add(returned_frames) < total_frames;
@@ -1177,7 +1623,7 @@ impl SessionEngine {
             severity_counts,
             uart_text,
             frames: page,
-            logs,
+            logs: logs.as_ref().clone(),
         })
     }
 
@@ -1332,7 +1778,13 @@ impl SessionEngine {
     }
 
     pub fn delete_capture(&mut self, slot_name: &str) -> bool {
-        let removed = self.captures.remove(slot_name).is_some();
+        let removed = match self.captures.remove(slot_name) {
+            Some(old) => {
+                self.decode_cache().drop_generation(old.generation);
+                true
+            }
+            None => false,
+        };
         if removed && self.active_slot.as_deref() == Some(slot_name) {
             self.active_slot = self.captures.keys().next().cloned();
         }
@@ -1396,11 +1848,24 @@ impl SessionEngine {
         }))
     }
 
+    /// Export decoded frames, replacing `path` if it already exists.
     pub fn export_decoded(
         &self,
         query: &DecodeQuery,
         path: impl AsRef<Path>,
         format: &str,
+    ) -> Result<Value> {
+        self.export_decoded_guarded(query, path, format, true)
+    }
+
+    /// Export decoded frames. With `overwrite == false` an existing `path` is left
+    /// untouched and the call fails (see [`SessionEngine::save_active_guarded`]).
+    pub fn export_decoded_guarded(
+        &self,
+        query: &DecodeQuery,
+        path: impl AsRef<Path>,
+        format: &str,
+        overwrite: bool,
     ) -> Result<Value> {
         let mut full_query = query.clone();
         full_query.offset = 0;
@@ -1466,7 +1931,9 @@ impl SessionEngine {
             }
         };
 
+        let reservation = NewFileReservation::acquire(path_ref, overwrite)?;
         std::fs::write(path_ref, content.as_bytes())?;
+        reservation.commit();
         Ok(json!({
             "exported": path_ref.to_string_lossy(),
             "format": format.to_ascii_lowercase(),
@@ -1509,20 +1976,9 @@ impl SessionEngine {
             })
             .collect();
 
-        let usb_hint = if cfg!(target_os = "windows") {
-            "Windows: nusb requires WinUSB bound to DSLogic/FX2LP devices (use Zadig if DSView's legacy libusbK/libusb-win32 driver is installed)."
-        } else if cfg!(target_os = "linux") {
-            "Linux: add udev rules granting user access to VID 2a0e (DSLogic) and 0925/1d50/04b4 (FX2LP)."
-        } else {
-            "macOS: native IOKit USB access via nusb requires no extra kernel extensions."
-        };
+        let diagnosis = self.diagnose().await;
 
-        let all_bitstreams_ok = dslogic_bitstreams
-            .iter()
-            .all(|b| b.get("available").and_then(Value::as_bool) == Some(true));
-
-        json!({
-            "ok": all_bitstreams_ok,
+        let mut report = json!({
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "allow_live_hardware_capture": crate::activity::is_live_hardware_capture_allowed(),
@@ -1532,8 +1988,56 @@ impl SessionEngine {
             "dslogic_bitstreams": dslogic_bitstreams,
             "fx2lafw_profiles": fx2_profiles,
             "detected_devices": devices,
-            "usb_hint": usb_hint
-        })
+            "usb_hint": usb_setup_note()
+        });
+        // `ok` is the drivers' own verdict: scans worked, host prerequisites are present
+        // and every detected device could actually be opened and claimed.
+        diagnosis.merge_into(&mut report);
+        report
+    }
+}
+
+/// Guard for writing an output file without clobbering an existing one.
+///
+/// With `overwrite == false`, [`NewFileReservation::acquire`] creates the destination with
+/// `create_new`, which fails atomically if anything (file, directory, symlink) is already
+/// there. The writer then fills that empty file. If the write fails before
+/// [`NewFileReservation::commit`], the placeholder this guard created is removed again so a
+/// failed save leaves nothing behind. With `overwrite == true` the guard does nothing.
+struct NewFileReservation {
+    created: Option<std::path::PathBuf>,
+}
+
+impl NewFileReservation {
+    fn acquire(path: &Path, overwrite: bool) -> Result<Self> {
+        if overwrite {
+            return Ok(Self { created: None });
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(_) => Ok(Self {
+                created: Some(path.to_path_buf()),
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(SessionError::FileExists(path.to_path_buf()))
+            }
+            Err(e) => Err(SessionError::Io(e)),
+        }
+    }
+
+    fn commit(mut self) {
+        self.created = None;
+    }
+}
+
+impl Drop for NewFileReservation {
+    fn drop(&mut self) {
+        if let Some(path) = self.created.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 

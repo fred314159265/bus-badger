@@ -10,7 +10,9 @@
 use crate::fx2lafw::profiles::{
     default_user_firmware_dir, lookup_profile, resolve_firmware_path, Fx2LafwProfile,
 };
-use crate::usb_common::claim_usb_interface;
+use crate::usb_common::{
+    access_fix, claim_usb_interface, os_driver_problem, usb_access_error, UsbTarget,
+};
 use crate::fx2lafw::protocol::{
     parse_firmware_image, parse_intel_hex, Fx2CapturePlan, Fx2SampleUnpacker, Fx2SoftTrigger,
     HexSegment, CMD_FIRMWARE_UPLOAD, CMD_GET_FW_VERSION, CMD_GET_REVID_VERSION, CMD_START,
@@ -23,10 +25,12 @@ use bus_badger_core::{
     CoreError, BITPLANE_CHUNK_WORDS,
 };
 use bus_badger_driver_api::{
-    CaptureProgress, CaptureProgressCallback, DeviceInfo, DriverError, Result,
+    stop_reason, AccessStatus, CaptureProgress, CaptureProgressCallback, DeviceDiagnostic,
+    DeviceInfo, DriverError, Result,
 };
-use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Recipient};
+use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Recipient, TransferError};
 use nusb::{Endpoint, Interface, Speed};
+use std::future::Future;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,34 +51,257 @@ pub fn format_device_id(vid: u16, pid: u16, bus_id: &str, address: u8) -> String
     format!("fx2lafw:{vid:04x}:{pid:04x}:{bus_id}-addr{address}")
 }
 
-/// Platform-specific guidance when opening an FX2LP USB device fails.
-pub fn format_usb_open_hint(vid: u16, pid: u16, err: &dyn std::fmt::Display) -> String {
-    #[cfg(target_os = "windows")]
-    {
-        format!(
-            "failed to open FX2LAFW device (VID:PID {vid:04X}:{pid:04X}): {err}. \
-             On Windows, `nusb` requires WinUSB bound to this USB device. \
-             Use Zadig (https://zadig.akeo.ie) to bind WinUSB to VID {vid:04X} / PID {pid:04X}."
-        )
+fn usb_target(profile: &Fx2LafwProfile) -> UsbTarget<'_> {
+    UsbTarget {
+        label: profile.model,
+        vid: profile.vid,
+        pid: profile.pid,
     }
-    #[cfg(target_os = "linux")]
-    {
-        format!(
-            "failed to open FX2LAFW device (VID:PID {vid:04X}:{pid:04X}): {err}. \
-             On Linux, add a udev rule: SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"{vid:04x}\", ATTR{{idProduct}}==\"{pid:04x}\", MODE=\"0666\"."
-        )
+}
+
+/// Where a device sits on the USB tree. Unlike its address, this survives the
+/// disconnect/reconnect an FX2 performs when new firmware starts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct UsbLocation {
+    pub bus_id: String,
+    /// Hub port numbers from the root hub down to the device; empty if the OS backend
+    /// does not report it.
+    pub port_chain: Vec<u8>,
+}
+
+/// Identity of the device whose re-enumeration is being awaited.
+#[derive(Debug, Clone)]
+pub(crate) struct ReenumOrigin {
+    pub device_id: String,
+    pub vid: u16,
+    pub pid: u16,
+    pub location: UsbLocation,
+}
+
+/// A currently attached, supported FX2 device considered as the re-enumerated origin.
+#[derive(Debug, Clone)]
+pub(crate) struct ReenumCandidate {
+    pub id: String,
+    pub vid: u16,
+    pub pid: u16,
+    pub location: UsbLocation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReenumPick {
+    /// Index into the candidate list of the device that is the origin, re-enumerated.
+    Found(usize),
+    /// The origin has not reappeared yet.
+    NotYet,
+    /// Several attached analyzers could be the origin and nothing tells them apart.
+    Ambiguous(usize),
+}
+
+/// Decide which attached device (if any) is `origin` after it re-enumerated.
+///
+/// The USB port path identifies the physical socket, so when it is known only a device on
+/// the same bus and port chain is accepted: a second analyzer with the same VID/PID on
+/// another port can never be picked up by mistake. Without a port path the choice falls
+/// back to VID/PID, and is refused as ambiguous when more than one device qualifies.
+pub(crate) fn pick_reenumerated(
+    origin: &ReenumOrigin,
+    candidates: &[ReenumCandidate],
+) -> ReenumPick {
+    if !origin.location.port_chain.is_empty() {
+        return candidates
+            .iter()
+            .position(|c| c.location == origin.location)
+            .map_or(ReenumPick::NotYet, ReenumPick::Found);
     }
-    #[cfg(target_os = "macos")]
-    {
-        format!(
-            "failed to open FX2LAFW device (VID:PID {vid:04X}:{pid:04X}): {err}. \
-             On macOS, ensure no other app (such as PulseView, DSView, or sigrok-cli) \
-             currently has the device open, and try unplugging/replugging it if the error persists."
-        )
+
+    let plausible: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            let same_vid_pid = c.vid == origin.vid && c.pid == origin.pid;
+            // Firmware built with the sigrok ids re-enumerates as 1D50:608C / 1D50:608D.
+            let sigrok_reenum = c.vid == 0x1D50 && (c.pid == 0x608C || c.pid == 0x608D);
+            c.id == origin.device_id || same_vid_pid || sigrok_reenum
+        })
+        .map(|(i, _)| i)
+        .collect();
+    match plausible.as_slice() {
+        [] => ReenumPick::NotYet,
+        [only] => ReenumPick::Found(*only),
+        many => ReenumPick::Ambiguous(many.len()),
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    {
-        format!("failed to open FX2LAFW device (VID:PID {vid:04X}:{pid:04X}): {err}")
+}
+
+fn location_of(dev: &nusb::DeviceInfo) -> UsbLocation {
+    UsbLocation {
+        bus_id: dev.bus_id().to_string(),
+        port_chain: dev.port_chain().to_vec(),
+    }
+}
+
+/// What a `CMD_GET_FW_VERSION` probe found.
+#[derive(Debug)]
+pub(crate) enum FwProbeError {
+    /// The device answered, with a version older than the minimum this driver supports.
+    Incompatible { major: u8, minor: u8 },
+    /// The request itself failed (typically: no `fx2lafw` firmware is running yet).
+    Transport(DriverError),
+}
+
+impl From<FwProbeError> for DriverError {
+    fn from(err: FwProbeError) -> Self {
+        match err {
+            FwProbeError::Incompatible { major, minor } => DriverError::Hardware(format!(
+                "incompatible fx2lafw firmware version {major}.{minor} (minimum required is {MIN_FW_MAJOR}.{MIN_FW_MINOR})"
+            )),
+            FwProbeError::Transport(e) => e,
+        }
+    }
+}
+
+/// How to get the firmware image `profile` needs onto this host.
+fn firmware_install_hint(profile: &Fx2LafwProfile) -> String {
+    let target_dir = default_user_firmware_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "firmware/fx2lafw/".to_string());
+    format!(
+        "Run `bus-badger-cli firmware install`, place `{}` in `{}`, \
+         or set `BUS_BADGER_FIRMWARE_DIR`.",
+        profile.firmware_filename, target_dir
+    )
+}
+
+/// What the firmware probe of an opened device found, for [`classify_fx2_firmware`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FwProbeOutcome {
+    Running { major: u8, minor: u8 },
+    Incompatible { major: u8, minor: u8 },
+    NoAnswer,
+}
+
+/// Turn a firmware probe into a doctor verdict: `(status, detail)`.
+pub(crate) fn classify_fx2_firmware(
+    profile: &Fx2LafwProfile,
+    image_installed: bool,
+    probe: FwProbeOutcome,
+) -> (AccessStatus, String) {
+    let file = profile.firmware_filename;
+    match probe {
+        FwProbeOutcome::Running { major, minor } => (
+            AccessStatus::Ok,
+            if image_installed {
+                format!("opened and claimed; fx2lafw firmware {major}.{minor} is running")
+            } else {
+                format!(
+                    "opened and claimed; fx2lafw firmware {major}.{minor} is running (note: `{file}` is not installed on this host, so Bus Badger cannot reload it after the analyzer is power-cycled)"
+                )
+            },
+        ),
+        FwProbeOutcome::Incompatible { major, minor } => (
+            AccessStatus::Other,
+            format!(
+                "the device opened, but it is running fx2lafw firmware {major}.{minor}, older than the required {MIN_FW_MAJOR}.{MIN_FW_MINOR}"
+            ),
+        ),
+        FwProbeOutcome::NoAnswer if image_installed => (
+            AccessStatus::Ok,
+            format!(
+                "opened and claimed; no fx2lafw firmware is running yet and `{file}` is installed, so it will be uploaded when the device is opened for capture"
+            ),
+        ),
+        FwProbeOutcome::NoAnswer => (
+            AccessStatus::FirmwareMissing,
+            format!(
+                "the device opened, but no fx2lafw firmware is running on it and `{file}` is not installed on this host"
+            ),
+        ),
+    }
+}
+
+/// Non-destructively check whether the scanned `fx2lafw` `device` could be used right now:
+/// open + claim interface + one read-only firmware-version query + release. Nothing is
+/// uploaded and no acquisition is started.
+pub async fn probe_fx2lafw_access(device: &DeviceInfo) -> DeviceDiagnostic {
+    let os = std::env::consts::OS;
+    let listed = match list_fx2_usb_devices().await {
+        Ok(v) => v,
+        Err(e) => {
+            return DeviceDiagnostic::failed(
+                device,
+                AccessStatus::Other,
+                e.to_string(),
+                access_fix(
+                    AccessStatus::Other,
+                    UsbTarget {
+                        label: &device.model,
+                        vid: 0,
+                        pid: 0,
+                    },
+                    os,
+                ),
+            )
+        }
+    };
+    let Some((usb_dev, profile, id)) = listed.into_iter().find(|(_, _, id)| *id == device.id)
+    else {
+        return DeviceDiagnostic::failed(
+            device,
+            AccessStatus::Other,
+            "the device disappeared between the scan and the access check",
+            "Replug the analyzer and run doctor again.",
+        );
+    };
+    let target = usb_target(profile);
+    if let Some((status, message, fix)) = os_driver_problem(&usb_dev, target) {
+        return DeviceDiagnostic::failed(device, status, message, fix);
+    }
+    let origin = ReenumOrigin {
+        device_id: id,
+        vid: profile.vid,
+        pid: profile.pid,
+        location: location_of(&usb_dev),
+    };
+    let transport = match claim_nusb_fx2(&usb_dev, profile, origin).await {
+        Ok(t) => t,
+        Err(DriverError::DeviceAccess {
+            status,
+            message,
+            fix,
+        }) => return DeviceDiagnostic::failed(device, status, message, fix),
+        Err(other) => {
+            return DeviceDiagnostic::failed(
+                device,
+                AccessStatus::Other,
+                other.to_string(),
+                access_fix(AccessStatus::Other, target, os),
+            )
+        }
+    };
+    let mut controller = Fx2UsbHandle::new(profile, transport);
+    let probe = match controller.probe_firmware().await {
+        Ok((major, minor)) => FwProbeOutcome::Running { major, minor },
+        Err(FwProbeError::Incompatible { major, minor }) => {
+            FwProbeOutcome::Incompatible { major, minor }
+        }
+        Err(FwProbeError::Transport(_)) => FwProbeOutcome::NoAnswer,
+    };
+    drop(controller);
+    let image_installed = resolve_firmware_path(profile.firmware_filename).is_some();
+    let (status, detail) = classify_fx2_firmware(profile, image_installed, probe);
+    match status {
+        AccessStatus::Ok => DeviceDiagnostic::ok(device, detail),
+        AccessStatus::FirmwareMissing => {
+            DeviceDiagnostic::failed(device, status, detail, firmware_install_hint(profile))
+        }
+        _ => DeviceDiagnostic::failed(
+            device,
+            status,
+            detail,
+            format!(
+                "Unplug and replug the analyzer so current fx2lafw firmware can be loaded. {}",
+                firmware_install_hint(profile)
+            ),
+        ),
     }
 }
 
@@ -121,7 +348,10 @@ pub async fn scan_fx2lafw_devices() -> Result<Vec<DeviceInfo>> {
 pub enum Fx2BulkEvent {
     Data(Vec<u8>),
     Timeout,
+    /// The transfer failed for a reason other than the device going away.
     Error(String),
+    /// The device was unplugged (or reset off the bus) while the transfer was pending.
+    Disconnected(String),
 }
 
 /// Low-level USB transport abstraction implemented by [`NusbFx2Transport`] (production)
@@ -146,6 +376,8 @@ pub trait Fx2Transport: Send {
 pub struct NusbFx2Transport {
     interface: Interface,
     ep_in: Option<Endpoint<Bulk, In>>,
+    /// Identity and bus position of the device this handle was opened on.
+    origin: ReenumOrigin,
 }
 
 impl NusbFx2Transport {
@@ -239,6 +471,9 @@ impl Fx2Transport for NusbFx2Transport {
         match tokio::time::timeout(timeout, ep_in.next_complete()).await {
             Ok(completion) => match completion.into_result() {
                 Ok(buf) => Fx2BulkEvent::Data(buf.into_vec()),
+                Err(TransferError::Disconnected) => {
+                    Fx2BulkEvent::Disconnected(TransferError::Disconnected.to_string())
+                }
                 Err(e) => Fx2BulkEvent::Error(e.to_string()),
             },
             Err(_) => Fx2BulkEvent::Timeout,
@@ -262,6 +497,8 @@ pub struct Fx2Controller<T: Fx2Transport> {
     transport: T,
     fw_version: Option<(u8, u8)>,
     revid_version: Option<u8>,
+    /// Non-fatal notes about the most recent capture (see `take_capture_warnings`).
+    capture_warnings: Vec<String>,
 }
 
 /// Concrete production USB handle backed by `nusb`.
@@ -270,52 +507,73 @@ pub type Fx2UsbHandle = Fx2Controller<NusbFx2Transport>;
 async fn claim_nusb_fx2(
     usb_dev: &nusb::DeviceInfo,
     profile: &'static Fx2LafwProfile,
+    origin: ReenumOrigin,
 ) -> Result<NusbFx2Transport> {
     let device = usb_dev
         .open()
         .await
-        .map_err(|e| DriverError::Hardware(format_usb_open_hint(profile.vid, profile.pid, &e)))?;
+        .map_err(|e| usb_access_error(usb_target(profile), "open", &e))?;
     let interface = claim_usb_interface(&device, FX2_USB_INTERFACE)
         .await
-        .map_err(|e| DriverError::Hardware(format_usb_open_hint(profile.vid, profile.pid, &e)))?;
+        .map_err(|e| usb_access_error(usb_target(profile), "claim", &e))?;
     Ok(NusbFx2Transport {
         interface,
         ep_in: None,
+        origin,
     })
 }
 
-async fn find_fx2_usb_device(
-    device_id: &str,
-    fallback_vid_pid: Option<(u16, u16)>,
-) -> Result<Option<(nusb::DeviceInfo, &'static Fx2LafwProfile, String)>> {
+type ListedFx2Device = (nusb::DeviceInfo, &'static Fx2LafwProfile, String);
+
+/// Every attached USB device that matches an `fx2lafw` profile, with its `DeviceInfo::id`.
+async fn list_fx2_usb_devices() -> Result<Vec<ListedFx2Device>> {
     let iter = nusb::list_devices()
         .await
         .map_err(|e| DriverError::Hardware(format!("USB device enumeration failed: {e}")))?;
+    Ok(iter
+        .filter_map(|dev| {
+            let profile = lookup_profile(dev.vendor_id(), dev.product_id())?;
+            let id = format_device_id(
+                dev.vendor_id(),
+                dev.product_id(),
+                dev.bus_id(),
+                dev.device_address(),
+            );
+            Some((dev, profile, id))
+        })
+        .collect())
+}
 
-    let mut fallback_match: Option<(nusb::DeviceInfo, &'static Fx2LafwProfile, String)> = None;
-    for dev in iter {
-        let Some(profile) = lookup_profile(dev.vendor_id(), dev.product_id()) else {
-            continue;
-        };
-        let id = format_device_id(
-            dev.vendor_id(),
-            dev.product_id(),
-            dev.bus_id(),
-            dev.device_address(),
-        );
-        if id == device_id || device_id == "fx2lafw" {
-            return Ok(Some((dev, profile, id)));
-        }
-        if let Some((orig_vid, orig_pid)) = fallback_vid_pid {
-            let same_vid_pid = dev.vendor_id() == orig_vid && dev.product_id() == orig_pid;
-            let sigrok_reenum = dev.vendor_id() == 0x1D50
-                && (dev.product_id() == 0x608C || dev.product_id() == 0x608D);
-            if same_vid_pid || sigrok_reenum {
-                fallback_match = Some((dev, profile, id));
-            }
-        }
+/// Find a device by its exact `DeviceInfo::id`, or the first one for the `"fx2lafw"` shorthand.
+async fn find_fx2_usb_device(device_id: &str) -> Result<Option<ListedFx2Device>> {
+    Ok(list_fx2_usb_devices()
+        .await?
+        .into_iter()
+        .find(|(_, _, id)| id == device_id || device_id == "fx2lafw"))
+}
+
+/// Find `origin` again after it re-enumerated. `Err` carries the reason a present device
+/// could not be chosen (ambiguity); `Ok(None)` means it has not reappeared yet.
+async fn find_reenumerated(
+    origin: &ReenumOrigin,
+) -> std::result::Result<Option<ListedFx2Device>, String> {
+    let mut listed = list_fx2_usb_devices().await.map_err(|e| e.to_string())?;
+    let candidates: Vec<ReenumCandidate> = listed
+        .iter()
+        .map(|(dev, _, id)| ReenumCandidate {
+            id: id.clone(),
+            vid: dev.vendor_id(),
+            pid: dev.product_id(),
+            location: location_of(dev),
+        })
+        .collect();
+    match pick_reenumerated(origin, &candidates) {
+        ReenumPick::Found(idx) => Ok(Some(listed.swap_remove(idx))),
+        ReenumPick::NotYet => Ok(None),
+        ReenumPick::Ambiguous(n) => Err(format!(
+            "{n} matching analyzers are attached and this platform does not report USB port paths, so the re-enumerated device cannot be told apart; unplug the others and retry"
+        )),
     }
-    Ok(fallback_match)
 }
 
 impl Fx2UsbHandle {
@@ -325,8 +583,7 @@ impl Fx2UsbHandle {
     /// automatically locates the matching `fx2lafw-*.fw` Intel HEX image, uploads it via
     /// Cypress `0xA0` control transfers, waits for USB re-enumeration, and verifies `>= 0.2`.
     pub async fn open(device_id: &str) -> Result<(Self, DeviceInfo)> {
-        let Some((usb_dev, mut profile, mut id)) = find_fx2_usb_device(device_id, None).await?
-        else {
+        let Some((usb_dev, profile, id)) = find_fx2_usb_device(device_id).await? else {
             return Err(DriverError::DeviceNotFound(device_id.to_string()));
         };
 
@@ -339,104 +596,57 @@ impl Fx2UsbHandle {
             }
         }
 
-        let mut serial = usb_dev.serial_number().map(ToOwned::to_owned);
-        let transport = claim_nusb_fx2(&usb_dev, profile).await?;
+        let serial = usb_dev.serial_number().map(ToOwned::to_owned);
+        let origin = ReenumOrigin {
+            device_id: id.clone(),
+            vid: profile.vid,
+            pid: profile.pid,
+            location: location_of(&usb_dev),
+        };
+        let transport = claim_nusb_fx2(&usb_dev, profile, origin.clone()).await?;
         let mut controller = Self::new(profile, transport);
 
         // If `CMD_GET_FW_VERSION` fails, distinguish a genuine incompatible firmware
         // (device already responded with version < 0.2) from an unprogrammed cold boot.
-        let mut probe_res = controller.verify_firmware().await;
-        if let Err(ref first_err) = probe_res {
-            let is_incompatible = first_err
-                .to_string()
-                .contains("incompatible fx2lafw firmware version");
-            if is_incompatible {
-                return Err(probe_res.unwrap_err());
-            }
+        let mut probe_res = controller.probe_firmware().await;
+        if let Err(FwProbeError::Transport(_)) = probe_res {
             // Devices that only enumerate after fx2lafw is already loaded (e.g. 1D50:608C/608D)
             // shouldn't be mistaken for cold-boot on a single transient USB hub latency spike.
             if !profile.expects_firmware_upload {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                probe_res = controller.verify_firmware().await;
+                probe_res = controller.probe_firmware().await;
             }
         }
 
-        if let Err(err) = probe_res {
-            if err
-                .to_string()
-                .contains("incompatible fx2lafw firmware version")
-            {
-                return Err(err);
+        match probe_res {
+            Ok(_) => {}
+            Err(incompatible @ FwProbeError::Incompatible { .. }) => {
+                return Err(incompatible.into());
             }
-            debug!(
-                model = profile.model,
-                probe_err = %err,
-                "FX2LP firmware version probe failed; checking for local fx2lafw image to upload"
-            );
-            if let Some(fw_path) = resolve_firmware_path(profile.firmware_filename) {
+            Err(FwProbeError::Transport(err)) => {
+                debug!(
+                    model = profile.model,
+                    probe_err = %err,
+                    "FX2LP firmware version probe failed; checking for local fx2lafw image to upload"
+                );
+                let Some(fw_path) = resolve_firmware_path(profile.firmware_filename) else {
+                    return Err(DriverError::FirmwareRequired {
+                        driver_id: "fx2lafw".into(),
+                        model: profile.model.into(),
+                        filename: profile.firmware_filename.into(),
+                        hint: firmware_install_hint(profile),
+                    });
+                };
                 info!(
                     path = %fw_path.display(),
                     model = profile.model,
                     "FX2LP device has no active fx2lafw firmware; uploading firmware image"
                 );
-                let orig_vid_pid = (profile.vid, profile.pid);
                 controller.upload_firmware_file(&fw_path).await?;
                 // Cold-boot FX2LP firmware disconnects and re-enumerates on USB after CPUCS=0.
                 // Drop the stale handle and poll until the re-enumerated device responds.
                 drop(controller);
-
-                let deadline = Instant::now() + REENUM_TIMEOUT;
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                let mut reconnected: Option<Self> = None;
-                let mut last_err = String::from("device did not re-enumerate after firmware upload");
-
-                while Instant::now() < deadline {
-                    if let Ok(Some((dev2, prof2, id2))) =
-                        find_fx2_usb_device(device_id, Some(orig_vid_pid)).await
-                    {
-                        match claim_nusb_fx2(&dev2, prof2).await {
-                            Ok(t2) => {
-                                let mut c2 = Self::new(prof2, t2);
-                                match c2.verify_firmware().await {
-                                    Ok(_) => match c2.transport.open_bulk_in() {
-                                        Ok(()) => {
-                                            profile = prof2;
-                                            id = id2;
-                                            serial = dev2.serial_number().map(ToOwned::to_owned);
-                                            reconnected = Some(c2);
-                                            break;
-                                        }
-                                        Err(e) => last_err = e.to_string(),
-                                    },
-                                    Err(e) => last_err = e.to_string(),
-                                }
-                            }
-                            Err(e) => last_err = e.to_string(),
-                        }
-                    }
-                    tokio::time::sleep(REENUM_POLL_INTERVAL).await;
-                }
-
-                controller = reconnected.ok_or_else(|| {
-                    DriverError::Hardware(format!(
-                        "uploaded {} to FX2LP, but re-enumeration verification failed: {last_err}",
-                        fw_path.display()
-                    ))
-                })?;
-            } else {
-                let target_dir = default_user_firmware_dir()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "firmware/fx2lafw/".to_string());
-                return Err(DriverError::FirmwareRequired {
-                    driver_id: "fx2lafw".into(),
-                    model: profile.model.into(),
-                    filename: profile.firmware_filename.into(),
-                    hint: format!(
-                        "Run `bus-badger-cli firmware install`, place `{}` in `{}`, \
-                         or set `BUS_BADGER_FIRMWARE_DIR`.",
-                        profile.firmware_filename, target_dir
-                    ),
-                });
+                return Self::reconnect_after_upload(&origin, &fw_path.display().to_string()).await;
             }
         }
 
@@ -454,6 +664,94 @@ impl Fx2UsbHandle {
 
         Ok((controller, info))
     }
+
+    /// Identity and bus position of the device this handle is bound to.
+    pub(crate) fn reenum_origin(&self) -> ReenumOrigin {
+        self.transport.origin.clone()
+    }
+
+    /// After a firmware upload made `origin` drop off the bus, wait for it to come back
+    /// (same USB port; see [`pick_reenumerated`]), then open, verify and return a fresh
+    /// handle. `image` names the uploaded firmware for the error message.
+    pub(crate) async fn reconnect_after_upload(
+        origin: &ReenumOrigin,
+        image: &str,
+    ) -> Result<(Self, DeviceInfo)> {
+        let deadline = Instant::now() + REENUM_TIMEOUT;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let mut last_err = String::from("device did not re-enumerate after firmware upload");
+
+        while Instant::now() < deadline {
+            match find_reenumerated(origin).await {
+                Ok(Some((dev2, prof2, id2))) => {
+                    let origin2 = ReenumOrigin {
+                        device_id: id2.clone(),
+                        vid: prof2.vid,
+                        pid: prof2.pid,
+                        location: location_of(&dev2),
+                    };
+                    match claim_nusb_fx2(&dev2, prof2, origin2).await {
+                        Ok(t2) => {
+                            let mut c2 = Self::new(prof2, t2);
+                            match c2.verify_firmware().await {
+                                Ok(_) => match c2.transport.open_bulk_in() {
+                                    Ok(()) => {
+                                        let info = DeviceInfo {
+                                            id: id2,
+                                            driver_id: "fx2lafw".into(),
+                                            vendor: prof2.vendor.into(),
+                                            model: prof2.model.into(),
+                                            serial: dev2.serial_number().map(ToOwned::to_owned),
+                                            usb_vid_pid: Some(format!(
+                                                "{:04x}:{:04x}",
+                                                prof2.vid, prof2.pid
+                                            )),
+                                            capabilities: prof2.capabilities(),
+                                        };
+                                        return Ok((c2, info));
+                                    }
+                                    Err(e) => last_err = e.to_string(),
+                                },
+                                Err(e) => last_err = e.to_string(),
+                            }
+                        }
+                        Err(e) => last_err = e.to_string(),
+                    }
+                }
+                Ok(None) => {}
+                Err(reason) => last_err = reason,
+            }
+            tokio::time::sleep(REENUM_POLL_INTERVAL).await;
+        }
+
+        Err(DriverError::Hardware(format!(
+            "uploaded {image} to FX2LP, but re-enumeration verification failed: {last_err}"
+        )))
+    }
+}
+
+/// Upload the firmware image at `path` and replace `controller` with a handle to the
+/// re-enumerated device.
+///
+/// Releasing the 8051 from reset starts the new firmware, which disconnects from the bus
+/// and re-enumerates: every transfer on the handle that did the upload fails from then on.
+/// The old handle therefore must not be reused; `reconnect` supplies a fresh one, which is
+/// verified before it replaces the stale controller.
+pub(crate) async fn reload_firmware<T, F, Fut>(
+    controller: &mut Fx2Controller<T>,
+    path: &Path,
+    reconnect: F,
+) -> Result<()>
+where
+    T: Fx2Transport,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Fx2Controller<T>>>,
+{
+    controller.upload_firmware_file(path).await?;
+    let mut fresh = reconnect().await?;
+    fresh.verify_firmware().await?;
+    *controller = fresh;
+    Ok(())
 }
 
 impl<T: Fx2Transport> Fx2Controller<T> {
@@ -463,7 +761,13 @@ impl<T: Fx2Transport> Fx2Controller<T> {
             transport,
             fw_version: None,
             revid_version: None,
+            capture_warnings: Vec::new(),
         }
+    }
+
+    /// Drain the non-fatal notes recorded by the most recent capture on this handle.
+    pub fn take_capture_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.capture_warnings)
     }
 
     pub fn profile(&self) -> &'static Fx2LafwProfile {
@@ -485,22 +789,27 @@ impl<T: Fx2Transport> Fx2Controller<T> {
 
     /// Query `CMD_GET_FW_VERSION` (and optional `CMD_GET_REVID_VERSION`) and ensure >= `0.2`.
     pub async fn verify_firmware(&mut self) -> Result<(u8, u8)> {
+        self.probe_firmware().await.map_err(DriverError::from)
+    }
+
+    /// [`verify_firmware`](Self::verify_firmware) with a structured error, so callers can
+    /// tell "answered with an old version" from "did not answer" without parsing messages.
+    pub(crate) async fn probe_firmware(&mut self) -> std::result::Result<(u8, u8), FwProbeError> {
         let ver = self
             .transport
             .control_in(CMD_GET_FW_VERSION, 0, 0, 2)
-            .await?;
+            .await
+            .map_err(FwProbeError::Transport)?;
         if ver.len() < 2 {
-            return Err(DriverError::Hardware(format!(
+            return Err(FwProbeError::Transport(DriverError::Hardware(format!(
                 "short CMD_GET_FW_VERSION response ({} bytes)",
                 ver.len()
-            )));
+            ))));
         }
         let major = ver[0];
         let minor = ver[1];
         if (major, minor) < (MIN_FW_MAJOR, MIN_FW_MINOR) {
-            return Err(DriverError::Hardware(format!(
-                "incompatible fx2lafw firmware version {major}.{minor} (minimum required is {MIN_FW_MAJOR}.{MIN_FW_MINOR})"
-            )));
+            return Err(FwProbeError::Incompatible { major, minor });
         }
         self.fw_version = Some((major, minor));
 
@@ -659,6 +968,8 @@ impl<T: Fx2Transport> Fx2Controller<T> {
         cancel: Option<Arc<AtomicBool>>,
         on_progress: Option<CaptureProgressCallback>,
     ) -> Result<CaptureStore> {
+        self.capture_warnings.clear();
+        self.capture_warnings.extend(plan.warnings.iter().cloned());
         let is_cancelled = || {
             cancel
                 .as_ref()
@@ -774,6 +1085,11 @@ impl<T: Fx2Transport> Fx2Controller<T> {
         let mut stopped_early = false;
         let mut stopped_by_memory_limit = false;
         let mut stopped_by_disk_limit = false;
+        // Set when the transport fails after samples have already been stored: the partial
+        // capture is returned with this stop code instead of being thrown away.
+        let mut fault: Option<(&'static str, String)> = None;
+        let samples_stored =
+            |store: &Arc<RwLock<CaptureStore>>| store.read().map(|g| g.sample_count()).unwrap_or(0);
 
         let target_label = || {
             plan.sample_count
@@ -817,26 +1133,50 @@ impl<T: Fx2Transport> Fx2Controller<T> {
                     if cancel.is_some() && idle_start.elapsed() < data_timeout {
                         continue;
                     }
-                    self.finish_and_drain(plan).await;
-                    let ingested = unpacker.samples_ingested();
-                    if ingested > 0 {
+                    let stored = samples_stored(&shared_store);
+                    if stored == 0 {
+                        self.finish_and_drain(plan).await;
                         return Err(DriverError::Hardware(format!(
-                            "FX2LAFW Bulk IN timed out after {ingested}/{} samples (possible USB/FX2 FIFO overrun; lower sample rate if persistent)",
+                            "FX2LAFW Bulk IN timed out after 0/{} samples",
                             target_label()
                         )));
                     }
-                    return Err(DriverError::Hardware(format!(
-                        "FX2LAFW Bulk IN timed out after 0/{} samples",
-                        target_label()
-                    )));
+                    // `fx2lafw` has no overflow status to read back: when its EP2 FIFO
+                    // overruns the firmware just stops, which the host sees as this stall.
+                    fault = Some((
+                        stop_reason::USB_TIMEOUT,
+                        format!(
+                            "FX2LAFW Bulk IN timed out after {stored}/{} samples (possible USB/FX2 FIFO overrun; lower sample rate if persistent)",
+                            target_label()
+                        ),
+                    ));
+                    break;
                 }
                 Fx2BulkEvent::Error(e) => {
-                    self.finish_and_drain(plan).await;
-                    return Err(DriverError::Hardware(format!(
-                        "FX2LAFW Bulk IN USB error after {}/{} samples: {e}",
-                        unpacker.samples_ingested(),
+                    let stored = samples_stored(&shared_store);
+                    let detail = format!(
+                        "FX2LAFW Bulk IN USB error after {stored}/{} samples: {e}",
                         target_label()
-                    )));
+                    );
+                    if stored == 0 {
+                        self.finish_and_drain(plan).await;
+                        return Err(DriverError::Hardware(detail));
+                    }
+                    fault = Some((stop_reason::USB_ERROR, detail));
+                    break;
+                }
+                Fx2BulkEvent::Disconnected(e) => {
+                    let stored = samples_stored(&shared_store);
+                    let detail = format!(
+                        "FX2LAFW device was disconnected after {stored}/{} samples: {e}",
+                        target_label()
+                    );
+                    if stored == 0 {
+                        self.finish_and_drain(plan).await;
+                        return Err(DriverError::Hardware(detail));
+                    }
+                    fault = Some((stop_reason::DEVICE_DISCONNECTED, detail));
+                    break;
                 }
             };
 
@@ -976,16 +1316,25 @@ impl<T: Fx2Transport> Fx2Controller<T> {
             return Err(DriverError::Hardware("Capture cancelled by user".into()));
         }
 
-        let stop_reason = if stopped_by_disk_limit {
-            Some("disk_limit")
+        let stop_code = if let Some((code, detail)) = fault {
+            warn!(
+                stop_reason = code,
+                samples = final_store.sample_count(),
+                "{detail}; returning the partial capture"
+            );
+            self.capture_warnings
+                .push(format!("Capture ended early: {detail}."));
+            Some(code)
+        } else if stopped_by_disk_limit {
+            Some(stop_reason::DISK_LIMIT)
         } else if stopped_by_memory_limit {
-            Some("memory_limit")
+            Some(stop_reason::MEMORY_LIMIT)
         } else if stopped_early {
-            Some("user_stopped")
+            Some(stop_reason::USER_STOPPED)
         } else {
             None
         };
-        final_store.set_stop_reason(stop_reason);
+        final_store.set_stop_reason(stop_code);
 
         emit_progress(
             "finalizing",
@@ -1002,7 +1351,7 @@ impl<T: Fx2Transport> Fx2Controller<T> {
         while self.transport.pending_bulk_in() > 0 {
             match self.transport.next_bulk_in(Duration::from_millis(250)).await {
                 Fx2BulkEvent::Timeout => break,
-                Fx2BulkEvent::Data(_) | Fx2BulkEvent::Error(_) => {}
+                Fx2BulkEvent::Data(_) | Fx2BulkEvent::Error(_) | Fx2BulkEvent::Disconnected(_) => {}
             }
         }
         // `fx2lafw` has no CMD_STOP command: GPIF halts automatically once the 2 KiB EP2

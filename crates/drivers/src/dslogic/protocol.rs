@@ -419,6 +419,15 @@ impl DslSetting {
                             stage_idx, ch, channel_mode.total_channels
                         )));
                     }
+                    // Trigger channels are device channel numbers. The FPGA would happily
+                    // trigger on a disabled channel, but that signal is absent from the
+                    // (compacted) capture, so the user could never see what fired.
+                    if (channel_mask >> ch) & 1 == 0 {
+                        return Err(DriverError::InvalidConfig(format!(
+                            "trigger stage {stage_idx} references channel D{ch}, which is not in the enabled \
+                             channel set; enable D{ch} for this capture or remove it from the trigger"
+                        )));
+                    }
                 }
             }
         }
