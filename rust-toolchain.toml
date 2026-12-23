@@ -1,0 +1,5 @@
+# Pinned so local builds, CI, and releases all use the same compiler and clippy lint set.
+# Bump deliberately (together with the `toolchain:` inputs in .github/workflows/*.yml).
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]

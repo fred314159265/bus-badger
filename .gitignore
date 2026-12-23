@@ -1,7 +1,8 @@
 target/
-Cargo.lock
 **/*.rs.bk
 *.sr
+!tests/fixtures/**/*.sr
+!crates/*/tests/fixtures/**/*.sr
 *.vcd
 *.csv
 *.dsl
