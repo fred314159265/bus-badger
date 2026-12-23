@@ -2,7 +2,10 @@ use bus_badger_core::{
     export_csv, export_vcd, load_sr_with_session, save_sr_with_session, CaptureStore, ChannelStats,
     DecodedFrame, Edge, FrameSeverity, GlitchMode, GlitchPulse, PulseMeasurement, SummaryBin,
 };
-use bus_badger_decoders::{DecodeRequest, DecoderMeta, DecoderRegistry};
+use bus_badger_decoders::{
+    DecodeControl, DecodeProgress, DecodeRequest, DecoderMeta, DecoderRegistry, ProtocolDecoder,
+    StopReason,
+};
 use bus_badger_driver_api::{
     stop_reason, AccessStatus, CaptureConfig, DeviceDiagnostic, DeviceInfo, DriverDiagnostics,
     DriverRegistry, DriverSummary, ScanFailure,
@@ -13,7 +16,7 @@ use bus_badger_script_runtime::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -234,9 +237,68 @@ pub struct DecodeRunResult {
     pub severity_counts: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uart_text: Option<String>,
+    /// `true` when the decoder stopped before the end of the requested range, so the frames
+    /// and counts cover only part of it. `truncation` says why and how far it got.
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation: Option<DecodeTruncation>,
     pub frames: Vec<DecodedFrame>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logs: Vec<String>,
+}
+
+/// [`DecodeTruncation::reason`] when the decoder reached the frame cap.
+pub const TRUNCATION_FRAME_LIMIT: &str = "frame_limit";
+/// [`DecodeTruncation::reason`] when the run was cancelled.
+pub const TRUNCATION_CANCELLED: &str = "cancelled";
+
+/// Why a decode result does not cover the whole requested range, and how far it got.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecodeTruncation {
+    /// [`TRUNCATION_FRAME_LIMIT`] or [`TRUNCATION_CANCELLED`].
+    pub reason: String,
+    /// The frame cap in force, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_frames: Option<usize>,
+    /// Frames the decoder had produced when it stopped (before filtering and paging).
+    pub decoded_frames: usize,
+    /// The decoder got as far as this sample...
+    pub decoded_until_sample: u64,
+    /// ...of a range that ends at this one.
+    pub range_end_sample: u64,
+    /// The same in words, with what to do about it.
+    pub message: String,
+}
+
+impl DecodeTruncation {
+    pub fn is_cancelled(&self) -> bool {
+        self.reason == TRUNCATION_CANCELLED
+    }
+}
+
+/// How one decode run may be stopped early, and observed while it runs.
+#[derive(Default)]
+pub struct DecodeRunControl {
+    /// Checked by native decoders as they go; setting it stops the run. The result then
+    /// holds the frames decoded so far, is marked [`TRUNCATION_CANCELLED`], and is not
+    /// cached.
+    pub cancel: Option<Arc<AtomicBool>>,
+    /// Stop a native decoder after this many frames (counted before filtering and paging).
+    /// The result is then marked [`TRUNCATION_FRAME_LIMIT`].
+    pub max_frames: Option<usize>,
+    /// Called on the decoding thread as a native decoder advances through its range.
+    pub progress: Option<Box<dyn FnMut(DecodeProgress) + Send>>,
+}
+
+impl std::fmt::Debug for DecodeRunControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecodeRunControl")
+            .field("cancel", &self.cancel)
+            .field("max_frames", &self.max_frames)
+            .field("progress", &self.progress.as_ref().map(|_| "<callback>"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,7 +476,8 @@ pub fn usb_setup_note() -> &'static str {
 }
 
 struct CaptureSlot {
-    store: CaptureStore,
+    /// Shared so that a decode can run on another thread while the engine stays where it is.
+    store: Arc<CaptureStore>,
     session_json: Option<String>,
     markers: Vec<SessionMarker>,
     source: String,
@@ -476,7 +539,7 @@ impl CaptureSlot {
             .unwrap_or_default();
         let next_marker_seq = (markers.len() as u64) + 1;
         Self {
-            store,
+            store: Arc::new(store),
             session_json,
             markers,
             source,
@@ -548,18 +611,20 @@ fn extract_markers_from_session_json(raw: &str, sample_rate: u64) -> Vec<Session
         .collect()
 }
 
+/// The frame types native decoder `id` can emit, as the decoder itself declares them
+/// (`ProtocolDecoder::frame_types`; the decoders' tests check that declaration against
+/// what the decoder really emits). Empty for an id the default registry does not have.
 pub fn emitted_frame_types_for_native(id: &str) -> Vec<String> {
-    match id {
-        "uart" => vec!["data", "framing_error", "parity_error"],
-        "spi" => vec!["byte", "transaction"],
-        "i2c" => vec!["start", "repeated_start", "address", "data", "stop"],
-        "can" => vec!["frame", "error"],
-        "onewire" => vec!["reset", "rom_command", "byte"],
-        _ => Vec::new(),
-    }
-    .into_iter()
-    .map(ToOwned::to_owned)
-    .collect()
+    frame_types_of(&bus_badger_decoders::default_registry(), id)
+}
+
+fn frame_types_of(decoders: &DecoderRegistry, id: &str) -> Vec<String> {
+    decoders
+        .frame_types(id)
+        .unwrap_or_default()
+        .iter()
+        .map(|t| (*t).to_string())
+        .collect()
 }
 
 /// Shared stateful engine backing the headless MCP server, CLI pipelines,
@@ -567,12 +632,12 @@ pub fn emitted_frame_types_for_native(id: &str) -> Vec<String> {
 pub struct SessionEngine {
     drivers: DriverRegistry,
     decoders: DecoderRegistry,
-    script_decoders: BTreeMap<String, ScriptDecoder>,
+    script_decoders: BTreeMap<String, Arc<ScriptDecoder>>,
     captures: BTreeMap<String, CaptureSlot>,
     active_slot: Option<String>,
     max_capture_slots: usize,
     next_generation: u64,
-    decode_cache: Mutex<DecodeCache>,
+    decode_cache: Arc<Mutex<DecodeCache>>,
 }
 
 /// Everything a full (unfiltered, unpaged) decode run depends on.
@@ -585,13 +650,35 @@ struct DecodeCacheKey {
     request: String,
 }
 
-/// A full decode result: every frame the decoder produced, plus its log lines.
-type SharedDecode = (Arc<Vec<DecodedFrame>>, Arc<Vec<String>>);
+/// The outcome of running a decoder stack over its range: every frame it produced before
+/// filtering and paging, its log lines, and whether it stopped early.
+#[derive(Clone)]
+struct FullDecode {
+    frames: Arc<Vec<DecodedFrame>>,
+    logs: Arc<Vec<String>>,
+    /// The most frames any native decoder of the stack produced: what a frame cap is
+    /// compared with.
+    native_frames: usize,
+    truncation: Option<DecodeTruncation>,
+}
+
+impl FullDecode {
+    /// Whether this result is what a run under `max_frames` would produce.
+    fn answers(&self, max_frames: Option<usize>) -> bool {
+        match &self.truncation {
+            // A complete result is complete under any cap it fits in.
+            None => max_frames.is_none_or(|max| self.native_frames <= max),
+            // A result cut off by a cap is only the answer for that same cap.
+            Some(truncation) => {
+                truncation.reason == TRUNCATION_FRAME_LIMIT && truncation.max_frames == max_frames
+            }
+        }
+    }
+}
 
 struct DecodeCacheEntry {
     key: DecodeCacheKey,
-    frames: Arc<Vec<DecodedFrame>>,
-    logs: Arc<Vec<String>>,
+    decode: FullDecode,
 }
 
 /// Small most-recently-used cache of full decode results, so paging and filtering one
@@ -605,14 +692,16 @@ struct DecodeCache {
 }
 
 impl DecodeCache {
-    fn get(&mut self, key: &DecodeCacheKey) -> Option<SharedDecode> {
-        let Some(pos) = self.entries.iter().position(|e| &e.key == key) else {
+    /// The cached result for `key`, if it is what a run under `max_frames` would produce.
+    fn get(&mut self, key: &DecodeCacheKey, max_frames: Option<usize>) -> Option<FullDecode> {
+        let usable = |e: &DecodeCacheEntry| &e.key == key && e.decode.answers(max_frames);
+        let Some(pos) = self.entries.iter().position(usable) else {
             self.misses += 1;
             return None;
         };
         self.hits += 1;
         let entry = self.entries.remove(pos)?;
-        let out = (entry.frames.clone(), entry.logs.clone());
+        let out = entry.decode.clone();
         self.entries.push_front(entry);
         Some(out)
     }
@@ -624,7 +713,7 @@ impl DecodeCache {
         let mut total = 0usize;
         let mut keep = 0usize;
         for (i, e) in self.entries.iter().enumerate() {
-            total = total.saturating_add(e.frames.len());
+            total = total.saturating_add(e.decode.frames.len());
             if i > 0 && total > DECODE_CACHE_MAX_FRAMES {
                 break;
             }
@@ -665,7 +754,7 @@ impl SessionEngine {
             active_slot: None,
             max_capture_slots: DEFAULT_MAX_CAPTURE_SLOTS,
             next_generation: 0,
-            decode_cache: Mutex::new(DecodeCache::default()),
+            decode_cache: Arc::new(Mutex::new(DecodeCache::default())),
         }
     }
 
@@ -682,10 +771,7 @@ impl SessionEngine {
     }
 
     fn decode_cache(&self) -> std::sync::MutexGuard<'_, DecodeCache> {
-        // The cache holds only derived data, so a poisoned lock is safe to keep using.
-        self.decode_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_cache(&self.decode_cache)
     }
 
     /// Decode cache counters (see [`DecodeCacheStats`]).
@@ -695,7 +781,7 @@ impl SessionEngine {
             hits: cache.hits,
             misses: cache.misses,
             entries: cache.entries.len(),
-            cached_frames: cache.entries.iter().map(|e| e.frames.len()).sum(),
+            cached_frames: cache.entries.iter().map(|e| e.decode.frames.len()).sum(),
         }
     }
 
@@ -1078,7 +1164,9 @@ impl SessionEngine {
     ) -> Result<Vec<SummaryBin>> {
         let (_, slot) = self.active_slot_mut()?;
         let end = end_sample.unwrap_or_else(|| slot.store.sample_count());
-        Ok(slot.store.query_bins(channel, start_sample, end, num_bins)?)
+        // Builds the channel's summary pyramid on first use. No decode is running while
+        // the engine is borrowed mutably, so this does not copy the capture.
+        Ok(Arc::make_mut(&mut slot.store).query_bins(channel, start_sample, end, num_bins)?)
     }
 
     pub fn active_sample_rate(&self) -> Result<u64> {
@@ -1374,7 +1462,7 @@ impl SessionEngine {
                 .list()
                 .into_iter()
                 .map(|meta| {
-                    let emitted_frame_types = emitted_frame_types_for_native(&meta.id);
+                    let emitted_frame_types = frame_types_of(&self.decoders, &meta.id);
                     NativeDecoderInfo {
                         meta,
                         emitted_frame_types,
@@ -1390,18 +1478,24 @@ impl SessionEngine {
     }
 
     pub fn load_script_decoder(&mut self, source: String) -> Result<ScriptDecoderMeta> {
-        let compiled = ScriptDecoder::compile(source)?;
-        let meta = compiled.meta.clone();
-        self.register_script_decoder(compiled);
-        Ok(meta)
+        let compiled = Self::compile_script_decoder(source)?;
+        Ok(self.register_script_decoder(compiled))
     }
 
-    /// Register (or replace) a script decoder. Cached decodes may have been produced by the
-    /// script it replaces, or by a stack that includes it, so they are all dropped.
-    fn register_script_decoder(&mut self, compiled: ScriptDecoder) {
+    /// Compile a JS decoder/HLA without registering it (see
+    /// [`SessionEngine::prepare_script_test_run`] and
+    /// [`SessionEngine::register_script_decoder`]).
+    pub fn compile_script_decoder(source: String) -> Result<Arc<ScriptDecoder>> {
+        Ok(Arc::new(ScriptDecoder::compile(source)?))
+    }
+
+    /// Register (or replace) a compiled script decoder. Cached decodes may have been produced
+    /// by the script it replaces, or by a stack that includes it, so they are all dropped.
+    pub fn register_script_decoder(&mut self, compiled: Arc<ScriptDecoder>) -> ScriptDecoderMeta {
+        let meta = compiled.meta.clone();
         self.decode_cache().clear();
-        self.script_decoders
-            .insert(compiled.meta.id.clone(), compiled);
+        self.script_decoders.insert(meta.id.clone(), compiled);
+        meta
     }
 
     /// Compile a JS decoder/HLA and optionally run it immediately BEFORE registering it.
@@ -1411,18 +1505,15 @@ impl SessionEngine {
         source: String,
         run_query: Option<DecodeQuery>,
     ) -> Result<(ScriptDecoderMeta, Option<DecodeRunResult>)> {
-        let compiled = ScriptDecoder::compile(source)?;
-        let meta = compiled.meta.clone();
-
-        if let Some(mut query) = run_query {
-            query.decoder_id = meta.id.clone();
-            let res = self.run_decoder_with_candidate(&query, Some(&compiled))?;
-            self.register_script_decoder(compiled);
-            Ok((meta, Some(res)))
-        } else {
-            self.register_script_decoder(compiled);
-            Ok((meta, None))
-        }
+        let compiled = Self::compile_script_decoder(source)?;
+        let result = match run_query {
+            Some(query) => Some(
+                self.prepare_script_test_run(&compiled, query)?
+                    .run(DecodeRunControl::default())?,
+            ),
+            None => None,
+        };
+        Ok((self.register_script_decoder(compiled), result))
     }
 
     pub fn delete_script_decoder(&mut self, id: &str) -> bool {
@@ -1463,17 +1554,45 @@ impl SessionEngine {
         })
     }
 
+    /// Decode on the calling thread, to the end of the range, with no frame cap.
     pub fn run_decoder_advanced(&self, query: &DecodeQuery) -> Result<DecodeRunResult> {
-        self.run_decoder_with_candidate(query, None)
+        self.run_decoder_controlled(query, DecodeRunControl::default())
     }
 
-    fn run_decoder_with_candidate(
+    /// Decode on the calling thread under `control` (cancellation, frame cap, progress).
+    pub fn run_decoder_controlled(
         &self,
         query: &DecodeQuery,
-        candidate: Option<&ScriptDecoder>,
+        control: DecodeRunControl,
     ) -> Result<DecodeRunResult> {
+        self.prepare_decode(query)?.run(control)
+    }
+
+    /// Everything a decode of the active capture needs, detached from the engine so that it
+    /// can run on another thread (it holds the capture, the decoders and the cache by shared
+    /// reference). Decoder ids are resolved here; nothing is decoded until
+    /// [`DecodeJob::run`].
+    pub fn prepare_decode(&self, query: &DecodeQuery) -> Result<DecodeJob> {
+        self.prepare_decode_job(query, None)
+    }
+
+    /// Like [`SessionEngine::prepare_decode`], for trying out a compiled script that is not
+    /// registered yet. `query.decoder_id` is replaced by the script's id.
+    pub fn prepare_script_test_run(
+        &self,
+        script: &Arc<ScriptDecoder>,
+        mut query: DecodeQuery,
+    ) -> Result<DecodeJob> {
+        query.decoder_id = script.meta.id.clone();
+        self.prepare_decode_job(&query, Some(script))
+    }
+
+    fn prepare_decode_job(
+        &self,
+        query: &DecodeQuery,
+        candidate: Option<&Arc<ScriptDecoder>>,
+    ) -> Result<DecodeJob> {
         let (slot_name, slot) = self.active_slot_ref()?;
-        let store = &slot.store;
 
         // A script that is being loaded and test-run is not registered yet, so its results
         // must neither come from nor go into the cache (a registered script may share its id).
@@ -1496,143 +1615,34 @@ impl SessionEngine {
             }),
         };
 
-        let cached = cache_key
-            .as_ref()
-            .and_then(|key| self.decode_cache().get(key));
-        let (all_frames, logs) = match cached {
-            Some(hit) => hit,
-            None => {
-                let mut visited = HashSet::new();
-                let (frames, logs) = self.execute_decoder_recursive(
-                    store,
-                    &query.decoder_id,
-                    &query.channels,
-                    &query.options,
-                    query.input_decoder.as_deref(),
-                    query.input_channels.as_ref(),
-                    query.input_options.as_ref(),
-                    query.start_sample,
-                    query.end_sample,
-                    candidate,
-                    &mut visited,
-                )?;
-                let frames = Arc::new(frames);
-                let logs = Arc::new(logs);
-                if let Some(key) = cache_key {
-                    self.decode_cache().insert(DecodeCacheEntry {
-                        key,
-                        frames: frames.clone(),
-                        logs: logs.clone(),
-                    });
-                }
-                (frames, logs)
-            }
-        };
+        let mut visited = HashSet::new();
+        let stage = self.plan_stage(
+            &query.decoder_id,
+            &query.channels,
+            &query.options,
+            query.input_decoder.as_deref(),
+            query.input_channels.as_ref(),
+            query.input_options.as_ref(),
+            query.start_sample,
+            query.end_sample,
+            candidate,
+            &mut visited,
+        )?;
 
-        // Enforce sample window filtering uniformly (covers JS protocol decoders & HLAs too).
-        let win_start = query.start_sample.unwrap_or(0);
-        let win_end = query.end_sample.unwrap_or(u64::MAX);
-        let windowed = query.start_sample.is_some() || query.end_sample.is_some();
-        let in_window =
-            |f: &DecodedFrame| !windowed || (f.end_sample > win_start && f.start_sample < win_end);
-
-        // Type/severity rollups cover every frame in the window, before the
-        // frame_type/severity/query filters and before pagination.
-        let mut frame_type_counts: BTreeMap<String, usize> = BTreeMap::new();
-        let mut severity_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for f in all_frames.iter().filter(|f| in_window(f)) {
-            *frame_type_counts.entry(f.frame_type.clone()).or_insert(0) += 1;
-            let sev_key = severity_label(f.severity).to_string();
-            *severity_counts.entry(sev_key).or_insert(0) += 1;
-        }
-
-        let query_lower = query.query.as_deref().map(|q| q.to_ascii_lowercase());
-        let filtered: Vec<&DecodedFrame> = all_frames
-            .iter()
-            .filter(|f| in_window(f))
-            .filter(|f| {
-                if let Some(ft) = query.frame_type.as_deref() {
-                    if f.frame_type != ft {
-                        return false;
-                    }
-                }
-                if let Some(ref sevs) = query.severities {
-                    if !sevs.is_empty() && !sevs.contains(&f.severity) {
-                        return false;
-                    }
-                }
-                if let Some(ref needle) = query_lower {
-                    let in_label = f.label.to_ascii_lowercase().contains(needle);
-                    let in_type = f.frame_type.to_ascii_lowercase().contains(needle);
-                    let in_fields = if in_label || in_type {
-                        true
-                    } else {
-                        serde_json::to_string(&f.fields)
-                            .map(|s| s.to_ascii_lowercase().contains(needle))
-                            .unwrap_or(false)
-                    };
-                    if !in_fields {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-
-        // Protocol-aware UART reassembled text summary (capped at 4096 chars).
-        let uart_text = if query.decoder_id == "uart" {
-            let mut buf = String::new();
-            for f in &filtered {
-                if f.frame_type == "data" {
-                    if let Some(v) = f.fields.get("value").and_then(Value::as_u64) {
-                        if v <= 0x7F {
-                            let b = v as u8;
-                            if b.is_ascii_graphic() || matches!(b, b' ' | b'\r' | b'\n' | b'\t') {
-                                buf.push(b as char);
-                            } else {
-                                buf.push('.');
-                            }
-                        }
-                    }
-                }
-                if buf.len() >= 4096 {
-                    break;
-                }
-            }
-            if buf.is_empty() { None } else { Some(buf) }
-        } else {
-            None
-        };
-
-        let total_frames = filtered.len();
-        let page: Vec<DecodedFrame> = filtered
-            .into_iter()
-            .skip(query.offset)
-            .take(query.limit)
-            .cloned()
-            .collect();
-        let returned_frames = page.len();
-        let has_more = query.offset.saturating_add(returned_frames) < total_frames;
-
-        Ok(DecodeRunResult {
-            decoder_id: query.decoder_id.clone(),
-            sample_rate: store.sample_rate(),
-            total_frames,
-            returned_frames,
-            offset: query.offset,
-            has_more,
-            frame_type_counts,
-            severity_counts,
-            uart_text,
-            frames: page,
-            logs: logs.as_ref().clone(),
+        Ok(DecodeJob {
+            store: slot.store.clone(),
+            stage,
+            cache: self.decode_cache.clone(),
+            cache_key,
+            query: query.clone(),
         })
     }
 
+    /// Resolve a decoder id (and, for a stacked script, what it is stacked on) into the
+    /// decoders that will run.
     #[allow(clippy::too_many_arguments)]
-    fn execute_decoder_recursive(
+    fn plan_stage(
         &self,
-        store: &CaptureStore,
         decoder_id: &str,
         channels: &BTreeMap<String, usize>,
         options: &BTreeMap<String, Value>,
@@ -1641,9 +1651,9 @@ impl SessionEngine {
         input_options: Option<&BTreeMap<String, Value>>,
         start_sample: Option<u64>,
         end_sample: Option<u64>,
-        candidate: Option<&ScriptDecoder>,
+        candidate: Option<&Arc<ScriptDecoder>>,
         visited: &mut HashSet<String>,
-    ) -> Result<(Vec<DecodedFrame>, Vec<String>)> {
+    ) -> Result<DecodeStage> {
         if !visited.insert(decoder_id.to_string()) {
             return Err(SessionError::InvalidRequest(format!(
                 "decoder stacking cycle detected involving '{decoder_id}'"
@@ -1654,7 +1664,6 @@ impl SessionEngine {
             .filter(|c| c.meta.id == decoder_id)
             .or_else(|| self.script_decoders.get(decoder_id))
         {
-            let mut combined_logs = Vec::new();
             let upstream = if script.meta.kind == ScriptDecoderKind::Hla || input_decoder.is_some()
             {
                 let base_id = input_decoder
@@ -1669,8 +1678,7 @@ impl SessionEngine {
                 let empty_opts = BTreeMap::new();
                 let base_options = input_options.unwrap_or(&empty_opts);
 
-                let (up_frames, up_logs) = self.execute_decoder_recursive(
-                    store,
+                Some(Box::new(self.plan_stage(
                     base_id,
                     base_channels,
                     base_options,
@@ -1681,24 +1689,26 @@ impl SessionEngine {
                     end_sample,
                     None,
                     visited,
-                )?;
-                combined_logs.extend(up_logs);
-                up_frames
+                )?))
             } else {
-                Vec::new()
+                None
             };
-
-            let out = script.run(store, channels, options, &upstream)?;
-            combined_logs.extend(out.logs);
-            Ok((out.frames, combined_logs))
-        } else if let Some(native) = self.decoders.get(decoder_id) {
-            let req = DecodeRequest {
+            Ok(DecodeStage::Script {
+                script: script.clone(),
                 channels: channels.clone(),
                 options: options.clone(),
-                start_sample,
-                end_sample,
-            };
-            Ok((native.decode(store, &req)?, Vec::new()))
+                upstream,
+            })
+        } else if let Some(decoder) = self.decoders.get(decoder_id) {
+            Ok(DecodeStage::Native {
+                decoder,
+                request: DecodeRequest {
+                    channels: channels.clone(),
+                    options: options.clone(),
+                    start_sample,
+                    end_sample,
+                },
+            })
         } else {
             Err(SessionError::DecoderNotFound(decoder_id.to_string()))
         };
@@ -1710,7 +1720,8 @@ impl SessionEngine {
     pub fn rename_channels(&mut self, renames: &BTreeMap<usize, String>) -> Result<Vec<String>> {
         let (_, slot) = self.active_slot_mut()?;
         for (&ch, name) in renames {
-            slot.store.set_channel_name(ch, name.clone())?;
+            // No decode is running while the engine is borrowed mutably, so this does not copy.
+            Arc::make_mut(&mut slot.store).set_channel_name(ch, name.clone())?;
         }
         Ok(slot
             .store
@@ -1869,81 +1880,34 @@ impl SessionEngine {
         format: &str,
         overwrite: bool,
     ) -> Result<Value> {
+        let exported = self
+            .prepare_export(query, path, format, overwrite)?
+            .run(DecodeRunControl::default())?;
+        // Nothing can cancel a run without a cancel flag.
+        exported.ok_or_else(|| SessionError::InvalidRequest("export was cancelled".into()))
+    }
+
+    /// Everything an export needs, detached from the engine so that it can run on another
+    /// thread (see [`SessionEngine::prepare_decode`]). Nothing is decoded or written until
+    /// [`ExportJob::run`].
+    pub fn prepare_export(
+        &self,
+        query: &DecodeQuery,
+        path: impl AsRef<Path>,
+        format: &str,
+        overwrite: bool,
+    ) -> Result<ExportJob> {
         let mut full_query = query.clone();
         full_query.offset = 0;
         if full_query.limit == 0 {
             full_query.limit = usize::MAX;
         }
-        let res = self.run_decoder_advanced(&full_query)?;
-        let us_per_sample = 1_000_000.0 / res.sample_rate.max(1) as f64;
-        let path_ref = path.as_ref();
-        if let Some(parent) = path_ref.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-
-        let content = match format.to_ascii_lowercase().as_str() {
-            "json" => serde_json::to_string_pretty(&res)
-                .map_err(|e| SessionError::InvalidRequest(e.to_string()))?,
-            "csv" => {
-                let mut out = String::from(
-                    "start_sample,end_sample,start_us,end_us,frame_type,severity,row,label,fields_json\n",
-                );
-                for f in &res.frames {
-                    let fields_str = serde_json::to_string(&f.fields).unwrap_or_default();
-                    out.push_str(&format!(
-                        "{},{},{:.3},{:.3},{},{},{},{},{}\n",
-                        f.start_sample,
-                        f.end_sample,
-                        f.start_sample as f64 * us_per_sample,
-                        f.end_sample as f64 * us_per_sample,
-                        csv_escape(&f.frame_type),
-                        severity_label(f.severity),
-                        f.row,
-                        csv_escape(&f.label),
-                        csv_escape(&fields_str),
-                    ));
-                }
-                out
-            }
-            "md" | "markdown" => {
-                let mut out = format!(
-                    "# Decoded Frames (`{}`)\n\nTotal frames: {}\n\n| Start | End | Start (us) | Type | Severity | Label |\n|---:|---:|---:|---|---|---|\n",
-                    res.decoder_id, res.total_frames
-                );
-                for f in &res.frames {
-                    let safe_label = f.label.replace('|', "\\|");
-                    out.push_str(&format!(
-                        "| {} | {} | {:.3} | `{}` | {} | {} |\n",
-                        f.start_sample,
-                        f.end_sample,
-                        f.start_sample as f64 * us_per_sample,
-                        f.frame_type,
-                        severity_label(f.severity),
-                        safe_label,
-                    ));
-                }
-                out
-            }
-            other => {
-                return Err(SessionError::InvalidRequest(format!(
-                    "unsupported export_decoded format '{other}' (expected csv, json, or md)"
-                )))
-            }
-        };
-
-        let reservation = NewFileReservation::acquire(path_ref, overwrite)?;
-        std::fs::write(path_ref, content.as_bytes())?;
-        reservation.commit();
-        Ok(json!({
-            "exported": path_ref.to_string_lossy(),
-            "format": format.to_ascii_lowercase(),
-            "decoder_id": res.decoder_id,
-            "total_frames": res.total_frames,
-            "exported_frames": res.returned_frames,
-            "bytes_written": content.len(),
-        }))
+        Ok(ExportJob {
+            decode: self.prepare_decode(&full_query)?,
+            path: path.as_ref().to_path_buf(),
+            format: format.to_string(),
+            overwrite,
+        })
     }
 
     pub async fn doctor_report(&self) -> Value {
@@ -1996,6 +1960,400 @@ impl SessionEngine {
         // and every detected device could actually be opened and claimed.
         diagnosis.merge_into(&mut report);
         report
+    }
+}
+
+fn lock_cache(cache: &Mutex<DecodeCache>) -> std::sync::MutexGuard<'_, DecodeCache> {
+    // The cache holds only derived data, so a poisoned lock is safe to keep using.
+    cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// One decoder of a stack, resolved and ready to run.
+enum DecodeStage {
+    Native {
+        decoder: Arc<dyn ProtocolDecoder>,
+        request: DecodeRequest,
+    },
+    Script {
+        script: Arc<ScriptDecoder>,
+        channels: BTreeMap<String, usize>,
+        options: BTreeMap<String, Value>,
+        /// The decoder whose frames the script consumes (a High-Level Analyzer's input).
+        upstream: Option<Box<DecodeStage>>,
+    },
+}
+
+/// What stopped a stack early, if anything.
+#[derive(Default)]
+struct StageStops {
+    /// The first native decoder that did not reach the end of its range, with its summary.
+    stopped: Option<bus_badger_decoders::DecodeSummary>,
+    /// The most frames any native decoder produced.
+    native_frames: usize,
+}
+
+impl DecodeStage {
+    fn run(
+        &self,
+        store: &CaptureStore,
+        control: &mut DecodeRunControl,
+        stops: &mut StageStops,
+    ) -> Result<(Vec<DecodedFrame>, Vec<String>)> {
+        match self {
+            DecodeStage::Native { decoder, request } => {
+                let mut frames = Vec::new();
+                let mut decode_control = DecodeControl::new();
+                if let Some(flag) = control.cancel.as_deref() {
+                    decode_control = decode_control.with_cancel(flag);
+                }
+                if let Some(max_frames) = control.max_frames {
+                    decode_control = decode_control.with_max_frames(max_frames);
+                }
+                let mut forward;
+                if let Some(progress) = control.progress.as_mut() {
+                    forward = move |p: DecodeProgress| progress(p);
+                    decode_control = decode_control.with_progress(&mut forward);
+                }
+                let summary = decoder.decode_stream(store, request, &mut frames, decode_control)?;
+                stops.native_frames = stops.native_frames.max(summary.frames_emitted);
+                if summary.stop_reason != StopReason::Completed && stops.stopped.is_none() {
+                    stops.stopped = Some(summary);
+                }
+                Ok((frames, Vec::new()))
+            }
+            DecodeStage::Script {
+                script,
+                channels,
+                options,
+                upstream,
+            } => {
+                let (upstream_frames, mut logs) = match upstream {
+                    Some(stage) => stage.run(store, control, stops)?,
+                    None => (Vec::new(), Vec::new()),
+                };
+                // A script cannot be interrupted, so it is at least not started any more.
+                let cancelled = |control: &DecodeRunControl| {
+                    control
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                };
+                if cancelled(control) {
+                    return Ok((Vec::new(), logs));
+                }
+                let out = script.run(store, channels, options, &upstream_frames)?;
+                logs.extend(out.logs);
+                Ok((out.frames, logs))
+            }
+        }
+    }
+}
+
+/// A decode that is ready to run, detached from the [`SessionEngine`] it was prepared by
+/// (see [`SessionEngine::prepare_decode`]). It is `Send + 'static`: hand it to another thread
+/// to keep the current one free.
+pub struct DecodeJob {
+    store: Arc<CaptureStore>,
+    stage: DecodeStage,
+    cache: Arc<Mutex<DecodeCache>>,
+    cache_key: Option<DecodeCacheKey>,
+    query: DecodeQuery,
+}
+
+impl DecodeJob {
+    /// Run the decoder stack (or take its result from the cache) and return the page of
+    /// frames the query asks for.
+    ///
+    /// When the run stops early the result says so in `truncated` / `truncation` and holds
+    /// what was decoded up to that point. A result cut short by `control.max_frames` is
+    /// cached as exactly that; a cancelled one is never cached.
+    pub fn run(self, mut control: DecodeRunControl) -> Result<DecodeRunResult> {
+        let cached = self
+            .cache_key
+            .as_ref()
+            .and_then(|key| lock_cache(&self.cache).get(key, control.max_frames));
+        let decode = match cached {
+            Some(hit) => hit,
+            None => {
+                let mut stops = StageStops::default();
+                let (frames, logs) = self.stage.run(&self.store, &mut control, &mut stops)?;
+                let flag_set = control
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed));
+                let has_script = matches!(self.stage, DecodeStage::Script { .. });
+                let truncation = truncation_of(&stops, &control, flag_set && has_script, &self.store);
+                let decode = FullDecode {
+                    frames: Arc::new(frames),
+                    logs: Arc::new(logs),
+                    native_frames: stops.native_frames,
+                    truncation,
+                };
+                let cancelled = decode.truncation.as_ref().is_some_and(DecodeTruncation::is_cancelled);
+                if let (Some(key), false) = (self.cache_key, cancelled) {
+                    lock_cache(&self.cache).insert(DecodeCacheEntry {
+                        key,
+                        decode: decode.clone(),
+                    });
+                }
+                decode
+            }
+        };
+        Ok(page_of(&self.query, &self.store, &decode))
+    }
+}
+
+/// Describe why a run stopped early. `script_skipped` is set when the cancel flag was found
+/// set around a script stage, which then did not run (or whose result nobody wants).
+fn truncation_of(
+    stops: &StageStops,
+    control: &DecodeRunControl,
+    script_skipped: bool,
+    store: &CaptureStore,
+) -> Option<DecodeTruncation> {
+    let (reason, decoded_frames, decoded_until_sample, range_end_sample) = match &stops.stopped {
+        Some(summary) => {
+            let reason = match summary.stop_reason {
+                StopReason::FrameLimit if !script_skipped => TRUNCATION_FRAME_LIMIT,
+                _ => TRUNCATION_CANCELLED,
+            };
+            (reason, summary.frames_emitted, summary.position, summary.end_sample)
+        }
+        None if script_skipped => (
+            TRUNCATION_CANCELLED,
+            stops.native_frames,
+            store.sample_count(),
+            store.sample_count(),
+        ),
+        None => return None,
+    };
+    let message = if reason == TRUNCATION_FRAME_LIMIT {
+        format!(
+            "The decoder stopped at the frame cap of {} frames, at sample {decoded_until_sample} of a range that ends at {range_end_sample}. Frames and counts cover only that part. Decode the rest with `start_sample` set to {decoded_until_sample} or just before it, narrow the range, or raise `max_frames`.",
+            control.max_frames.unwrap_or(decoded_frames),
+        )
+    } else {
+        format!(
+            "The decode was cancelled at sample {decoded_until_sample} of a range that ends at {range_end_sample}, after {decoded_frames} frames. Frames and counts cover only that part."
+        )
+    };
+    Some(DecodeTruncation {
+        reason: reason.to_string(),
+        max_frames: control.max_frames,
+        decoded_frames,
+        decoded_until_sample,
+        range_end_sample,
+        message,
+    })
+}
+
+/// Filter a full decode by the query's window, type, severity and text, and cut the page
+/// it asks for.
+fn page_of(query: &DecodeQuery, store: &CaptureStore, decode: &FullDecode) -> DecodeRunResult {
+    let all_frames = &decode.frames;
+
+    // Enforce sample window filtering uniformly (covers JS protocol decoders & HLAs too).
+    let win_start = query.start_sample.unwrap_or(0);
+    let win_end = query.end_sample.unwrap_or(u64::MAX);
+    let windowed = query.start_sample.is_some() || query.end_sample.is_some();
+    let in_window =
+        |f: &DecodedFrame| !windowed || (f.end_sample > win_start && f.start_sample < win_end);
+
+    // Type/severity rollups cover every frame in the window, before the
+    // frame_type/severity/query filters and before pagination.
+    let mut frame_type_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut severity_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for f in all_frames.iter().filter(|f| in_window(f)) {
+        *frame_type_counts.entry(f.frame_type.clone()).or_insert(0) += 1;
+        let sev_key = severity_label(f.severity).to_string();
+        *severity_counts.entry(sev_key).or_insert(0) += 1;
+    }
+
+    let query_lower = query.query.as_deref().map(|q| q.to_ascii_lowercase());
+    let filtered: Vec<&DecodedFrame> = all_frames
+        .iter()
+        .filter(|f| in_window(f))
+        .filter(|f| {
+            if let Some(ft) = query.frame_type.as_deref() {
+                if f.frame_type != ft {
+                    return false;
+                }
+            }
+            if let Some(ref sevs) = query.severities {
+                if !sevs.is_empty() && !sevs.contains(&f.severity) {
+                    return false;
+                }
+            }
+            if let Some(ref needle) = query_lower {
+                let in_label = f.label.to_ascii_lowercase().contains(needle);
+                let in_type = f.frame_type.to_ascii_lowercase().contains(needle);
+                let in_fields = if in_label || in_type {
+                    true
+                } else {
+                    serde_json::to_string(&f.fields)
+                        .map(|s| s.to_ascii_lowercase().contains(needle))
+                        .unwrap_or(false)
+                };
+                if !in_fields {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    // Protocol-aware UART reassembled text summary (capped at 4096 chars).
+    let uart_text = if query.decoder_id == "uart" {
+        let mut buf = String::new();
+        for f in &filtered {
+            if f.frame_type == "data" {
+                if let Some(v) = f.fields.get("value").and_then(Value::as_u64) {
+                    if v <= 0x7F {
+                        let b = v as u8;
+                        if b.is_ascii_graphic() || matches!(b, b' ' | b'\r' | b'\n' | b'\t') {
+                            buf.push(b as char);
+                        } else {
+                            buf.push('.');
+                        }
+                    }
+                }
+            }
+            if buf.len() >= 4096 {
+                break;
+            }
+        }
+        if buf.is_empty() { None } else { Some(buf) }
+    } else {
+        None
+    };
+
+    let total_frames = filtered.len();
+    let page: Vec<DecodedFrame> = filtered
+        .into_iter()
+        .skip(query.offset)
+        .take(query.limit)
+        .cloned()
+        .collect();
+    let returned_frames = page.len();
+    let has_more = query.offset.saturating_add(returned_frames) < total_frames;
+
+    DecodeRunResult {
+        decoder_id: query.decoder_id.clone(),
+        sample_rate: store.sample_rate(),
+        total_frames,
+        returned_frames,
+        offset: query.offset,
+        has_more,
+        frame_type_counts,
+        severity_counts,
+        uart_text,
+        truncated: decode.truncation.is_some(),
+        truncation: decode.truncation.clone(),
+        frames: page,
+        logs: decode.logs.as_ref().clone(),
+    }
+}
+
+/// An export that is ready to run, detached from the [`SessionEngine`] it was prepared by
+/// (see [`SessionEngine::prepare_export`]).
+pub struct ExportJob {
+    decode: DecodeJob,
+    path: PathBuf,
+    format: String,
+    overwrite: bool,
+}
+
+impl ExportJob {
+    /// Decode and write the file. Returns `None`, having written nothing, when the decode
+    /// was cancelled. A decode cut short by `control.max_frames` is still exported, and the
+    /// returned summary says so (`truncated`, `truncation`).
+    pub fn run(self, control: DecodeRunControl) -> Result<Option<Value>> {
+        let res = self.decode.run(control)?;
+        if res.truncation.as_ref().is_some_and(DecodeTruncation::is_cancelled) {
+            return Ok(None);
+        }
+        let format = self.format.as_str();
+        let us_per_sample = 1_000_000.0 / res.sample_rate.max(1) as f64;
+        let path_ref = self.path.as_path();
+        if let Some(parent) = path_ref.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+
+        let content = match format.to_ascii_lowercase().as_str() {
+            "json" => serde_json::to_string_pretty(&res)
+                .map_err(|e| SessionError::InvalidRequest(e.to_string()))?,
+            "csv" => {
+                let mut out = String::from(
+                    "start_sample,end_sample,start_us,end_us,frame_type,severity,row,label,fields_json\n",
+                );
+                for f in &res.frames {
+                    let fields_str = serde_json::to_string(&f.fields).unwrap_or_default();
+                    out.push_str(&format!(
+                        "{},{},{:.3},{:.3},{},{},{},{},{}\n",
+                        f.start_sample,
+                        f.end_sample,
+                        f.start_sample as f64 * us_per_sample,
+                        f.end_sample as f64 * us_per_sample,
+                        csv_escape(&f.frame_type),
+                        severity_label(f.severity),
+                        f.row,
+                        csv_escape(&f.label),
+                        csv_escape(&fields_str),
+                    ));
+                }
+                out
+            }
+            "md" | "markdown" => {
+                let mut out = format!(
+                    "# Decoded Frames (`{}`)\n\nTotal frames: {}\n\n| Start | End | Start (us) | Type | Severity | Label |\n|---:|---:|---:|---|---|---|\n",
+                    res.decoder_id, res.total_frames
+                );
+                if let Some(truncation) = &res.truncation {
+                    out = out.replacen(
+                        "\n\n|",
+                        &format!("\n\n**Truncated:** {}\n\n|", truncation.message),
+                        1,
+                    );
+                }
+                for f in &res.frames {
+                    let safe_label = f.label.replace('|', "\\|");
+                    out.push_str(&format!(
+                        "| {} | {} | {:.3} | `{}` | {} | {} |\n",
+                        f.start_sample,
+                        f.end_sample,
+                        f.start_sample as f64 * us_per_sample,
+                        f.frame_type,
+                        severity_label(f.severity),
+                        safe_label,
+                    ));
+                }
+                out
+            }
+            other => {
+                return Err(SessionError::InvalidRequest(format!(
+                    "unsupported export_decoded format '{other}' (expected csv, json, or md)"
+                )))
+            }
+        };
+
+        let reservation = NewFileReservation::acquire(path_ref, self.overwrite)?;
+        std::fs::write(path_ref, content.as_bytes())?;
+        reservation.commit();
+        let mut summary = json!({
+            "exported": path_ref.to_string_lossy(),
+            "format": format.to_ascii_lowercase(),
+            "decoder_id": res.decoder_id,
+            "total_frames": res.total_frames,
+            "exported_frames": res.returned_frames,
+            "bytes_written": content.len(),
+        });
+        if let Some(truncation) = &res.truncation {
+            summary["truncated"] = json!(true);
+            summary["truncation"] = json!(truncation);
+        }
+        Ok(Some(summary))
     }
 }
 

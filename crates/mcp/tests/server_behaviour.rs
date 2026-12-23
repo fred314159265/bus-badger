@@ -1,6 +1,7 @@
 //! MCP server behaviour that needs more than one request line or a scripted device:
-//! protocol negotiation and batching per revision, cancellation of a running capture,
-//! session limits, the decode cache, capture warnings, and the no-overwrite rule.
+//! protocol negotiation and batching per revision, cancellation of a running capture or
+//! decode, the decode frame cap, session limits, the decode cache, capture warnings, and
+//! the no-overwrite rule.
 //!
 //! No hardware is involved: captures come from the synthetic `demo` driver or from the
 //! scripted driver below.
@@ -11,13 +12,21 @@ use bus_badger_driver_api::{
     CaptureConfig, CaptureMode, CaptureProgressCallback, DeviceCapabilities, DeviceInfo,
     DriverError, DriverRegistry, LogicDevice, LogicDriver, Result, TriggerCapabilities,
 };
-use bus_badger_mcp::{handle_raw_line, run_server, McpConnection, SessionEngine};
+use bus_badger_core::DecodedFrame;
+use bus_badger_decoders::{
+    DecodeControl, DecodeProgress, DecodeRequest, DecodeSummary, DecoderMeta, FrameSink,
+    ProtocolDecoder,
+};
+use bus_badger_mcp::{
+    handle_raw_line, run_server, DecodeQuery, DecodeRunControl, McpConnection, SessionEngine,
+    TRUNCATION_CANCELLED, TRUNCATION_FRAME_LIMIT,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf};
 
 // ---------------------------------------------------------------------------------------
@@ -1036,4 +1045,434 @@ async fn tool_activity_is_logged_only_where_the_connection_says_so() {
     assert_eq!(events.len(), 2);
     assert!(events.iter().all(|e| e["tool"] == "list_decoders"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------
+// Decoding: cancellation, the frame cap, declared frame types
+// ---------------------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct Gate {
+    /// Set as soon as a decode has reached the decoder.
+    started: Arc<AtomicBool>,
+    /// The decoder waits for this before it decodes anything.
+    release: Arc<AtomicBool>,
+    /// How many decodes reached the decoder.
+    runs: Arc<AtomicUsize>,
+}
+
+impl Gate {
+    fn close(&self) {
+        self.started.store(false, Ordering::SeqCst);
+        self.release.store(false, Ordering::SeqCst);
+    }
+    fn open(&self) {
+        self.release.store(true, Ordering::SeqCst);
+    }
+    fn runs(&self) -> usize {
+        self.runs.load(Ordering::SeqCst)
+    }
+}
+
+/// The UART decoder under the id `gated`. A streaming decode waits at the gate and then
+/// decodes like UART, under the controls it was called with: a test can hold a decode
+/// "running" for as long as it likes without depending on how fast the machine is.
+struct GatedDecoder {
+    uart: Arc<dyn ProtocolDecoder>,
+    gate: Gate,
+}
+
+impl ProtocolDecoder for GatedDecoder {
+    fn meta(&self) -> DecoderMeta {
+        let mut meta = self.uart.meta();
+        meta.id = "gated".into();
+        meta
+    }
+
+    fn decode(
+        &self,
+        capture: &CaptureStore,
+        request: &DecodeRequest,
+    ) -> bus_badger_decoders::Result<Vec<DecodedFrame>> {
+        self.uart.decode(capture, request)
+    }
+
+    fn decode_stream(
+        &self,
+        capture: &CaptureStore,
+        request: &DecodeRequest,
+        sink: &mut dyn FrameSink,
+        control: DecodeControl<'_>,
+    ) -> bus_badger_decoders::Result<DecodeSummary> {
+        self.gate.runs.fetch_add(1, Ordering::SeqCst);
+        self.gate.started.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !self.gate.release.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the gate was never opened");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.uart.decode_stream(capture, request, sink, control)
+    }
+}
+
+/// The real demo driver plus the gated decoder.
+fn gated_engine() -> (SessionEngine, Gate) {
+    let gate = Gate::default();
+    let mut decoders = bus_badger_decoders::default_registry();
+    let uart = decoders.get("uart").expect("uart decoder");
+    decoders.register(GatedDecoder {
+        uart,
+        gate: gate.clone(),
+    });
+    let engine = SessionEngine::new(bus_badger_drivers::default_registry(), decoders);
+    (engine, gate)
+}
+
+fn demo_uart_capture() -> Value {
+    json!({ "device": "demo", "sample_count": 200_000, "options": { "scenario": "uart" } })
+}
+
+fn uart_decode_args(decoder: &str) -> Value {
+    json!({ "decoder": decoder, "channels": { "rx": 0 }, "options": { "baud": 115200 } })
+}
+
+fn with(mut args: Value, extra: Value) -> Value {
+    for (key, value) in extra.as_object().expect("object") {
+        args[key.as_str()] = value.clone();
+    }
+    args
+}
+
+/// The JSON payload of a successful tool response.
+fn payload(response: &Value) -> Value {
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    serde_json::from_str(response["result"]["content"][0]["text"].as_str().expect("text"))
+        .expect("tool JSON payload")
+}
+
+fn cancel_notification(request_id: u64) -> Value {
+    json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": request_id }
+    })
+}
+
+impl Client {
+    /// A ping round trip: proves the server is responsive and has read everything sent.
+    async fn ping(&mut self, id: u64) {
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "method": "ping" })).await;
+        let pong = self.recv().await;
+        assert_eq!(pong["id"], id, "{pong}");
+        assert_eq!(pong["result"], json!({}));
+    }
+}
+
+#[tokio::test]
+async fn a_running_decode_is_cancelled_by_notifications_cancelled_and_nothing_is_cached() {
+    let (engine, gate) = gated_engine();
+    let mut client = Client::start(engine);
+    client.send(tool_call(1, "capture", demo_uart_capture())).await;
+    payload(&client.recv().await);
+
+    client
+        .send(tool_call(7, "run_decoder", uart_decode_args("gated")))
+        .await;
+    wait_for(&gate.started).await;
+
+    // The decode runs off the server's thread: pings are answered while it is busy...
+    client.ping(8).await;
+    // ...other requests wait their turn...
+    client.send(tool_call(9, "get_capture_info", json!({}))).await;
+    // ...and its cancellation is seen while it is still running.
+    client.send(cancel_notification(7)).await;
+    client.ping(10).await;
+    assert_eq!(gate.runs(), 1);
+
+    // Let the decoder go on: it finds the cancel flag set and stops. The cancelled request
+    // gets no response, so the next message answers the queued request.
+    gate.open();
+    let info = client.recv().await;
+    assert_eq!(info["id"], 9, "{info}");
+    assert_eq!(payload(&info)["sample_count"], 200_000);
+
+    // Nothing was cached for the cancelled run: the same request decodes again, completely.
+    client
+        .send(tool_call(11, "run_decoder", uart_decode_args("gated")))
+        .await;
+    let complete = client.recv().await;
+    assert_eq!(complete["id"], 11, "{complete}");
+    let complete = payload(&complete);
+    assert_eq!(complete["truncated"], false, "{complete}");
+    assert!(complete.get("truncation").is_none(), "{complete}");
+    assert!(complete["total_frames"].as_u64().unwrap() > 6, "{complete}");
+    assert_eq!(gate.runs(), 2, "the cancelled run must not answer later requests");
+
+    // That complete result is cached as usual.
+    client
+        .send(tool_call(12, "run_decoder", uart_decode_args("gated")))
+        .await;
+    assert_eq!(payload(&client.recv().await), complete);
+    assert_eq!(gate.runs(), 2);
+
+    let rest = client.finish().await;
+    assert!(rest.is_empty(), "unexpected extra messages: {rest:?}");
+}
+
+#[tokio::test]
+async fn a_cancelled_export_writes_no_file_and_a_cancelled_script_test_run_registers_nothing() {
+    let dir = scratch_dir("cancelled_decode");
+    let csv = dir.join("frames.csv");
+    let (engine, gate) = gated_engine();
+    let mut client = Client::start(engine);
+    client.send(tool_call(1, "capture", demo_uart_capture())).await;
+    payload(&client.recv().await);
+
+    // export_decoded
+    let export = with(
+        uart_decode_args("gated"),
+        json!({ "path": csv.to_string_lossy(), "format": "csv" }),
+    );
+    client.send(tool_call(2, "export_decoded", export.clone())).await;
+    wait_for(&gate.started).await;
+    client.ping(3).await;
+    client.send(tool_call(4, "list_decoders", json!({}))).await;
+    client.send(cancel_notification(2)).await;
+    client.ping(5).await;
+    gate.open();
+    let listed = client.recv().await;
+    assert_eq!(listed["id"], 4, "the cancelled export must not be answered: {listed}");
+    assert!(!csv.exists(), "a cancelled export must not leave a file behind");
+
+    // load_script_decoder with run_immediately, stacked on the gated decoder
+    let script = r#"
+const meta = {
+    id: "gated_hla",
+    name: "Gated HLA",
+    kind: "hla",
+    input_decoder: "gated",
+    channels: [],
+    options: []
+};
+function decode(ctx) {
+    for (const f of ctx.frames) {
+        if (f.frame_type === "data") {
+            ctx.emit({ start: f.start_sample, end: f.end_sample, type: "seen", label: "seen", fields: {} });
+        }
+    }
+}
+"#;
+    let load = json!({
+        "source": script, "run_immediately": true,
+        "input_channels": { "rx": 0 }, "input_options": { "baud": 115200 }
+    });
+    gate.close();
+    client.send(tool_call(6, "load_script_decoder", load.clone())).await;
+    wait_for(&gate.started).await;
+    client.send(tool_call(7, "list_decoders", json!({}))).await;
+    client.send(cancel_notification(6)).await;
+    client.ping(8).await;
+    gate.open();
+    let listed = client.recv().await;
+    assert_eq!(listed["id"], 7, "the cancelled load must not be answered: {listed}");
+    assert_eq!(
+        payload(&listed)["script_js"],
+        json!([]),
+        "a script whose test run was cancelled must not be registered"
+    );
+
+    // With nothing cancelled, both do their work.
+    client.send(tool_call(9, "load_script_decoder", load)).await;
+    let loaded = payload(&client.recv().await);
+    assert_eq!(loaded["loaded"]["id"], "gated_hla", "{loaded}");
+    assert!(loaded["result"]["total_frames"].as_u64().unwrap() > 6, "{loaded}");
+    assert_eq!(loaded["result"]["truncated"], false, "{loaded}");
+
+    client.send(tool_call(10, "export_decoded", export)).await;
+    let exported = payload(&client.recv().await);
+    assert!(exported.get("truncated").is_none(), "{exported}");
+    let rows = std::fs::read_to_string(&csv).unwrap().lines().count() as u64 - 1;
+    assert_eq!(exported["exported_frames"].as_u64(), Some(rows), "{exported}");
+    assert!(rows > 6);
+
+    let rest = client.finish().await;
+    assert!(rest.is_empty(), "unexpected extra messages: {rest:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_decode_cancelled_part_way_reports_how_far_it_got_and_is_not_cached() {
+    let mut engine = SessionEngine::with_defaults();
+    call_ok(&mut engine, "capture", demo_uart_capture()).await;
+    let query = DecodeQuery {
+        decoder_id: "uart".into(),
+        channels: BTreeMap::from([("rx".to_string(), 0)]),
+        options: BTreeMap::from([("baud".to_string(), json!(115200))]),
+        limit: 10_000,
+        ..DecodeQuery::default()
+    };
+
+    // Set the cancel flag from the progress callback, once a few frames are out.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let control = DecodeRunControl {
+        cancel: Some(cancel),
+        max_frames: None,
+        progress: Some(Box::new(move |progress: DecodeProgress| {
+            if progress.frames_emitted >= 3 {
+                flag.store(true, Ordering::SeqCst);
+            }
+        })),
+    };
+    let partial = engine.prepare_decode(&query).unwrap().run(control).unwrap();
+    assert!(partial.truncated);
+    let truncation = partial.truncation.clone().expect("truncation details");
+    assert_eq!(truncation.reason, TRUNCATION_CANCELLED);
+    assert!(truncation.is_cancelled());
+    assert_eq!(truncation.max_frames, None);
+    assert_eq!(truncation.decoded_frames, partial.total_frames);
+    assert!(truncation.decoded_frames >= 3, "{truncation:?}");
+    assert!(truncation.decoded_until_sample < truncation.range_end_sample, "{truncation:?}");
+    assert_eq!(truncation.range_end_sample, 200_000);
+    assert!(truncation.message.contains("cancelled"), "{truncation:?}");
+    assert_eq!(engine.decode_cache_stats().entries, 0, "a cancelled decode is not cached");
+
+    // The uninterrupted decode has more frames, and starts with the same ones.
+    let complete = engine.run_decoder_advanced(&query).unwrap();
+    assert!(!complete.truncated);
+    assert!(complete.truncation.is_none());
+    assert!(complete.total_frames > partial.total_frames);
+    assert_eq!(complete.frames[..partial.frames.len()], partial.frames[..]);
+    assert_eq!(engine.decode_cache_stats().entries, 1);
+}
+
+#[tokio::test]
+async fn the_frame_cap_truncates_a_decode_and_every_result_format_says_so() {
+    let dir = scratch_dir("frame_cap");
+    let mut engine = SessionEngine::with_defaults();
+    call_ok(&mut engine, "capture", demo_uart_capture()).await;
+    let args = uart_decode_args("uart");
+
+    for format in ["full", "compact", "summary"] {
+        let capped = call_ok(
+            &mut engine,
+            "run_decoder",
+            with(args.clone(), json!({ "max_frames": 5, "format": format })),
+        )
+        .await;
+        assert_eq!(capped["truncated"], true, "{format}: {capped}");
+        let truncation = &capped["truncation"];
+        assert_eq!(truncation["reason"], TRUNCATION_FRAME_LIMIT, "{format}: {capped}");
+        assert_eq!(truncation["max_frames"], 5, "{format}: {capped}");
+        assert_eq!(truncation["decoded_frames"], 5, "{format}: {capped}");
+        assert_eq!(truncation["range_end_sample"], 200_000, "{format}: {capped}");
+        assert!(
+            truncation["decoded_until_sample"].as_u64().unwrap() < 200_000,
+            "{format}: {capped}"
+        );
+        let message = truncation["message"].as_str().unwrap();
+        assert!(message.contains("frame cap of 5 frames"), "{message}");
+        assert_eq!(capped["total_frames"], 5, "{format}: {capped}");
+    }
+    // One decoder run served the three formats.
+    let stats = engine.decode_cache_stats();
+    assert_eq!((stats.misses, stats.hits), (1, 2));
+
+    // The capped result does not answer a request without that cap...
+    let complete = call_ok(&mut engine, "run_decoder", args.clone()).await;
+    assert_eq!(complete["truncated"], false, "{complete}");
+    assert!(complete.get("truncation").is_none(), "{complete}");
+    let total = complete["total_frames"].as_u64().unwrap();
+    assert!(total > 5, "{complete}");
+    assert_eq!(engine.decode_cache_stats().misses, 2);
+
+    // ...the complete result answers any cap it fits in, without another run...
+    let fits = call_ok(
+        &mut engine,
+        "run_decoder",
+        with(args.clone(), json!({ "max_frames": total })),
+    )
+    .await;
+    assert_eq!(fits, complete);
+    assert_eq!(engine.decode_cache_stats().misses, 2);
+
+    // ...and a cap it does not fit in is honoured again.
+    let capped = call_ok(
+        &mut engine,
+        "run_decoder",
+        with(args.clone(), json!({ "max_frames": total - 1 })),
+    )
+    .await;
+    assert_eq!(capped["truncated"], true, "{capped}");
+    assert_eq!(capped["total_frames"].as_u64(), Some(total - 1), "{capped}");
+
+    // A capped export writes what was decoded and says that it is not everything.
+    let csv = dir.join("capped.csv");
+    let exported = call_ok(
+        &mut engine,
+        "export_decoded",
+        with(
+            args.clone(),
+            json!({ "path": csv.to_string_lossy(), "format": "csv", "max_frames": 4 }),
+        ),
+    )
+    .await;
+    assert_eq!(exported["truncated"], true, "{exported}");
+    assert_eq!(exported["truncation"]["reason"], TRUNCATION_FRAME_LIMIT, "{exported}");
+    assert_eq!(exported["exported_frames"], 4, "{exported}");
+    assert_eq!(std::fs::read_to_string(&csv).unwrap().lines().count(), 1 + 4);
+
+    // Caps outside the allowed range are refused rather than silently changed.
+    for bad in [json!(0), json!(5_000_001u64)] {
+        let err = call_err(
+            &mut engine,
+            "run_decoder",
+            with(args.clone(), json!({ "max_frames": bad })),
+        )
+        .await;
+        assert!(err.contains("max_frames"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn list_decoders_reports_the_frame_types_each_decoder_declares() {
+    let mut engine = SessionEngine::with_defaults();
+    let listed = call_ok(&mut engine, "list_decoders", json!({})).await;
+    let registry = bus_badger_decoders::default_registry();
+    let native = listed["native_rust"].as_array().unwrap();
+    assert_eq!(native.len(), registry.list().len());
+
+    let mut by_id = BTreeMap::new();
+    for decoder in native {
+        let id = decoder["id"].as_str().expect("decoder id");
+        let listed_types: Vec<&str> = decoder["emitted_frame_types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t.as_str().unwrap())
+            .collect();
+        // The list is the decoder's own declaration, which the decoders' tests check
+        // against what the decoder emits (`crates/decoders/tests/frame_types.rs`).
+        assert_eq!(listed_types, registry.frame_types(id).unwrap(), "{id}");
+        assert!(!listed_types.is_empty(), "{id}");
+        assert_eq!(bus_badger_mcp::session::emitted_frame_types_for_native(id), listed_types);
+        by_id.insert(id.to_string(), listed_types);
+    }
+
+    // The entries the old hand-written table did not have.
+    for (id, frame_type) in [
+        ("uart", "break"),
+        ("spi", "incomplete_word"),
+        ("i2c", "incomplete_byte"),
+        ("can", "can_fd"),
+        ("can", "can_fd_frame"),
+        ("can", "error_frame"),
+        ("can", "overload_frame"),
+        ("i2s", "left"),
+        ("swd", "transaction"),
+    ] {
+        assert!(by_id[id].contains(&frame_type), "{id} should list {frame_type}: {:?}", by_id[id]);
+    }
+    assert!(by_id.values().all(|types| types.contains(&"unknown_option")));
+    assert!(bus_badger_mcp::session::emitted_frame_types_for_native("no_such_decoder").is_empty());
 }
