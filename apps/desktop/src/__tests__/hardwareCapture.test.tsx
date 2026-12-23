@@ -36,7 +36,7 @@ const HARDWARE = {
 
 interface PendingCapture {
   request: Record<string, any>;
-  succeed: (sampleCount: number) => void;
+  succeed: (sampleCount: number, extra?: Record<string, unknown>) => void;
   fail: (message: string) => void;
 }
 
@@ -53,7 +53,7 @@ function installManualCapture(): { pending: PendingCapture[] } {
         const request = args.request as Record<string, any>;
         pending.push({
           request,
-          succeed: (sampleCount) =>
+          succeed: (sampleCount, extra = {}) =>
             resolve({
               session_id: request.session_id,
               sample_rate: request.sample_rate,
@@ -62,6 +62,7 @@ function installManualCapture(): { pending: PendingCapture[] } {
               stop_reason: null,
               memory_bytes: sampleCount * 2,
               channels: fakeChannels(request.enabled_channels.length, 40),
+              ...extra,
             }),
           fail: (message) => reject(new Error(message)),
         });
@@ -161,6 +162,29 @@ describe("hardware capture", () => {
     expect(next.sampleCount).toBe(8_000);
     expect(next.markers).toEqual([]);
     expect(next.viewport).toEqual({ startSample: 0, endSample: 8_000 });
+  });
+
+  it("says when a USB fault cut the capture short, shows the driver's warning, and keeps the data", async () => {
+    const { pending } = installManualCapture();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "New Live Hardware Capture" }));
+    await screen.findByRole("tab", { name: /DSLogic Plus/ });
+
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () =>
+      pending[0].succeed(5_000, {
+        stop_reason: "device_disconnected",
+        warnings: ["DSLogic Bulk IN data transfer failed after 5000 samples: device gone"],
+      })
+    );
+    const toast = await screen.findByText(/Device disconnected mid-capture — kept 5,000 Sa/);
+    expect(toast.textContent).toContain("Warning: DSLogic Bulk IN data transfer failed");
+    expect(toast.textContent).not.toMatch(/^Captured/);
+
+    // The partial capture is what the tab now holds.
+    const saved = await saveAndReadSession(1);
+    expect(saved.sampleCount).toBe(5_000);
   });
 
   it("ignores live progress that belongs to another tab's session", async () => {

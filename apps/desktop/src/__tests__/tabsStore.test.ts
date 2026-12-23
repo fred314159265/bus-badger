@@ -249,6 +249,24 @@ describe("failed hardware capture keeps the previous capture (regression)", () =
     expect(next.channels[1].groupId).toBe("grp-1");
     expect(next.groups).toEqual(grouped.groups);
   });
+
+  it("a new capture forgets the file the tab came from, so Save cannot overwrite it unasked", () => {
+    const fromFile: CaptureTab = { ...previous, kind: "file", filePath: "/caps/bench.sr", dirty: false };
+    const cap: CaptureSummaryResult = {
+      sessionId: fromFile.id,
+      sampleRate: 1_000_000,
+      sampleCount: 500,
+      triggerSample: null,
+      memoryBytes: 64,
+      channels: [],
+    };
+    const next = applyHardwareCaptureResult(fromFile, cap, hw, fromFile.analyzers);
+    expect(next.filePath).toBeUndefined();
+    expect(next.kind).toBe("live");
+    expect(next.dirty).toBe(true);
+    // A failed capture, by contrast, leaves the tab pointing at its file.
+    expect(restoreAfterFailedCapture(fromFile, fromFile).filePath).toBe("/caps/bench.sr");
+  });
 });
 
 describe("channel groups are real, editable state", () => {

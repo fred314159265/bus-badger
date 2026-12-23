@@ -159,6 +159,37 @@ async function openEditSaveClose(): Promise<{ sessionId: string; saved: any }> {
 }
 
 describe("opening a saved capture", () => {
+  it("shows what the loader could not take from the file", async () => {
+    installSrFile("");
+    fakeBackend.on("load_sr_file", (args) => ({
+      session_id: args.sessionId,
+      sample_rate: 1_000_000,
+      sample_count: 40_000,
+      trigger_sample: null,
+      memory_bytes: 80_000,
+      session_json: null,
+      warnings: [
+        "file does not state its sample rate; assuming 1 MHz",
+        "2 analog channels were not loaded",
+      ],
+      channels: [0, 1].map((index) => ({
+        index,
+        name: `D${index}`,
+        initial_level: 0,
+        final_level: 0,
+        edge_count: 4,
+        stuck_level: null,
+      })),
+    }));
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /Open \.sr Capture/ }));
+    await screen.findByRole("tab", { name: /bench\.sr/ });
+    const toast = await screen.findByText(/Opened bench\.sr/);
+    expect(toast.textContent).toContain(
+      "Warning: file does not state its sample rate; assuming 1 MHz · 2 analog channels were not loaded"
+    );
+  });
+
   it("runs each HLA on the parent chain stored in the session", async () => {
     installSrFile(JSON.stringify(SAVED_SESSION));
     render(<App />);

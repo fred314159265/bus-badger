@@ -602,6 +602,11 @@ pub struct CaptureSessionInfo {
     pub disk_bytes: u64,
     pub compression_ratio: f32,
     pub session_json: Option<String>,
+    /// Non-fatal problems the user should see: what a loaded file was missing (assumed
+    /// sample rate, skipped analog channels, ...) or what the driver reported about a
+    /// capture (capped pre-trigger, the USB error that cut a capture short, ...).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -760,6 +765,11 @@ fn summarize_capture(
         disk_bytes: storage.disk_bytes,
         compression_ratio: storage.compression_ratio,
         session_json,
+        warnings: store
+            .load_warnings()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
     }
 }
 
@@ -1029,13 +1039,20 @@ async fn run_capture_core(
             return Err(msg);
         }
     };
+    // What the driver had to say about this capture (capped pre-trigger, the USB error that
+    // cut it short, ...). Must be drained before the device handle is released.
+    let driver_warnings = dev.take_capture_warnings();
+    for warning in &driver_warnings {
+        append_desktop_log("WARN", "backend:run_capture", warning);
+    }
     drop(dev);
     drop(_hw_guard);
     let sid_for_summary = session_id.clone();
     let finalized = tokio::task::spawn_blocking(move || {
         let mut store = store;
         store.build_pyramids();
-        let info = summarize_capture(sid_for_summary, &store, None);
+        let mut info = summarize_capture(sid_for_summary, &store, None);
+        info.warnings.extend(driver_warnings);
         (store, info)
     })
     .await;

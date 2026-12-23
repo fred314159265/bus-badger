@@ -783,6 +783,10 @@ export function applyHardwareCaptureResult(
     ...latest,
     hardware,
     kind: "live",
+    // New data is not the content of the file this tab was opened from or last saved to.
+    // Forgetting the path makes the next Save ask where to write instead of silently
+    // replacing that earlier capture.
+    filePath: undefined,
     dirty: true,
     dataRevision: nextDataRevision(latest),
     recordedSampleRate: cap.sampleRate,

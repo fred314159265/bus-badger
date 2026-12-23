@@ -336,7 +336,7 @@ export async function hydrateLoadedSrFromSummary(
   title: string,
   filePath: string | undefined,
   cap: CaptureSummaryResult & { sessionJson?: string | null }
-): Promise<{ tab: CaptureTab; restoredSession: boolean }> {
+): Promise<{ tab: CaptureTab; restoredSession: boolean; warnings: string[] }> {
   const saved = parseSessionJson(cap.sessionJson, { captureFilePath: filePath });
   const savedChannels = new Map((saved?.channels ?? []).map((c) => [c.index, c]));
 
@@ -422,6 +422,7 @@ export async function hydrateLoadedSrFromSummary(
 
   return {
     restoredSession: saved !== null,
+    warnings: cap.warnings ?? [],
     tab: {
       id,
       title,
@@ -470,7 +471,7 @@ export async function hydrateLoadedSrFromSummary(
 export async function hydrateLoadedSrTab(
   id: string,
   path: string
-): Promise<{ tab: CaptureTab; restoredSession: boolean }> {
+): Promise<{ tab: CaptureTab; restoredSession: boolean; warnings: string[] }> {
   const cap = await loadSrFile(id, path);
   return hydrateLoadedSrFromSummary(id, pathBasename(path), path, cap);
 }
@@ -480,7 +481,7 @@ export async function hydrateLoadedSrBytes(
   fileName: string,
   bytes: Uint8Array,
   onProgress?: (ev: SrLoadProgressEvent) => void
-): Promise<{ tab: CaptureTab; restoredSession: boolean }> {
+): Promise<{ tab: CaptureTab; restoredSession: boolean; warnings: string[] }> {
   const cap = await loadSrBytes(id, bytes, onProgress);
   return hydrateLoadedSrFromSummary(id, fileName, undefined, cap);
 }

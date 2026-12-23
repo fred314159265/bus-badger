@@ -39,6 +39,8 @@ export interface CaptureSummaryResult {
   sampleCount: number;
   triggerSample: number | null;
   stopReason?: string | null;
+  /** Non-fatal problems to show the user (file-load or driver warnings). */
+  warnings?: string[];
   memoryBytes: number;
   diskBytes?: number;
   compressionRatio?: number;
@@ -138,6 +140,8 @@ export interface BackendDeviceInfo {
       hardware_triggers: boolean;
       max_stages: number;
       supports_pre_trigger_ratio: boolean;
+      /** The driver evaluates the trigger on the host while streaming (e.g. fx2lafw). */
+      software_triggers?: boolean;
     };
   };
 }
@@ -221,6 +225,7 @@ export async function runBackendCapture(params: {
       memory_bytes: number;
       disk_bytes?: number;
       compression_ratio?: number;
+      warnings?: string[];
       channels: {
         index: number;
         name: string;
@@ -252,6 +257,7 @@ export async function runBackendCapture(params: {
       sampleCount: info.sample_count,
       triggerSample: info.trigger_sample ?? null,
       stopReason: info.stop_reason ?? null,
+      warnings: info.warnings ?? [],
       memoryBytes: info.memory_bytes,
       diskBytes: info.disk_bytes ?? 0,
       compressionRatio: info.compression_ratio ?? 1.0,
@@ -310,6 +316,7 @@ export async function loadSrFile(
     memory_bytes: number;
     disk_bytes?: number;
     compression_ratio?: number;
+    warnings?: string[];
     session_json: string | null;
     channels: {
       index: number;
@@ -328,6 +335,7 @@ export async function loadSrFile(
     memoryBytes: info.memory_bytes,
     diskBytes: info.disk_bytes ?? 0,
     compressionRatio: info.compression_ratio ?? 1.0,
+    warnings: info.warnings ?? [],
     sessionJson: info.session_json,
     channels: info.channels.map((c) => ({
       index: c.index,
@@ -394,6 +402,7 @@ export async function loadSrBytes(
       memory_bytes: number;
       disk_bytes?: number;
       compression_ratio?: number;
+      warnings?: string[];
       session_json: string | null;
       channels: {
         index: number;
@@ -412,6 +421,7 @@ export async function loadSrBytes(
       memoryBytes: info.memory_bytes,
       diskBytes: info.disk_bytes ?? 0,
       compressionRatio: info.compression_ratio ?? 1.0,
+      warnings: info.warnings ?? [],
       sessionJson: info.session_json,
       channels: info.channels.map((c) => ({
         index: c.index,

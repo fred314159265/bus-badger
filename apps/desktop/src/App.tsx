@@ -153,6 +153,12 @@ import { getSyntheticCapture } from "./backend/browserFallback";
 import { serializeSessionJson } from "./utils/sessionFile";
 import { buildSrArchiveBytes } from "./utils/srWriter";
 import { getMaxTriggerStages, toBackendTriggerSpec } from "./utils/triggerSpec";
+import {
+  appendWarnings,
+  captureToastMessage,
+  isCaptureFault,
+  toastDurationMs,
+} from "./utils/captureMessages";
 import type { PaletteActions } from "./utils/commandPalette";
 import {
   cycleTabId,
@@ -357,17 +363,23 @@ export function App() {
     stop: () => {},
   });
 
-  const notify = useCallback((msg: string, opts?: { reportTelemetry?: boolean }) => {
-    setToast(msg);
-    if (
-      opts?.reportTelemetry !== false &&
-      /failed|error|timed out|overflow|invalid|unknown/i.test(msg)
-    ) {
-      logFrontendEvent("ui.toast", msg, "ERROR");
-    }
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
-  }, []);
+  const notify = useCallback(
+    (msg: string, opts?: { reportTelemetry?: boolean; durationMs?: number }) => {
+      setToast(msg);
+      if (
+        opts?.reportTelemetry !== false &&
+        /failed|error|timed out|overflow|invalid|unknown/i.test(msg)
+      ) {
+        logFrontendEvent("ui.toast", msg, "ERROR");
+      }
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = window.setTimeout(
+        () => setToast(null),
+        opts?.durationMs ?? 2600
+      );
+    },
+    []
+  );
 
   // Sync theme attribute to <html> BEFORE child canvas useEffects read CSS custom properties
   useLayoutEffect(() => {
@@ -869,12 +881,18 @@ export function App() {
         percent: 2,
       });
       try {
-        const { tab, restoredSession } = await hydrateLoadedSrTab(id, path);
+        const { tab, restoredSession, warnings } = await hydrateLoadedSrTab(id, path);
         openTab(tab);
+        // File problems (assumed sample rate, skipped analog channels, ...) describe the
+        // user's own file, so they are shown but never forwarded as app errors.
         notify(
-          restoredSession
-            ? `Opened ${tab.title} (restored bus-badger-session.json)`
-            : `Opened ${tab.title} (${tab.recordedSampleCount.toLocaleString()} samples, ${tab.channels.length} ch)`
+          appendWarnings(
+            restoredSession
+              ? `Opened ${tab.title} (restored bus-badger-session.json)`
+              : `Opened ${tab.title} (${tab.recordedSampleCount.toLocaleString()} samples, ${tab.channels.length} ch)`,
+            warnings
+          ),
+          { reportTelemetry: false, durationMs: toastDurationMs(null, warnings) }
         );
         scheduleBackgroundGlitchScan(tab);
       } catch (err) {
@@ -900,7 +918,7 @@ export function App() {
       });
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
-        const { tab, restoredSession } = await hydrateLoadedSrBytes(id, file.name, bytes, (ev) => {
+        const { tab, restoredSession, warnings } = await hydrateLoadedSrBytes(id, file.name, bytes, (ev) => {
           setLoadingSr((prev) =>
             prev && prev.sessionId === id
               ? {
@@ -914,10 +932,16 @@ export function App() {
           );
         });
         openTab(tab);
+        // File problems (assumed sample rate, skipped analog channels, ...) describe the
+        // user's own file, so they are shown but never forwarded as app errors.
         notify(
-          restoredSession
-            ? `Opened ${tab.title} (restored bus-badger-session.json)`
-            : `Opened ${tab.title} (${tab.recordedSampleCount.toLocaleString()} samples, ${tab.channels.length} ch)`
+          appendWarnings(
+            restoredSession
+              ? `Opened ${tab.title} (restored bus-badger-session.json)`
+              : `Opened ${tab.title} (${tab.recordedSampleCount.toLocaleString()} samples, ${tab.channels.length} ch)`,
+            warnings
+          ),
+          { reportTelemetry: false, durationMs: toastDurationMs(null, warnings) }
         );
         scheduleBackgroundGlitchScan(tab);
       } catch (err) {
@@ -1720,16 +1744,14 @@ export function App() {
             shouldRepeat = repeatActiveRef.current;
             const totalEdges = nextTab.channels.reduce((acc, c) => acc + c.edgeCount, 0);
             const summaryMsg = `${cap.sampleCount.toLocaleString()} Sa @ ${(cap.sampleRate / 1e6).toFixed(2)} MHz on ${hw.deviceName} (${totalEdges.toLocaleString()} edges)`;
-            if (cap.stopReason === "disk_limit") {
-              notify(`Disk spool limit reached — saved ${summaryMsg}`);
-            } else if (cap.stopReason === "memory_limit") {
-              notify(`Host RAM limit reached — saved ${summaryMsg}`);
-            } else if (cap.stopReason === "user_stopped") {
-              notify(`Stopped — kept ${summaryMsg}`);
-            } else if (cap.stopReason === "hardware_limit") {
-              notify(`Hardware sample counter limit reached — saved ${summaryMsg}`);
-            } else {
-              notify(`Captured ${summaryMsg}`);
+            notify(
+              appendWarnings(captureToastMessage(cap.stopReason, summaryMsg), cap.warnings),
+              { durationMs: toastDurationMs(cap.stopReason, cap.warnings) }
+            );
+            // A capture cut short by a USB or device fault must not silently re-arm.
+            if (isCaptureFault(cap.stopReason)) {
+              shouldRepeat = false;
+              repeatActiveRef.current = false;
             }
           }
         } catch (err) {

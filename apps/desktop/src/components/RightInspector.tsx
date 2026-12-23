@@ -873,6 +873,7 @@ export function RightInspector({
                             {dev.capabilities.voltage_threshold && <span>VTH</span>}
                             {dev.capabilities.supports_rle && <span>RLE</span>}
                             {dev.capabilities.triggers.hardware_triggers && <span>HW Trig</span>}
+                            {dev.capabilities.triggers.software_triggers && <span>SW Trig</span>}
                           </div>
                         </button>
                       );
