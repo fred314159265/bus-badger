@@ -1990,6 +1990,8 @@ struct StageStops {
     stopped: Option<bus_badger_decoders::DecodeSummary>,
     /// The most frames any native decoder produced.
     native_frames: usize,
+    /// A script stage was not run because the cancel flag was already set.
+    script_skipped: bool,
 }
 
 impl DecodeStage {
@@ -2039,6 +2041,7 @@ impl DecodeStage {
                         .is_some_and(|flag| flag.load(Ordering::Relaxed))
                 };
                 if cancelled(control) {
+                    stops.script_skipped = true;
                     return Ok((Vec::new(), logs));
                 }
                 let out = script.run(store, channels, options, &upstream_frames)?;
@@ -2077,12 +2080,7 @@ impl DecodeJob {
             None => {
                 let mut stops = StageStops::default();
                 let (frames, logs) = self.stage.run(&self.store, &mut control, &mut stops)?;
-                let flag_set = control
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|flag| flag.load(Ordering::Relaxed));
-                let has_script = matches!(self.stage, DecodeStage::Script { .. });
-                let truncation = truncation_of(&stops, &control, flag_set && has_script, &self.store);
+                let truncation = truncation_of(&stops, &control, &self.store);
                 let decode = FullDecode {
                     frames: Arc::new(frames),
                     logs: Arc::new(logs),
@@ -2103,14 +2101,16 @@ impl DecodeJob {
     }
 }
 
-/// Describe why a run stopped early. `script_skipped` is set when the cancel flag was found
-/// set around a script stage, which then did not run (or whose result nobody wants).
+/// Describe why a run stopped early: a native decoder stopped before the end of its
+/// range, or a script stage was skipped because the run had been cancelled. (A script that
+/// was already running when the cancel flag was set runs to its end; that result is
+/// complete.)
 fn truncation_of(
     stops: &StageStops,
     control: &DecodeRunControl,
-    script_skipped: bool,
     store: &CaptureStore,
 ) -> Option<DecodeTruncation> {
+    let script_skipped = stops.script_skipped;
     let (reason, decoded_frames, decoded_until_sample, range_end_sample) = match &stops.stopped {
         Some(summary) => {
             let reason = match summary.stop_reason {
@@ -2268,8 +2268,13 @@ impl ExportJob {
     /// was cancelled. A decode cut short by `control.max_frames` is still exported, and the
     /// returned summary says so (`truncated`, `truncation`).
     pub fn run(self, control: DecodeRunControl) -> Result<Option<Value>> {
+        let cancel = control.cancel.clone();
         let res = self.decode.run(control)?;
-        if res.truncation.as_ref().is_some_and(DecodeTruncation::is_cancelled) {
+        // Also when the decode itself got to its end (from the cache, or in a script
+        // that could not be stopped): a cancelled export writes nothing.
+        let cancelled = res.truncation.as_ref().is_some_and(DecodeTruncation::is_cancelled)
+            || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+        if cancelled {
             return Ok(None);
         }
         let format = self.format.as_str();

@@ -1476,3 +1476,45 @@ async fn list_decoders_reports_the_frame_types_each_decoder_declares() {
     assert!(by_id.values().all(|types| types.contains(&"unknown_option")));
     assert!(bus_badger_mcp::session::emitted_frame_types_for_native("no_such_decoder").is_empty());
 }
+
+#[tokio::test]
+async fn an_export_cancelled_after_its_decode_finished_still_writes_nothing() {
+    let dir = scratch_dir("late_cancel");
+    let csv = dir.join("frames.csv");
+    let mut engine = SessionEngine::with_defaults();
+    call_ok(&mut engine, "capture", demo_uart_capture()).await;
+    let query = DecodeQuery {
+        decoder_id: "uart".into(),
+        channels: BTreeMap::from([("rx".to_string(), 0)]),
+        options: BTreeMap::from([("baud".to_string(), json!(115200))]),
+        limit: usize::MAX,
+        ..DecodeQuery::default()
+    };
+    // The decode is in the cache, so the export below has a complete result at once...
+    let complete = engine.run_decoder_advanced(&query).unwrap();
+    assert!(!complete.truncated);
+
+    // ...but it was cancelled, so it must not write the file.
+    let cancelled = DecodeRunControl {
+        cancel: Some(Arc::new(AtomicBool::new(true))),
+        ..DecodeRunControl::default()
+    };
+    let outcome = engine
+        .prepare_export(&query, &csv, "csv", false)
+        .unwrap()
+        .run(cancelled)
+        .unwrap();
+    assert!(outcome.is_none());
+    assert!(!csv.exists());
+
+    // Not cancelled, the same export goes through.
+    let written = engine
+        .prepare_export(&query, &csv, "csv", false)
+        .unwrap()
+        .run(DecodeRunControl::default())
+        .unwrap()
+        .expect("export summary");
+    assert_eq!(written["exported_frames"], complete.total_frames);
+    assert!(csv.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

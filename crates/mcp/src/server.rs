@@ -897,9 +897,12 @@ where
     }
 }
 
-/// `None` for a decode the client cancelled.
-fn unless_cancelled(res: DecodeRunResult) -> Option<DecodeRunResult> {
-    let cancelled = res.truncation.as_ref().is_some_and(DecodeTruncation::is_cancelled);
+/// `None` for a decode the client cancelled: one that stopped because of it, and also one
+/// that still got to its end (a cached result, a script that could not be stopped), since
+/// a cancelled request gets no response either way.
+fn unless_cancelled(res: DecodeRunResult, cancel: &AtomicBool) -> Option<DecodeRunResult> {
+    let cancelled = res.truncation.as_ref().is_some_and(DecodeTruncation::is_cancelled)
+        || cancel.load(Ordering::Relaxed);
     (!cancelled).then_some(res)
 }
 
@@ -913,7 +916,7 @@ async fn decode_tool(
     cancel: Arc<AtomicBool>,
 ) -> Result<Option<Value>, String> {
     let control = DecodeRunControl {
-        cancel: Some(cancel),
+        cancel: Some(Arc::clone(&cancel)),
         max_frames: Some(decode_frame_cap(args_obj)?),
         progress: None,
     };
@@ -924,8 +927,8 @@ async fn decode_tool(
             let job = engine
                 .prepare_decode(&query)
                 .map_err(|e| e.to_mcp_error_string())?;
-            let Some(res) = unless_cancelled(run_blocking_job(move || job.run(control)).await?)
-            else {
+            let res = run_blocking_job(move || job.run(control)).await?;
+            let Some(res) = unless_cancelled(res, &cancel) else {
                 return Ok(None);
             };
             format_decode_result(&res, format).map(Some)
@@ -975,7 +978,8 @@ async fn decode_tool(
                     let job = engine
                         .prepare_script_test_run(&compiled, query)
                         .map_err(|e| e.to_mcp_error_string())?;
-                    match unless_cancelled(run_blocking_job(move || job.run(control)).await?) {
+                    let res = run_blocking_job(move || job.run(control)).await?;
+                    match unless_cancelled(res, &cancel) {
                         Some(res) => Some(format_decode_result(&res, format)?),
                         None => return Ok(None),
                     }
