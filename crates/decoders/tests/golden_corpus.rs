@@ -325,8 +325,8 @@ fn normalise_i2c_actual(_golden: &Golden, frames: &[DecodedFrame]) -> Vec<Event>
 /// Both tools put the frame start on the first dominant sample of SOF: exact match. The end
 /// is "one bit-time remainder after the sample point of the 7th EOF bit", and the two tools
 /// re-synchronise their bit clocks differently along the way (sigrok re-anchors on every
-/// falling edge, we re-anchor on every edge near an expected bit boundary) and use different
-/// default sample points (70 % vs. 75 %). A quarter of a bit time covers that.
+/// falling edge, we re-anchor on falling edges near an expected bit boundary) and use
+/// different default sample points (70 % vs. 75 %). A quarter of a bit time covers that.
 fn can_end_tolerance(golden: &Golden, sample_rate: u64) -> u64 {
     let bitrate = golden.options["bitrate"].as_u64().expect("bitrate option");
     (sample_rate / bitrate / 4).max(1)
@@ -392,6 +392,186 @@ fn normalise_can_actual(frames: &[DecodedFrame], end_tolerance: u64) -> Vec<Even
             other => Event::new(format!("{other} ({})", f.label)).at("start", f.start_sample, 0),
         })
         .collect()
+}
+
+/// CRC-15 of a CAN frame for the test side, written as polynomial long division so that it
+/// shares no code (and no algorithm shape) with the decoder under test or with the oracle:
+/// append 15 zero bits and XOR the generator x^15+x^14+x^10+x^8+x^7+x^4+x^3+1 in wherever a
+/// leading 1 remains.
+fn reference_crc15(message_bits: &[u8]) -> u16 {
+    const GENERATOR: [u8; 16] = [1, 1, 0, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1];
+    let mut work = message_bits.to_vec();
+    work.extend([0u8; 15]);
+    for i in 0..message_bits.len() {
+        if work[i] == 1 {
+            for (j, g) in GENERATOR.iter().enumerate() {
+                work[i + j] ^= g;
+            }
+        }
+    }
+    work[message_bits.len()..]
+        .iter()
+        .fold(0u16, |crc, &bit| (crc << 1) | u16::from(bit))
+}
+
+/// The CRC a CAN 2.0 frame with these contents must carry.
+fn can_frame_crc(id: u64, ext: bool, rtr: bool, dlc: u64, data: &[u64]) -> u16 {
+    let field = |value: u64, width: u32| (0..width).rev().map(move |i| ((value >> i) & 1) as u8);
+    let mut bits = vec![0u8]; // SOF
+    if ext {
+        bits.extend(field(id >> 18, 11));
+        bits.extend([1, 1]); // SRR, IDE
+        bits.extend(field(id, 18));
+    } else {
+        bits.extend(field(id, 11));
+    }
+    // Standard: RTR, IDE, r0. Extended: RTR, r1, r0.
+    bits.extend([u8::from(rtr), 0, 0]);
+    bits.extend(field(dlc, 4));
+    for byte in data {
+        bits.extend(field(*byte, 8));
+    }
+    reference_crc15(&bits)
+}
+
+/// What an undersampled CAN capture was checked against, for the test that pins the numbers.
+#[derive(Debug, PartialEq)]
+struct UndersampledCanSummary {
+    oracle_frames: usize,
+    oracle_crc_valid: usize,
+    ours_valid: usize,
+    ours_valid_not_in_oracle: usize,
+}
+
+/// Comparison for a CAN capture in which the oracle itself is not reliable.
+///
+/// `nmea2000_fuel_flow_gps_snippet.sr` is 250 kbit/s sampled at 500 kHz: two samples per
+/// bit, on a real bus with slow recessive edges. A good part of the frames cannot be
+/// recovered from those samples by any decoder, and libsigrokdecode's CAN decoder checks
+/// neither the CRC nor bit stuffing, so it reports every one of them as a normal frame with
+/// whatever bits it sampled. Comparing the full sequence would test agreement on garbage.
+///
+/// The frame's own CRC-15 is the arbiter instead (computed here by `reference_crc15`,
+/// independent of both decoders):
+///  * every oracle frame whose contents match its CRC is a correctly received frame and we
+///    must report the same contents at the same position;
+///  * every frame we report as valid must carry a correct CRC;
+///  * frames where the oracle's contents fail the CRC are not compared.
+fn check_can_undersampled_case(name: &str) -> Result<UndersampledCanSummary, String> {
+    let golden = load_golden(name);
+    let capture = load_capture(&golden.capture);
+    let frames = run_decoder(&golden);
+    let end_tolerance = can_end_tolerance(&golden, capture.sample_rate());
+    let mut problems = Vec::new();
+
+    let mut oracle_crc_valid = Vec::new();
+    for ev in &golden.events {
+        assert_eq!(kind(ev), "frame");
+        let (id, ext, rtr) = (
+            u(ev, "id"),
+            ev["ext"].as_bool().expect("ext"),
+            ev["rtr"].as_bool().expect("rtr"),
+        );
+        let data = value_list(&ev["data"]);
+        let (Some(dlc), Some(crc)) = (ev["dlc"].as_u64(), ev["crc"].as_u64()) else {
+            continue; // the oracle lost the frame before the CRC field
+        };
+        if u64::from(can_frame_crc(id, ext, rtr, dlc, &data)) != crc {
+            continue;
+        }
+        let start = u(ev, "s");
+        oracle_crc_valid.push(start);
+
+        let expected = can_frame_facts(id, ext, rtr, dlc, &data, crc, ev["ack"].as_bool().expect("ack"));
+        // The oracle flags a dominant CRC or ACK delimiter with a warning; for us that is a
+        // form error (same contents, different frame type).
+        let oracle_form_warning = ev["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|t| t.as_str().is_some_and(|t| t.contains("delimiter"))));
+        let expected_type = if oracle_form_warning { "form_error" } else { "can_frame" };
+
+        let Some(ours) = frames.iter().find(|f| f.start_sample == start) else {
+            problems.push(format!("@{start}: oracle has CRC-valid {expected}; we have no frame there"));
+            continue;
+        };
+        let actual = match ours.frame_type.as_str() {
+            "can_frame" | "crc_error" | "form_error" => can_frame_facts(
+                field_u64(ours, "id"),
+                field_bool(ours, "extended"),
+                field_bool(ours, "rtr"),
+                field_u64(ours, "dlc"),
+                &value_list(&ours.fields["data"]),
+                field_u64(ours, "crc"),
+                field_bool(ours, "ack"),
+            ),
+            other => format!("{other} ({})", ours.label),
+        };
+        if actual != expected || ours.frame_type != expected_type {
+            problems.push(format!(
+                "@{start}: oracle has CRC-valid {expected_type} {expected}
+      we have {} {actual}",
+                ours.frame_type
+            ));
+        } else if ours.end_sample.abs_diff(u(ev, "e")) > end_tolerance {
+            problems.push(format!(
+                "@{start}: frame end {} vs oracle {} (tolerance {end_tolerance})",
+                ours.end_sample,
+                u(ev, "e")
+            ));
+        }
+    }
+
+    let mut ours_valid = 0;
+    let mut ours_valid_not_in_oracle = 0;
+    for f in &frames {
+        let computed_crc = || {
+            can_frame_crc(
+                field_u64(f, "id"),
+                field_bool(f, "extended"),
+                field_bool(f, "rtr"),
+                field_u64(f, "dlc"),
+                &value_list(&f.fields["data"]),
+            )
+        };
+        match f.frame_type.as_str() {
+            "can_frame" | "form_error" => {
+                let computed = computed_crc();
+                if u64::from(computed) != field_u64(f, "crc") {
+                    problems.push(format!(
+                        "@{}: we report '{}' as CRC-valid, but its contents have CRC 0x{computed:04X}",
+                        f.start_sample, f.label
+                    ));
+                }
+                if f.frame_type == "can_frame" {
+                    ours_valid += 1;
+                    if !oracle_crc_valid.contains(&f.start_sample) {
+                        ours_valid_not_in_oracle += 1;
+                    }
+                }
+            }
+            "crc_error" => {
+                if u64::from(computed_crc()) == field_u64(f, "crc") {
+                    problems.push(format!(
+                        "@{}: we report '{}' as a CRC error, but its CRC is correct",
+                        f.start_sample, f.label
+                    ));
+                }
+            }
+            "stuff_error" | "error_frame" | "overload_frame" => {}
+            other => problems.push(format!("@{}: unexpected frame type '{other}'", f.start_sample)),
+        }
+    }
+
+    if problems.is_empty() {
+        Ok(UndersampledCanSummary {
+            oracle_frames: golden.events.len(),
+            oracle_crc_valid: oracle_crc_valid.len(),
+            ours_valid,
+            ours_valid_not_in_oracle,
+        })
+    } else {
+        Err(format!("{name}: {} problems:\n    {}", problems.len(), problems.join("\n    ")))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -622,6 +802,9 @@ fn check_case(name: &str) -> Result<(), String> {
     if golden.decoder == "onewire" {
         return check_onewire_case(name).map(|_| ());
     }
+    if CAN_UNDERSAMPLED_CASES.contains(&name) {
+        return check_can_undersampled_case(name).map(|_| ());
+    }
     let capture = load_capture(&golden.capture);
     let mut frames = run_decoder(&golden);
     if let Some(limit) = golden.compare_until {
@@ -677,18 +860,6 @@ const KNOWN_DEFECTS: &[(&str, &str)] = &[
     (
         "uart_trekstor_ebr30_a_break_and_garbage",
         "break condition is reported as a 0x00 framing error instead of a break",
-    ),
-    (
-        "can_nmea2000_250k_undersampled",
-        "bit sampling point is rounded up into the next bit at 2 samples per bit",
-    ),
-    (
-        "can_fd_std_without_brs_8",
-        "CAN FD frames are decoded as garbage CAN 2.0 frames / stuff errors",
-    ),
-    (
-        "can_fd_ext_brs_8",
-        "CAN FD frames are decoded as garbage CAN 2.0 frames / stuff errors",
     ),
 ];
 
@@ -748,6 +919,9 @@ const CAN_CASES: &[&str] = &[
     "can_fd_ext_brs_8",
 ];
 
+/// CAN cases compared by `check_can_undersampled_case` instead of event by event.
+const CAN_UNDERSAMPLED_CASES: &[&str] = &["can_nmea2000_250k_undersampled"];
+
 const ONEWIRE_CASES: &[&str] = &[
     "onewire_owfs_ds18b20",
     "onewire_owfs_owdir",
@@ -778,6 +952,29 @@ fn can_matches_libsigrokdecode_on_real_captures() {
 #[test]
 fn onewire_matches_libsigrokdecode_on_real_captures() {
     check_cases(ONEWIRE_CASES);
+}
+
+/// Pins how much of the undersampled NMEA 2000 capture is actually verified, so that the
+/// comparison in `check_can_undersampled_case` cannot quietly become vacuous.
+#[test]
+fn can_undersampled_capture_recovers_every_frame_the_oracle_received_intact() {
+    let summary = check_can_undersampled_case("can_nmea2000_250k_undersampled")
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        summary,
+        UndersampledCanSummary {
+            // Of the 125 frames the oracle reports, only 73 have contents that match their
+            // own CRC. All 73 are matched by `check_can_undersampled_case`.
+            oracle_frames: 125,
+            oracle_crc_valid: 73,
+            // We recover 74 intact frames: 71 of those 73 (the other two have a dominant CRC
+            // delimiter and are form errors for us, a warning for the oracle), plus three
+            // that the oracle sampled wrongly. Those three are not oracle-verified; they are
+            // vouched for by their CRC only.
+            ours_valid: 74,
+            ours_valid_not_in_oracle: 3,
+        }
+    );
 }
 
 /// The parts of the 1-Wire captures the oracle cannot vouch for, checked another way.

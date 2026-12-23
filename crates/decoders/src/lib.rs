@@ -579,6 +579,26 @@ mod tests {
         inject_stuff_error: bool,
     }
 
+    /// CRC-15 of a CAN 2.0 frame, written as textbook polynomial long division so that it
+    /// shares nothing with `can::can_crc15_step`: append 15 zero bits to the message and
+    /// subtract (XOR) the generator x^15 + x^14 + x^10 + x^8 + x^7 + x^4 + x^3 + 1 wherever a
+    /// leading 1 remains. What is left in the appended 15 bits is the CRC.
+    fn reference_crc15(message_bits: &[u8]) -> u16 {
+        const GENERATOR: [u8; 16] = [1, 1, 0, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1];
+        let mut work: Vec<u8> = message_bits.to_vec();
+        work.extend([0u8; 15]);
+        for i in 0..message_bits.len() {
+            if work[i] == 1 {
+                for (j, g) in GENERATOR.iter().enumerate() {
+                    work[i + j] ^= g;
+                }
+            }
+        }
+        work[message_bits.len()..]
+            .iter()
+            .fold(0u16, |crc, &bit| (crc << 1) | u16::from(bit))
+    }
+
     fn build_can_wire_bits(spec: &CanFrameSpec<'_>) -> Vec<u8> {
         let mut raw_stuffed_region = Vec::new();
         // SOF = 0
@@ -616,11 +636,8 @@ mod tests {
             }
         }
 
-        // Compute ISO 11898-1 CRC-15 over SOF..data
-        let mut crc = 0u16;
-        for &b in &raw_stuffed_region {
-            crc = can::can_crc15_step(crc, b);
-        }
+        // ISO 11898-1 CRC-15 over SOF..data, computed without the decoder's own CRC code.
+        let mut crc = reference_crc15(&raw_stuffed_region);
         if spec.corrupt_crc {
             crc ^= 0x0001;
         }
@@ -909,6 +926,388 @@ mod tests {
             ),
             Err(DecoderError::InvalidOption(_, _))
         ));
+    }
+
+    /// Destuffed bits SOF..data of a CAN 2.0 data frame (what the CRC is computed over).
+    fn can_crc_input_bits(id: u32, extended: bool, dlc: u8, data: &[u8]) -> Vec<u8> {
+        let mut bits = vec![0u8];
+        if extended {
+            bits.extend((0..11).rev().map(|i| ((id >> (18 + i)) & 1) as u8));
+            bits.extend([1, 1]); // SRR, IDE
+            bits.extend((0..18).rev().map(|i| ((id >> i) & 1) as u8));
+            bits.extend([0, 0, 0]); // RTR, r1, r0
+        } else {
+            bits.extend((0..11).rev().map(|i| ((id >> i) & 1) as u8));
+            bits.extend([0, 0, 0]); // RTR, IDE, r0
+        }
+        bits.extend((0..4).rev().map(|i| (dlc >> i) & 1));
+        for byte in data {
+            bits.extend((0..8).rev().map(|i| (byte >> i) & 1));
+        }
+        bits
+    }
+
+    /// Known answers for CRC-15/CAN that come from outside this code base, checked against
+    /// the decoder's CRC and against the test generator's reference CRC.
+    #[test]
+    fn can_crc15_matches_known_answers() {
+        let decoder_crc = |bits: &[u8]| bits.iter().fold(0u16, |crc, &b| can::can_crc15_step(crc, b));
+
+        // The "check" value of CRC-15/CAN in the catalogue of parametrised CRC algorithms
+        // (poly 0x4599, init 0, no reflection, no final XOR): the ASCII string "123456789".
+        let check_bits: Vec<u8> = b"123456789"
+            .iter()
+            .flat_map(|byte| (0..8).rev().map(move |i| (byte >> i) & 1))
+            .collect();
+        assert_eq!(decoder_crc(&check_bits), 0x059E);
+        assert_eq!(reference_crc15(&check_bits), 0x059E);
+
+        // CRC fields transmitted by a real MCP2515 controller, read off the wire in the
+        // sigrok-dumps captures mcp2515dm-bm-125kbits_msg_222_5bytes.sr and
+        // ..._extmsg_11223344_7bytes.sr (see tests/fixtures/README.md).
+        let std_frame = can_crc_input_bits(0x222, false, 5, &[0x00, 0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(decoder_crc(&std_frame), 0x66DA);
+        assert_eq!(reference_crc15(&std_frame), 0x66DA);
+
+        let ext_frame = can_crc_input_bits(
+            0x1122_3344,
+            true,
+            7,
+            &[0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+        );
+        assert_eq!(decoder_crc(&ext_frame), 0x0D30);
+        assert_eq!(reference_crc15(&ext_frame), 0x0D30);
+    }
+
+    /// Render raw wire bits (1 = recessive) with a fixed number of samples per bit.
+    fn can_capture_from_bits(sample_rate: u64, samples_per_bit: u64, bits: &[u8]) -> CaptureStore {
+        let runs: Vec<(u8, u64)> = bits.iter().map(|&b| (b, samples_per_bit)).collect();
+        can_capture_from_runs(sample_rate, &runs)
+    }
+
+    /// Render `(level, length in samples)` runs, followed by a recessive tail.
+    fn can_capture_from_runs(sample_rate: u64, runs: &[(u8, u64)]) -> CaptureStore {
+        let total: u64 = runs.iter().map(|(_, n)| n).sum::<u64>() + 64;
+        let mut store = CaptureStore::with_default_channels(sample_rate, 1).unwrap();
+        store.fill_range(0, 0, total, true).unwrap();
+        let mut pos = 0;
+        for &(level, len) in runs {
+            store.fill_range(0, pos, pos + len, level != 0).unwrap();
+            pos += len;
+        }
+        store
+    }
+
+    fn plain_can_frame(id: u32, data: &[u8]) -> CanFrameSpec<'_> {
+        CanFrameSpec {
+            id,
+            extended: false,
+            rtr: false,
+            dlc: data.len() as u8,
+            data,
+            ack: true,
+            corrupt_crc: false,
+            inject_stuff_error: false,
+        }
+    }
+
+    fn decode_can(store: &CaptureStore, bitrate: u64) -> Vec<bus_badger_core::DecodedFrame> {
+        default_registry()
+            .decode(
+                "can",
+                store,
+                &DecodeRequest::new()
+                    .with_channel("rx", 0)
+                    .with_option("bitrate", json!(bitrate)),
+            )
+            .unwrap()
+    }
+
+    /// Apply CAN bit stuffing to a destuffed bit sequence.
+    fn can_stuff(bits: &[u8]) -> Vec<u8> {
+        let mut wire = Vec::new();
+        let (mut run_bit, mut run_len) = (2u8, 0u8);
+        for &b in bits {
+            wire.push(b);
+            if b == run_bit {
+                run_len += 1;
+            } else {
+                run_bit = b;
+                run_len = 1;
+            }
+            if run_len == 5 {
+                run_bit ^= 1;
+                run_len = 1;
+                wire.push(run_bit);
+            }
+        }
+        wire
+    }
+
+    /// The arbitration and control field of a CAN FD frame, plus enough of a body to look
+    /// like one on the wire. The body is not a valid FD frame (no stuff count, CRC-17 or
+    /// fixed stuff bits): the decoder must give up at the FDF bit and not look at it.
+    fn can_fd_wire_bits(id: u32, extended: bool) -> Vec<u8> {
+        let mut bits = vec![0u8]; // SOF
+        if extended {
+            bits.extend((0..11).rev().map(|i| ((id >> (18 + i)) & 1) as u8));
+            bits.extend([1, 1]); // SRR, IDE
+            bits.extend((0..18).rev().map(|i| ((id >> i) & 1) as u8));
+            bits.push(0); // RRS
+        } else {
+            bits.extend((0..11).rev().map(|i| ((id >> i) & 1) as u8));
+            bits.extend([0, 0]); // RRS, IDE
+        }
+        bits.extend([1, 0, 0, 0]); // FDF (recessive), res, BRS, ESI
+        bits.extend([1, 0, 0, 1]); // DLC 9 = 12 data bytes
+        for byte in [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC] {
+            bits.extend((0..8).rev().map(|i| (byte >> i) & 1));
+        }
+        bits.extend([1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 1, 0]); // "CRC"
+        let mut wire = can_stuff(&bits);
+        wire.extend([1, 0, 1]); // CRC delimiter, ACK, ACK delimiter
+        wire.extend([1u8; 10]); // EOF + intermission
+        wire
+    }
+
+    #[test]
+    fn can_fd_frames_are_reported_as_unsupported_and_decoding_resumes() {
+        let follow_up = plain_can_frame(0x321, &[0xDE, 0xAD]);
+        for (id, extended) in [(0x555u32, false), (0x1ABC_DEF0, true)] {
+            let mut bits = vec![1u8; 16];
+            bits.extend(can_fd_wire_bits(id, extended));
+            bits.extend([1u8; 4]);
+            bits.extend(build_can_wire_bits(&follow_up));
+            let store = can_capture_from_bits(10_000_000, 20, &bits);
+            let decoded = decode_can(&store, 500_000);
+
+            let types: Vec<&str> = decoded.iter().map(|f| f.frame_type.as_str()).collect();
+            assert_eq!(types, ["can_fd", "can_frame"], "id {id:#X}: {decoded:#?}");
+
+            let fd = &decoded[0];
+            assert_eq!(fd.severity, FrameSeverity::Warning);
+            assert!(
+                fd.label.contains("CAN FD frame") && fd.label.contains("not supported by this decoder"),
+                "{}",
+                fd.label
+            );
+            assert_eq!(fd.fields["id"], json!(id));
+            assert_eq!(fd.fields["extended"], json!(extended));
+            assert_eq!(fd.fields["fd"], json!(true));
+            assert_eq!(fd.start_sample, 16 * 20, "starts at SOF");
+            // Ends with the frame: after EOF, before the next frame's SOF.
+            let fd_bits = can_fd_wire_bits(id, extended).len() as u64;
+            let frame_end = (16 + fd_bits - 3) * 20;
+            assert!(
+                fd.end_sample.abs_diff(frame_end) <= 20,
+                "end {} vs end of EOF {frame_end}",
+                fd.end_sample
+            );
+            assert!(fd.end_sample <= decoded[1].start_sample);
+
+            assert_eq!(decoded[1].severity, FrameSeverity::Normal);
+            assert_eq!(decoded[1].fields["id"], json!(0x321));
+            assert_eq!(decoded[1].fields["data"], json!([0xDE, 0xAD]));
+        }
+    }
+
+    #[test]
+    fn can_capture_or_window_starting_inside_a_frame_reports_no_false_error() {
+        let first = plain_can_frame(0x123, &[0x00, 0xFF, 0xA5, 0x5A, 0x12, 0x34, 0x56, 0x78]);
+        let second = plain_can_frame(0x456, &[0xC0, 0xFF, 0xEE]);
+        let first_bits = build_can_wire_bits(&first);
+        let second_bits = build_can_wire_bits(&second);
+
+        // Cut the first frame at every bit position: whatever is left of it must never show
+        // up as a frame or as an error, and the next frame must always be decoded.
+        for cut in 1..first_bits.len() - 10 {
+            let mut bits = first_bits[cut..].to_vec();
+            bits.extend(&second_bits);
+            let store = can_capture_from_bits(10_000_000, 20, &bits);
+            let decoded = decode_can(&store, 500_000);
+            assert_eq!(decoded.len(), 1, "cut at bit {cut}: {decoded:#?}");
+            assert_eq!(decoded[0].frame_type, "can_frame", "cut at bit {cut}");
+            assert_eq!(decoded[0].fields["id"], json!(0x456), "cut at bit {cut}");
+            assert_eq!(decoded[0].severity, FrameSeverity::Normal);
+        }
+
+        // The same through a decode window (`start_sample`) on a complete capture.
+        let mut bits = vec![1u8; 16];
+        bits.extend(&first_bits);
+        bits.extend(&second_bits);
+        let store = can_capture_from_bits(10_000_000, 20, &bits);
+        for cut in 1..first_bits.len() - 10 {
+            let mut request = DecodeRequest::new()
+                .with_channel("rx", 0)
+                .with_option("bitrate", json!(500_000));
+            request.start_sample = Some((16 + cut as u64) * 20 + 7);
+            let decoded = default_registry().decode("can", &store, &request).unwrap();
+            assert_eq!(decoded.len(), 1, "window from bit {cut}: {decoded:#?}");
+            assert_eq!(decoded[0].fields["id"], json!(0x456), "window from bit {cut}");
+        }
+    }
+
+    #[test]
+    fn can_frame_right_at_the_start_of_a_capture_is_still_decoded() {
+        // Less than seven recessive bit times before SOF: the bus was not seen idle, but a
+        // frame that passes every check is accepted anyway.
+        let frame = plain_can_frame(0x2A5, &[0x01, 0x02, 0x03]);
+        for idle_bits in 0..7 {
+            let mut bits = vec![1u8; idle_bits];
+            bits.extend(build_can_wire_bits(&frame));
+            let store = can_capture_from_bits(10_000_000, 20, &bits);
+            let decoded = decode_can(&store, 500_000);
+            if idle_bits == 0 {
+                // The capture starts dominant: SOF's falling edge is not in the capture, so
+                // there is nothing to find. No frame, and no error either.
+                assert!(decoded.is_empty(), "{decoded:#?}");
+                continue;
+            }
+            assert_eq!(decoded.len(), 1, "{idle_bits} idle bits: {decoded:#?}");
+            assert_eq!(decoded[0].frame_type, "can_frame");
+            assert_eq!(decoded[0].fields["id"], json!(0x2A5));
+            assert_eq!(decoded[0].fields["data"], json!([0x01, 0x02, 0x03]));
+        }
+    }
+
+    #[test]
+    fn can_error_frame_is_reported_as_an_error_frame() {
+        let good = plain_can_frame(0x321, &[0x42]);
+        // A frame that is destroyed by an active error flag in its data field: six dominant
+        // bits (lengthened to up to twelve when other nodes react with flags of their own),
+        // then the eight recessive bits of the error delimiter and three of intermission.
+        for flag_bits in [6usize, 7, 9, 12] {
+            let victim = build_can_wire_bits(&plain_can_frame(0x155, &[0xAA, 0x55, 0xAA]));
+            let mut bits = vec![1u8; 16];
+            bits.extend(&victim[..30]);
+            assert_eq!(victim[29], 1, "flag must start after a recessive bit in this test");
+            bits.extend(vec![0u8; flag_bits]);
+            bits.extend([1u8; 8 + 3]);
+            bits.extend(build_can_wire_bits(&good));
+            let store = can_capture_from_bits(10_000_000, 20, &bits);
+            let decoded = decode_can(&store, 500_000);
+
+            let types: Vec<&str> = decoded.iter().map(|f| f.frame_type.as_str()).collect();
+            assert_eq!(types, ["error_frame", "can_frame"], "{flag_bits}-bit flag: {decoded:#?}");
+            let err = &decoded[0];
+            assert_eq!(err.severity, FrameSeverity::Error);
+            assert_eq!(err.label, "CAN ERROR FRAME");
+            assert_eq!(err.start_sample, 16 * 20, "starts at the SOF of the destroyed frame");
+            assert_eq!(err.fields["flag_start_sample"], json!((16 + 30) * 20));
+            assert_eq!(err.fields["flag_bits"], json!(flag_bits));
+            // Ends with the error delimiter.
+            assert_eq!(err.end_sample, (16 + 30 + flag_bits as u64 + 8) * 20);
+            assert_eq!(decoded[1].fields["id"], json!(0x321));
+        }
+    }
+
+    #[test]
+    fn can_overload_frame_is_reported_as_an_overload_frame() {
+        let first = build_can_wire_bits(&plain_can_frame(0x100, &[0x01]));
+        let second = build_can_wire_bits(&plain_can_frame(0x200, &[0x02]));
+        // `build_can_wire_bits` ends with 7 EOF bits and 3 intermission bits. An overload
+        // flag starts at the first or second bit of the intermission.
+        for intermission_bits_before_flag in [0usize, 1] {
+            let mut bits = vec![1u8; 16];
+            bits.extend(&first[..first.len() - 3 + intermission_bits_before_flag]);
+            let flag_start = bits.len() as u64 * 20;
+            bits.extend([0u8; 6]);
+            bits.extend([1u8; 8 + 3]);
+            bits.extend(&second);
+            let store = can_capture_from_bits(10_000_000, 20, &bits);
+            let decoded = decode_can(&store, 500_000);
+
+            let types: Vec<&str> = decoded.iter().map(|f| f.frame_type.as_str()).collect();
+            assert_eq!(
+                types,
+                ["can_frame", "overload_frame", "can_frame"],
+                "flag after {intermission_bits_before_flag} intermission bits: {decoded:#?}"
+            );
+            assert_eq!(decoded[0].severity, FrameSeverity::Normal, "the frame before is intact");
+            let overload = &decoded[1];
+            assert_eq!(overload.severity, FrameSeverity::Warning);
+            assert_eq!(overload.label, "CAN OVERLOAD FRAME");
+            assert_eq!(overload.start_sample, flag_start);
+            assert_eq!(overload.end_sample, flag_start + (6 + 8) * 20);
+            assert_eq!(decoded[2].fields["id"], json!(0x200));
+        }
+
+        // Six dominant bits that begin a frame after a normal, complete intermission are an
+        // error frame (a stuff error at the start of a frame), not an overload frame.
+        let mut bits = vec![1u8; 16];
+        bits.extend(&first);
+        bits.extend([0u8; 6]);
+        bits.extend([1u8; 8 + 3]);
+        bits.extend(&second);
+        let store = can_capture_from_bits(10_000_000, 20, &bits);
+        let types: Vec<String> = decode_can(&store, 500_000)
+            .into_iter()
+            .map(|f| f.frame_type)
+            .collect();
+        assert_eq!(types, ["can_frame", "error_frame", "can_frame"]);
+    }
+
+    #[test]
+    fn can_decodes_at_two_samples_per_bit() {
+        // 250 kbit/s captured at 500 kHz. The 75 % sample point of a bit that starts at
+        // sample n is at n + 1.5, which is inside sample n + 1 (not n + 2, the next bit).
+        let frames = [
+            plain_can_frame(0x123, &[0x00, 0xFF, 0xA5, 0x5A]),
+            plain_can_frame(0x7F0, &[0x0F, 0xF0, 0x00, 0x00, 0xFF]),
+        ];
+        let mut bits = vec![1u8; 16];
+        for frame in &frames {
+            bits.extend(build_can_wire_bits(frame));
+            bits.extend([1u8; 12]);
+        }
+        let store = can_capture_from_bits(500_000, 2, &bits);
+        let decoded = decode_can(&store, 250_000);
+        assert_eq!(decoded.len(), 2, "{decoded:#?}");
+        for (frame, spec) in decoded.iter().zip(&frames) {
+            assert_eq!(frame.frame_type, "can_frame");
+            assert_eq!(frame.severity, FrameSeverity::Normal);
+            assert_eq!(frame.fields["id"], json!(spec.id));
+            assert_eq!(frame.fields["data"], json!(spec.data));
+        }
+    }
+
+    #[test]
+    fn can_recovers_a_stuff_bit_captured_as_a_single_sample() {
+        // Seen in a real NMEA 2000 capture at two samples per bit: a recessive stuff bit
+        // between two dominant runs is only one sample wide (slow rising edge), and the
+        // following bits arrive one sample early. The sample point never sees the stuff bit,
+        // but the edges show it. This must decode, not be reported as a stuff error.
+        let spec = plain_can_frame(0x123, &[0x00, 0x00, 0x00, 0x7F]);
+        let wire = build_can_wire_bits(&spec);
+        // Find a recessive stuff bit: a 1 between two runs of five 0s.
+        let stuff_idx = (5..wire.len() - 5)
+            .find(|&i| {
+                wire[i] == 1
+                    && wire[i - 5..i].iter().all(|&b| b == 0)
+                    && wire[i + 1..i + 6].iter().all(|&b| b == 0)
+            })
+            .expect("frame has a recessive stuff bit between dominant runs");
+
+        let mut runs: Vec<(u8, u64)> = vec![(1, 32)];
+        for (i, &bit) in wire.iter().enumerate() {
+            runs.push((bit, if i == stuff_idx { 1 } else { 2 }));
+        }
+        let store = can_capture_from_runs(500_000, &runs);
+        let decoded = decode_can(&store, 250_000);
+        assert_eq!(decoded.len(), 1, "{decoded:#?}");
+        assert_eq!(decoded[0].frame_type, "can_frame", "{}", decoded[0].label);
+        assert_eq!(decoded[0].severity, FrameSeverity::Normal);
+        assert_eq!(decoded[0].fields["id"], json!(0x123));
+        assert_eq!(decoded[0].fields["data"], json!([0x00, 0x00, 0x00, 0x7F]));
+
+        // A real stuff error (no opposite-level pulse at all) is still an error.
+        let mut runs: Vec<(u8, u64)> = vec![(1, 32)];
+        for (i, &bit) in wire.iter().enumerate() {
+            runs.push((if i == stuff_idx { 0 } else { bit }, 2));
+        }
+        let store = can_capture_from_runs(500_000, &runs);
+        let decoded = decode_can(&store, 250_000);
+        assert_eq!(decoded[0].frame_type, "stuff_error", "{decoded:#?}");
     }
 
     // -------------------------------------------------------------------------
