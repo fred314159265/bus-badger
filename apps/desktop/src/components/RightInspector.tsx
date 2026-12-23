@@ -42,6 +42,7 @@ import {
   getNativeDecoderSchema,
 } from "../utils/decoderConfig";
 import { resolveSignalColorForTheme } from "../utils/themeColors";
+import { descendantsOf, eligibleParents, rootAnalyzers } from "../state/analyzerChain";
 
 interface RightInspectorProps {
   tab: CaptureTab;
@@ -69,7 +70,15 @@ interface RightInspectorProps {
   ) => void;
   onAddAnalyzer: (kind: "uart" | "spi" | "i2c" | "can" | "onewire" | "js_hla" | "js_protocol") => void;
   onDeleteAnalyzer: (id: string) => void;
+  /** Re-stack a JS HLA on another decoder (`undefined` = no input decoder). */
+  onSetAnalyzerParent: (id: string, parentId: string | undefined) => void;
   onEditJsAnalyzer: (id: string) => void;
+  /** Stage limit of the selected device, `null` while its capabilities are unknown. */
+  maxTriggerStages: number | null;
+  onCreateGroup: () => void;
+  onRenameGroup: (groupId: string, name: string) => void;
+  onDeleteGroup: (groupId: string) => void;
+  onAssignChannelGroup: (channelIndex: number, groupId: string | null) => void;
   onOpenTriggerDrawer: () => void;
   onAddMarkerAtCursorA: () => void;
   onRemoveMarker: (id: string) => void;
@@ -145,7 +154,13 @@ export function RightInspector({
   onUpdateAnalyzerConfig,
   onAddAnalyzer,
   onDeleteAnalyzer,
+  onSetAnalyzerParent,
   onEditJsAnalyzer,
+  maxTriggerStages,
+  onCreateGroup,
+  onRenameGroup,
+  onDeleteGroup,
+  onAssignChannelGroup,
   onOpenTriggerDrawer,
   onAddMarkerAtCursorA,
   onRemoveMarker,
@@ -200,10 +215,38 @@ export function RightInspector({
     (a) => a.diagnostic !== null && a.diagnostic !== undefined
   );
 
-  const rootAnalyzers = useMemo(
-    () => tab.analyzers.filter((a) => !a.parentId),
-    [tab.analyzers]
-  );
+  const stackRoots = useMemo(() => rootAnalyzers(tab.analyzers), [tab.analyzers]);
+
+  // Input-decoder picker for a stacked JS HLA: any decoder that would not create a cycle.
+  const renderInputPicker = (hla: AnalyzerInstance, indent: number) => {
+    const choices = eligibleParents(tab.analyzers, hla.id);
+    const current =
+      hla.parentId !== undefined && choices.some((c) => c.id === hla.parentId)
+        ? hla.parentId
+        : "";
+    return (
+      <label
+        className="analyzer-config-field"
+        style={indent > 0 ? { marginLeft: indent, paddingLeft: 8 } : undefined}
+      >
+        <span className="analyzer-config-label">Input</span>
+        <select
+          className="analyzer-config-select mono"
+          value={current}
+          aria-label={`Input decoder for ${hla.name}`}
+          title="Decoder whose frames this HLA receives"
+          onChange={(e) => onSetAnalyzerParent(hla.id, e.target.value || undefined)}
+        >
+          <option value="">— None —</option>
+          {choices.map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.name}
+            </option>
+          ))}
+        </select>
+      </label>
+    );
+  };
 
   const channelStats = useMemo(() => {
     if (activePanel !== "timing") return [];
@@ -376,7 +419,7 @@ export function RightInspector({
                 </div>
                 </div>
 
-                {rootAnalyzers.length === 0 && (
+                {stackRoots.length === 0 && (
                   <div
                     className="analyzer-item"
                     style={{
@@ -393,8 +436,8 @@ export function RightInspector({
                   </div>
                 )}
 
-                {rootAnalyzers.map((a) => {
-                  const children = tab.analyzers.filter((c) => c.parentId === a.id);
+                {stackRoots.map((a) => {
+                  const children = descendantsOf(tab.analyzers, a.id);
                   const schema = a.kind === "native" ? getNativeDecoderSchema(a.decoderId) : null;
                   const isExpanded = Boolean(expandedConfigs[a.id]);
                   const isDecoding = decodingAnalyzerId === a.id;
@@ -426,7 +469,7 @@ export function RightInspector({
                           <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
                             {isDecoding
                               ? "Decoding…"
-                              : `${a.frames.length.toLocaleString()} frames · ${a.elapsedMs ?? 0.4} ms`}
+                              : `${a.frames.length.toLocaleString()} frames · ${a.elapsedMs ?? 0} ms`}
                           </div>
                           {pinSummary && (
                             <div
@@ -683,9 +726,15 @@ export function RightInspector({
                         </div>
                       )}
 
-                      {/* Nested Child HLAs */}
-                      {children.map((child) => (
-                        <div key={child.id} className="analyzer-child">
+                      {a.kind === "js_hla" && renderInputPicker(a, 0)}
+
+                      {/* Nested Child HLAs (any depth: HLA on native, on a JS decoder, or on another HLA) */}
+                      {children.map(({ analyzer: child, depth }) => (
+                        <div key={child.id} style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                        <div
+                          className="analyzer-child"
+                          style={depth > 1 ? { marginLeft: 12 * depth } : undefined}
+                        >
                           <div style={{ minWidth: 0 }}>
                             <div
                               style={{
@@ -706,7 +755,7 @@ export function RightInspector({
                               {child.diagnostic ? (
                                 <span style={{ color: "var(--status-err)" }}>Script Error</span>
                               ) : (
-                                `${child.frames.length} frames · ${child.elapsedMs ?? 1.2} ms`
+                                `${child.frames.length} frames · ${child.elapsedMs ?? 0} ms`
                               )}
                             </div>
                           </div>
@@ -741,6 +790,8 @@ export function RightInspector({
                               <Trash2 size={11} />
                             </button>
                           </div>
+                        </div>
+                        {child.kind === "js_hla" && renderInputPicker(child, 12 * depth)}
                         </div>
                       ))}
                     </div>
@@ -875,8 +926,127 @@ export function RightInspector({
                     style={{ justifyContent: "center", marginTop: 4 }}
                     onClick={onOpenTriggerDrawer}
                   >
-                    <Zap size={12} /> Open 16-Stage Trigger Matrix
+                    <Zap size={12} />{" "}
+                    {maxTriggerStages !== null && maxTriggerStages > 1
+                      ? `Open ${maxTriggerStages}-Stage Trigger Matrix`
+                      : "Open Trigger Matrix"}
                   </button>
+                </div>
+
+                <div className="analyzer-item">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span style={{ fontWeight: 600, fontSize: 12 }}>
+                      Channel Groups ({tab.groups.length})
+                    </span>
+                    <button
+                      type="button"
+                      className="config-inline-chip"
+                      onClick={onCreateGroup}
+                      title="Create a channel group"
+                    >
+                      <Plus size={10} /> Group
+                    </button>
+                  </div>
+                  {tab.groups.length === 0 ? (
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                      No groups yet. A group bundles related channels under one collapsible
+                      header and is saved with the capture.
+                    </div>
+                  ) : (
+                    <>
+                      {tab.groups.map((g) => {
+                        const memberCount = tab.channels.filter((c) => c.groupId === g.id).length;
+                        return (
+                          <div
+                            key={g.id}
+                            style={{ display: "flex", alignItems: "center", gap: 6 }}
+                          >
+                            <span
+                              aria-hidden="true"
+                              style={{
+                                width: 6,
+                                height: 6,
+                                borderRadius: "50%",
+                                flexShrink: 0,
+                                background: resolveSignalColorForTheme(g.color, theme),
+                              }}
+                            />
+                            <input
+                              type="text"
+                              className="analyzer-config-input mono"
+                              style={{ maxWidth: "none" }}
+                              defaultValue={g.name}
+                              key={`${g.id}-${g.name}`}
+                              aria-label={`Name of channel group ${g.name}`}
+                              maxLength={40}
+                              spellCheck={false}
+                              onBlur={(e) => {
+                                const next = e.target.value.trim();
+                                if (next.length === 0) {
+                                  e.target.value = g.name;
+                                } else if (next !== g.name) {
+                                  onRenameGroup(g.id, next);
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  (e.currentTarget as HTMLInputElement).blur();
+                                } else if (e.key === "Escape") {
+                                  e.currentTarget.value = g.name;
+                                  (e.currentTarget as HTMLInputElement).blur();
+                                }
+                              }}
+                            />
+                            <span
+                              className="mono"
+                              style={{ fontSize: 10, color: "var(--text-muted)", flexShrink: 0 }}
+                            >
+                              {memberCount}ch
+                            </span>
+                            <button
+                              type="button"
+                              className="btn-icon ghost"
+                              style={{ width: 20, height: 20, flexShrink: 0 }}
+                              onClick={() => onDeleteGroup(g.id)}
+                              title={`Delete group ${g.name} (its channels stay, ungrouped)`}
+                              aria-label={`Delete channel group ${g.name}`}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          </div>
+                        );
+                      })}
+
+                      <div className="analyzer-config-header" style={{ marginTop: 2 }}>
+                        <span>Channel assignment</span>
+                      </div>
+                      <div className="analyzer-config-grid">
+                        {tab.channels.map((c) => (
+                          <label key={c.index} className="analyzer-config-field">
+                            <span
+                              className="analyzer-config-label mono"
+                              style={{ overflow: "hidden", textOverflow: "ellipsis", flexShrink: 1, minWidth: 0 }}
+                            >
+                              {c.name === `D${c.index}` ? `D${c.index}` : `D${c.index} · ${c.name}`}
+                            </span>
+                            <select
+                              className="analyzer-config-select mono"
+                              value={c.groupId !== null && tab.groups.some((g) => g.id === c.groupId) ? c.groupId : ""}
+                              aria-label={`Group for channel D${c.index} ${c.name}`}
+                              onChange={(e) => onAssignChannelGroup(c.index, e.target.value || null)}
+                            >
+                              <option value="">— Ungrouped —</option>
+                              {tab.groups.map((g) => (
+                                <option key={g.id} value={g.id}>
+                                  {g.name}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        ))}
+                      </div>
+                    </>
+                  )}
                 </div>
               </>
             )}
@@ -1069,10 +1239,27 @@ export function RightInspector({
                 <div className="analyzer-item">
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <span style={{ fontWeight: 600, fontSize: 12 }}>Agent Activity Log</span>
-                    <button type="button" className="config-inline-chip" onClick={onSimulateMcpCall}>
-                      Test Tool Call
+                    <button
+                      type="button"
+                      className="config-inline-chip"
+                      onClick={onSimulateMcpCall}
+                      disabled={!mcpConnected}
+                      title={
+                        mcpConnected
+                          ? "Write a labelled self-test entry through the real activity log"
+                          : "The MCP activity log is only available in the desktop app"
+                      }
+                    >
+                      Test Log
                     </button>
                   </div>
+                  {mcpLog.length === 0 && (
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                      {mcpConnected
+                        ? "No MCP tool calls recorded yet. Calls made by a connected agent appear here."
+                        : "MCP activity is recorded by the desktop app; nothing is shown in the browser preview."}
+                    </div>
+                  )}
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     {mcpLog.map((entry) => (
                       <div

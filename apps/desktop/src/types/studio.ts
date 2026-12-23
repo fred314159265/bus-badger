@@ -4,7 +4,6 @@ export type TriggerCondition = "X" | "0" | "1" | "R" | "F" | "E";
 
 export interface TriggerStageConfig {
   id: string;
-  logic: "AND" | "OR";
   repeatCount: number;
   conditions: Record<number, TriggerCondition>;
 }
