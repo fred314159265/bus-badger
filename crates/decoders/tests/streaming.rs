@@ -75,6 +75,12 @@ fn demo_cases() -> Vec<Case> {
             ("word_size", json!(4)),
             ("bit_order", json!("lsb")),
         ]),
+        // SWD on lines that are not SWD: whatever happens to look like a request.
+        case("swd_on_spi_clk_and_uart", "swd", &[("swclk", 1), ("swdio", 0)], &[]),
+        case("swd_on_ch5_and_uart_overrun_turnaround_2", "swd", &[("swclk", 5), ("swdio", 0)], &[
+            ("overrun_detection", json!("on")),
+            ("turnaround", json!(2)),
+        ]),
     ]
 }
 
@@ -589,6 +595,8 @@ fn edge_buffer_does_not_grow_with_the_capture() {
         ("onewire", &[("owr", 0)], &[("speed", json!("overdrive"))]),
         // Word select on the chip-select line: slots of 45 and 5 bits.
         ("i2s", &[("sck", 1), ("ws", 3), ("sd", 2)], &[]),
+        // Random data: some of it reads as requests, and everything after as a transaction.
+        ("swd", &[("swclk", 1), ("swdio", 2)], &[]),
     ];
     for (decoder, channels, options) in runs {
         let mut request = DecodeRequest::new();

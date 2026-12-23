@@ -6,6 +6,7 @@ pub mod onewire;
 pub mod registry;
 pub mod spi;
 pub mod stream;
+pub mod swd;
 pub mod uart;
 
 pub use bitclock::{BitClock, BitSampler, SampleRounding, SyncEdges};
@@ -26,6 +27,7 @@ pub fn default_registry() -> DecoderRegistry {
     reg.register(can::CanDecoder);
     reg.register(onewire::OneWireDecoder);
     reg.register(i2s::I2sDecoder);
+    reg.register(swd::SwdDecoder);
     reg
 }
 
@@ -1128,6 +1130,7 @@ mod tests {
         assert!(ids.contains(&"can".to_string()));
         assert!(ids.contains(&"onewire".to_string()));
         assert!(ids.contains(&"i2s".to_string()));
+        assert!(ids.contains(&"swd".to_string()));
 
         let store = CaptureStore::with_default_channels(1_000_000, 1).unwrap();
         assert!(matches!(

@@ -18,6 +18,10 @@ The repository has no `COPYING`/`LICENSE` file; that sentence is the whole licen
 None of the directories the files below come from carries a note saying otherwise (checked at
 the commit above), so they are redistributed here as public-domain material.
 
+The SWD files are renamed: upstream has an `init_write_0xabbabeeb.sr` for each of two debug
+adapters, so the copies here carry the adapter in their name. Their contents are unmodified
+(the SHA-256 is that of the upstream file).
+
 | File | Upstream path | Captured from (per upstream README) | SHA-256 |
 | --- | --- | --- | --- |
 | `uart/hello_world_8n1_115200.sr` | `uart/hello_world/8n1/hello_world_8n1_115200.sr` | Olimex STM32-H103 USART1 TX, ChronoVu LA8 @ 1 MHz | `e72b96efdb30ef33e1a7a2a4e1bd814cd47d5474b67a1d5adb68d4c5ad47ab24` |
@@ -51,6 +55,11 @@ the commit above), so they are redistributed here as public-domain material.
 | `onewire/2xds18b20.sr` | `onewire/ds18b20/2xds18b20.sr` | two DS18B20 on an STM32F103 bit-banged master, Saleae Logic clone @ 1 MHz | `8f9c7fe5e016e157974631f9ee41abdb2d368c99ed67d22da3c90f2639f2a2b4` |
 | `i2s/2ch-32bit-8khz.sr` | `i2s/2ch-32bit-8khz/2ch-32bit-8khz.sr` | I2S master playing a speech recording on one channel (the other disconnected), 32-bit slots at 8 kHz, EE Electronics ESLA201A @ 12 MHz | `f2bbf92c5254a308287111046e99183aaf53361a70bd910f3649e39ea2026f90` |
 | `i2s/2ch-32bit-8khz-no-samplerate.sr` | `i2s/2ch-32bit-8khz/2ch-32bit-8khz-no-samplerate.sr` | the first tenth of the same recording, saved without a sample rate in its metadata | `4c1ac7ef52efa2a69bbf5043d73a1dd98ef42a3b77c7d98667d7ecb27fdae2d9` |
+| `swd/ftdi_init_noreply.sr` | `swd/ftdi_openocd/init_noreply.sr` | OpenOCD 0.9.0-dev with an FTDI adapter (Olimex ARM-USB-TINY-H, "SWD resistor hack") and no target connected: line reset, JTAG-to-SWD, two requests nobody answers; 4 MHz | `2576bcca4b27a99b33a80eb2a41a72e0ae23a8eb05044f107178ee4b0bd9ff02` |
+| `swd/ftdi_init_write_0xabbabeeb.sr` | `swd/ftdi_openocd/init_write_0xabbabeeb.sr` | same adapter, target Nordic nRF51822: connect, then write 0xABBABEEB to RAM | `63598d748560764eda3946ca40a544777f8e29329c547e78b49395cb9703c28f` |
+| `swd/ftdi_init_wait_fault.sr` | `swd/ftdi_openocd/init_wait_fault.sr` | same setup, a flash fill that provokes a WAIT and, with overrun detection on, 51 FAULT responses | `e027202bd5a8c1d51f654c32058fbaff2ba0937ac28eead135174d665773b04f` |
+| `swd/stlink_init_write_0xabbabeeb.sr` | `swd/stlink_openocd/init_write_0xabbabeeb.sr` | OpenOCD 0.9.0-dev with an ST-LINK/V2, target Nordic nRF51822: SWD-to-JTAG and JTAG-to-SWD sequences, connect, RAM write; 8 MHz | `dbbc1a02e5a4b9c6997d7c458c9b6590fee0d3cebb5f4e337fb749e30398b8d7` |
+| `swd/stlink_wait_retry.sr` | `swd/stlink_openocd/wait_retry.sr` | same setup, starts in the middle of a session; 15 WAIT responses without overrun detection, each retried | `d1e33af9dd6558ac27bc116be4362be885e091995d6511bfa12e5e4cfb978c9f` |
 
 ## Demo capture (`demo/demo_mixed_4mhz.sr`)
 
@@ -81,9 +90,11 @@ How the expectations were produced, exactly:
   machine the fixtures were prepared on). Each golden file records the decoder stack and options
   the dump was produced with, and the `sigrok-cli` command line that is equivalent to it, under
   `oracle`.
-* `tools/regen_goldens.py` re-shapes a dump into the format below. It contains no protocol
-  logic and never reads a capture. sigrok-test itself (GPL-3.0-or-later) is not vendored; only
-  decoded facts — values and sample numbers — are stored here.
+* `tools/regen_goldens.py` re-shapes a dump into the format below. It never reads a capture
+  and contains no protocol logic, with one exception that is spelled out below (SWD: two
+  things the oracle reports are kept out of the events). sigrok-test itself
+  (GPL-3.0-or-later) is not vendored; only decoded facts — values and sample numbers — are
+  stored here.
 
 To regenerate: `python3 tools/regen_goldens.py /path/to/sigrok-test` (commit above).
 
@@ -102,6 +113,8 @@ To regenerate: `python3 tools/regen_goldens.py /path/to/sigrok-test` (commit abo
   "compare_until": 94351,     // optional: the dump was truncated to keep the file small
   "oracle_digest": { "events": 16932, "fnv1a64": "…" },
                               // optional, with compare_until: count and digest of the WHOLE dump
+  "oracle_ignored_data_phases": [ ... ],
+                              // SWD only: see the event vocabulary below
   "events": [ ... ]           // the oracle's decoded facts, one per line
 }
 ```
@@ -125,13 +138,29 @@ them):
 | onewire | `oracle_dropped_slots` | from sample `s` until the next reset the oracle discarded time slots, so it provides no bit stream there |
 | i2s | `left`, `right` | one word: `s` falling SCK edge before its first bit, `e` falling SCK edge after its last bit, `v` value |
 | i2s | `warning` | an oracle warning annotation (`text`) over `s`..`e` |
+| swd | `line_reset`, `jtag_to_swd` | `s` first rising SWCLK edge of the sequence, `e` its last (for a line reset: the first clock with SWDIO low) |
+| swd | `request` | `s` rising edge of the start bit, `e` rising edge of the park bit, `dir` (`read` / `write`), `text` (the oracle's name for the register, e.g. `R CTRL/STAT`, `W AP4`) |
+| swd | `ack` | `s`/`e` falling edges of the first and third ACK bit, `ack` (`OK`, `WAIT`, `FAULT`, `NOREPLY`, `ERROR`), `data_phase` (present when the oracle went on to read a data phase after WAIT or FAULT) |
+| swd | `data` | `s`/`e` clock edges of the first and last data bit, `v` |
+| swd | `parity_error` | `s` clock edge of the parity bit, `text` (expected bit, then received bit) |
+| swd | `transaction` | from the oracle's second output (`*.python`): `s` rising edge of the start bit, `e` clock edge of the last bit, `port` (`DP` / `AP`), `dir`, `addr`, `ack`, and `data` when the ACK is OK |
 
 `oracle_digest` lets a long dump be compared in full without storing it. It is used for the
-decoders whose positions are compared exactly (I2S): the golden file stores the first events
+decoders whose positions are compared exactly (I2S, SWD): the golden file stores the first events
 as usual, plus the number of events in the whole dump and the FNV-1a 64-bit digest of all of
 them, each written as one line of canonical JSON (keys sorted, no spaces, `\n`-terminated).
 The test converts our frames into the same event shape and must arrive at the same count and
 digest.
+
+For SWD two things the oracle reports are deliberately not in the events, and the script
+leaves them out (it is the only protocol knowledge in it): the oracle's reading of the data
+phase that follows a WAIT or FAULT response, which it starts one clock early, and the data
+value of a transaction that was not acknowledged with OK, where it repeats the value of the
+transaction before. The first is kept verbatim under `oracle_ignored_data_phases` (request
+start, ACK, and the data and parity annotations as the oracle printed them), and a test
+compares it with what the capture really holds. SWD events from the two oracle outputs are
+merged and ordered by start sample, then by kind in the order of the table above (with
+`transaction` after `request`).
 
 How each event is matched against Bus Badger's frames — including every place where the two
 tools deliberately differ and the position tolerances — is documented in

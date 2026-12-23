@@ -3,7 +3,8 @@
 
 The oracle is libsigrokdecode (the sigrok protocol decoders), NOT Bus Badger. This script only
 re-shapes the oracle's annotation stream into Bus Badger's normalised golden format; it never
-looks at a capture and contains no protocol decoding of its own.
+looks at a capture and contains no protocol decoding of its own. (One exception, for SWD: two
+things the oracle reports are kept out of the events; see `convert_swd`.)
 
 Input is the annotation dump format written by sigrok-test's `runtc` helper, one annotation per
 line:
@@ -23,6 +24,7 @@ Only the Python standard library is needed. sigrok-test is GPL-3.0-or-later and 
 not vendored; only decoded facts (values and sample numbers) end up in the golden files.
 """
 
+import ast
 import json
 import os
 import re
@@ -298,6 +300,108 @@ def convert_i2s(anns, case):
 
 
 # ---------------------------------------------------------------------------------------------
+# SWD
+# ---------------------------------------------------------------------------------------------
+
+PYTHON_LINE_RE = re.compile(r"^(\d+)-(\d+) swd: (\[.*\])$")
+
+# Events that start on the same sample are stored in this order.
+SWD_ORDER = {"line_reset": 0, "jtag_to_swd": 1, "request": 2, "transaction": 3, "ack": 4,
+             "data": 5, "parity_error": 6}
+
+
+def read_swd_python(path):
+    """The decoder's second output (`.python`): one line per transaction and line reset."""
+    out = []
+    with open(path, encoding="utf-8") as fh:
+        for raw in fh:
+            raw = raw.rstrip("\n")
+            if not raw:
+                continue
+            m = PYTHON_LINE_RE.match(raw)
+            if not m:
+                raise SystemExit(f"{path}: cannot parse line: {raw!r}")
+            ptype, pdata = ast.literal_eval(m.group(3))
+            out.append((int(m.group(1)), int(m.group(2)), ptype, pdata))
+    return out
+
+
+def convert_swd(anns, case, packets):
+    """Annotations and transaction packets of the swd decoder, merged into one event list.
+
+    Two things the oracle says are left out of the events, because they are not facts about
+    the capture (tests/golden_corpus.rs explains both and tests the first):
+
+    * Its reading of the data phase that follows a WAIT or FAULT response when overrun
+      detection is on. It reads that phase one clock early. The ACK and the transaction are
+      flagged `data_phase` instead, and what the oracle reported is kept, outside the events,
+      under `oracle_ignored_data_phases`.
+    * The data value of a transaction that was not acknowledged with OK. No data was
+      transferred; the oracle repeats the value of the transaction before.
+    """
+    events = []
+    ignored = []
+    with_ignored_phase = set()
+    request = None
+    ack = None
+    in_ignored_phase = False
+    for ss, es, cls, texts in anns:
+        text = texts[0]
+        if cls == "reset":
+            events.append({"k": "line_reset", "s": ss, "e": es})
+        elif cls == "enable":
+            events.append({"k": "jtag_to_swd", "s": ss, "e": es})
+        elif cls in ("read", "write"):
+            request = {"k": "request", "s": ss, "e": es, "dir": cls, "text": text}
+            events.append(request)
+            in_ignored_phase = False
+        elif cls == "ack":
+            ack = {"k": "ack", "s": ss, "e": es, "ack": text}
+            events.append(ack)
+        elif cls == "data":
+            if ack["ack"] in ("WAIT", "FAULT"):
+                ack["data_phase"] = True
+                with_ignored_phase.add(request["s"])
+                ignored.append({"request_s": request["s"], "ack": ack["ack"],
+                                "s": ss, "e": es, "v": int(text, 16)})
+                in_ignored_phase = True
+            else:
+                events.append({"k": "data", "s": ss, "e": es, "v": int(text, 16)})
+        elif cls == "parity":
+            # "<expected><received>", at the clock edge of the parity bit.
+            if in_ignored_phase:
+                ignored[-1]["parity_s"] = ss
+                ignored[-1]["parity_text"] = text
+            else:
+                events.append({"k": "parity_error", "s": ss, "text": text})
+        else:
+            raise SystemExit(f"unexpected swd annotation class {cls!r}")
+
+    resets = {(e["s"], e["e"]) for e in events if e["k"] == "line_reset"}
+    for ss, es, ptype, pdata in packets:
+        if ptype == "LINE_RESET":
+            # The same line resets as in the annotations.
+            if (ss, es) not in resets:
+                raise SystemExit(f"LINE_RESET packet {ss}-{es} has no reset annotation")
+            continue
+        addr, data, ack_text = pdata
+        port, direction = ptype.split("_")
+        ev = {"k": "transaction", "s": ss, "port": port, "dir": direction.lower(),
+              "addr": addr, "ack": ack_text}
+        if ack_text == "OK":
+            ev["e"] = es
+            ev["data"] = data
+        elif ss in with_ignored_phase:
+            ev["data_phase"] = True
+        else:
+            ev["e"] = es
+        events.append(ev)
+
+    events.sort(key=lambda e: (e["s"], SWD_ORDER[e["k"]]))
+    return events, {"oracle_ignored_data_phases": ignored} if ignored else {}
+
+
+# ---------------------------------------------------------------------------------------------
 # Digest of a whole dump, for cases whose golden file stores only the first events
 # ---------------------------------------------------------------------------------------------
 
@@ -501,6 +605,39 @@ CASES = [
          output="i2s/2ch-32bit-8khz.output", pd="i2s:sck=0:ws=1:sd=2",
          max_events=400, digest=True,
          channels={"sck": 0, "ws": 1, "sd": 2}, options={}),
+    # ---- SWD ----
+    # Upstream has two files of each name (one per debug adapter), so the vendored copies
+    # carry the adapter in their name. sigrok-test runs the decoder with
+    # `initial_pin swclk=0 swdio=0`: a capture that starts with SWCLK high starts with a
+    # rising edge.
+    dict(name="swd_ftdi_init_noreply", proto="swd", capture="swd/ftdi_init_noreply.sr",
+         upstream="swd/ftdi_openocd/init_noreply.sr",
+         output="swd/ftdi_openocd/init_noreply.output", python_output="swd/ftdi_openocd/init_noreply.python",
+         pd="swd:swclk=0:swdio=1", pd_extra="initial_pin swclk=0 swdio=0",
+         channels={"swclk": 0, "swdio": 1}, options={}),
+    dict(name="swd_ftdi_init_write_0xabbabeeb", proto="swd", capture="swd/ftdi_init_write_0xabbabeeb.sr",
+         upstream="swd/ftdi_openocd/init_write_0xabbabeeb.sr",
+         output="swd/ftdi_openocd/init_write_0xabbabeeb.output", python_output="swd/ftdi_openocd/init_write_0xabbabeeb.python",
+         pd="swd:swclk=0:swdio=1", pd_extra="initial_pin swclk=0 swdio=0",
+         channels={"swclk": 0, "swdio": 1}, options={}),
+    dict(name="swd_ftdi_init_wait_fault", proto="swd", capture="swd/ftdi_init_wait_fault.sr",
+         upstream="swd/ftdi_openocd/init_wait_fault.sr",
+         output="swd/ftdi_openocd/init_wait_fault.output", python_output="swd/ftdi_openocd/init_wait_fault.python",
+         pd="swd:swclk=0:swdio=1", pd_extra="initial_pin swclk=0 swdio=0",
+         max_events=300, digest=True,
+         channels={"swclk": 0, "swdio": 1}, options={}),
+    dict(name="swd_stlink_init_write_0xabbabeeb", proto="swd", capture="swd/stlink_init_write_0xabbabeeb.sr",
+         upstream="swd/stlink_openocd/init_write_0xabbabeeb.sr",
+         output="swd/stlink_openocd/init_write_0xabbabeeb.output", python_output="swd/stlink_openocd/init_write_0xabbabeeb.python",
+         pd="swd:swclk=0:swdio=1", pd_extra="initial_pin swclk=0 swdio=0",
+         max_events=300, digest=True,
+         channels={"swclk": 0, "swdio": 1}, options={}),
+    dict(name="swd_stlink_wait_retry", proto="swd", capture="swd/stlink_wait_retry.sr",
+         upstream="swd/stlink_openocd/wait_retry.sr",
+         output="swd/stlink_openocd/wait_retry.output", python_output="swd/stlink_openocd/wait_retry.python",
+         pd="swd:swclk=0:swdio=1", pd_extra="initial_pin swclk=0 swdio=0",
+         max_events=300, digest=True,
+         channels={"swclk": 0, "swdio": 1}, options={}),
 ]
 
 CONVERTERS = {"uart": convert_uart, "spi": convert_spi, "i2c": convert_i2c, "can": convert_can,
@@ -514,9 +651,13 @@ def main():
     os.makedirs(GOLDEN_DIR, exist_ok=True)
     for case in CASES:
         anns = read_annotations(os.path.join(test_root, case["output"]))
+        extra = {}
         if case["proto"] == "onewire":
             net = read_annotations(os.path.join(test_root, case["network_output"]))
             events = convert_onewire(anns, case, net)
+        elif case["proto"] == "swd":
+            packets = read_swd_python(os.path.join(test_root, case["python_output"]))
+            events, extra = convert_swd(anns, case, packets)
         else:
             events = CONVERTERS[case["proto"]](anns, case)
 
@@ -555,8 +696,12 @@ def main():
         if max_events is not None and len(events) > max_events:
             # Keep the golden file small: only the first `max_events` oracle events are stored,
             # and the test only compares our frames that start at or before `compare_until`.
+            # Events that start on the same sample stay together.
+            while max_events < len(events) and events[max_events]["s"] == events[max_events - 1]["s"]:
+                max_events += 1
             events = events[:max_events]
             doc["compare_until"] = events[-1]["s"]
+        doc.update(extra)
         doc["events"] = events
 
         path = os.path.join(GOLDEN_DIR, case["name"] + ".json")

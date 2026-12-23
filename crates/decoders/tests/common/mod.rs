@@ -38,6 +38,10 @@ pub struct Golden {
     /// count and digest of the whole dump (see `tests/fixtures/README.md`).
     #[serde(default)]
     pub oracle_digest: Option<OracleDigest>,
+    /// SWD only: what the oracle reported for the data phases that follow a WAIT or FAULT
+    /// response. They are not part of `events`; see the SWD section of `golden_corpus.rs`.
+    #[serde(default)]
+    pub oracle_ignored_data_phases: Vec<Value>,
     /// The oracle's decoded facts (see `tests/fixtures/README.md` for the vocabulary).
     pub events: Vec<Value>,
 }
