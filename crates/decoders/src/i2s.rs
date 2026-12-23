@@ -11,6 +11,17 @@ pub struct I2sDecoder;
 const MAX_WORD_BITS: u64 = 64;
 
 impl ProtocolDecoder for I2sDecoder {
+    fn frame_types(&self) -> &'static [&'static str] {
+        &[
+            "left",
+            "right",
+            "incomplete_word",
+            "word_length_mismatch",
+            "slot_too_long",
+            "unknown_option",
+        ]
+    }
+
     fn meta(&self) -> DecoderMeta {
         DecoderMeta {
             id: "i2s".into(),

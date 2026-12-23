@@ -71,6 +71,20 @@ fn format_can_id(id: u32, extended: bool) -> String {
 }
 
 impl ProtocolDecoder for CanDecoder {
+    fn frame_types(&self) -> &'static [&'static str] {
+        &[
+            "can_frame",
+            "can_fd_frame",
+            "can_fd",
+            "crc_error",
+            "form_error",
+            "stuff_error",
+            "error_frame",
+            "overload_frame",
+            "unknown_option",
+        ]
+    }
+
     fn meta(&self) -> DecoderMeta {
         DecoderMeta {
             id: "can".into(),

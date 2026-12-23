@@ -265,6 +265,10 @@ fn ten_bit_address_frame(start: u64, end: u64, addr: u16, is_read: bool, ack: bo
 }
 
 impl ProtocolDecoder for I2cDecoder {
+    fn frame_types(&self) -> &'static [&'static str] {
+        &["start", "repeated_start", "address", "data", "stop", "incomplete_byte", "unknown_option"]
+    }
+
     fn meta(&self) -> DecoderMeta {
         DecoderMeta {
             id: "i2c".into(),

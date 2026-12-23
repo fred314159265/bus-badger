@@ -263,6 +263,14 @@ pub trait ProtocolDecoder: Send + Sync {
         let frames = self.decode(capture, request)?;
         stream::replay(frames, capture, request, sink, control)
     }
+
+    /// Every `frame_type` this decoder can put on a frame, the warnings shared by all
+    /// built-in decoders (`unknown_option`) included. Clients use it to offer frame-type
+    /// filters; `tests/frame_types.rs` fails when a built-in decoder emits a type it does
+    /// not list here. The default, for decoders that do not declare their types, is empty.
+    fn frame_types(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 #[derive(Default)]
@@ -283,6 +291,15 @@ impl DecoderRegistry {
 
     pub fn list(&self) -> Vec<DecoderMeta> {
         self.decoders.iter().map(|d| d.meta()).collect()
+    }
+
+    /// The frame types decoder `id` declares (see [`ProtocolDecoder::frame_types`]), or
+    /// `None` when no such decoder is registered.
+    pub fn frame_types(&self, id: &str) -> Option<&'static [&'static str]> {
+        self.decoders
+            .iter()
+            .find(|d| d.meta().id == id)
+            .map(|d| d.frame_types())
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<dyn ProtocolDecoder>> {

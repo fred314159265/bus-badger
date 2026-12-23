@@ -68,6 +68,10 @@ impl TimingThresholds {
 }
 
 impl ProtocolDecoder for OneWireDecoder {
+    fn frame_types(&self) -> &'static [&'static str] {
+        &["reset", "rom_command", "data", "unknown_option"]
+    }
+
     fn meta(&self) -> DecoderMeta {
         DecoderMeta {
             id: "onewire".into(),

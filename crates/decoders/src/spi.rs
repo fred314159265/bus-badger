@@ -8,6 +8,10 @@ use serde_json::json;
 pub struct SpiDecoder;
 
 impl ProtocolDecoder for SpiDecoder {
+    fn frame_types(&self) -> &'static [&'static str] {
+        &["transfer", "transaction", "incomplete_word", "unknown_option"]
+    }
+
     fn meta(&self) -> DecoderMeta {
         DecoderMeta {
             id: "spi".into(),

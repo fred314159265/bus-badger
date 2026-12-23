@@ -71,6 +71,19 @@ pub fn swd_dp_register_name(read: bool, address: u8, dp_bank: u8) -> Option<&'st
 }
 
 impl ProtocolDecoder for SwdDecoder {
+    fn frame_types(&self) -> &'static [&'static str] {
+        &[
+            "line_reset",
+            "jtag_to_swd",
+            "swd_to_jtag",
+            "request",
+            "ack",
+            "data",
+            "transaction",
+            "unknown_option",
+        ]
+    }
+
     fn meta(&self) -> DecoderMeta {
         DecoderMeta {
             id: "swd".into(),
