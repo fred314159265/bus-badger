@@ -73,7 +73,12 @@ Grab pre-built installers and standalone CLI binaries from [**GitHub Releases**]
 - **Windows:** Uses Windows' built-in WinUSB driver. If your device is currently bound to a vendor driver or `libusbK`/`libusb-win32`, use [Zadig](https://zadig.akeo.ie/) once to switch it to **WinUSB**:
   - DSLogic U2Basic / Plus: VID `2A0E`
   - FX2LP / Saleae Logic clones: VID `0925` (`3881`/`3882`), `04B4` (`8613`), `1D50` (`608C`/`608D`), `08A9` (`0009`/`0014`/`0015`)
-- **Linux:** Add a udev rule granting user access (`MODE="0666"`) for your analyzer's USB Vendor ID (e.g. `2a0e` for DSLogic or `0925` / `04b4` / `1d50` for FX2LP) and reload udev.
+- **Linux:** Install the bundled udev rules once so your user can open the analyzer, then unplug and replug it. The rules use `TAG+="uaccess"` (access for the logged-in user, not world-writable) and are also shipped as [`packaging/linux/60-bus-badger.rules`](packaging/linux/60-bus-badger.rules):
+  ```bash
+  bus-badger-cli doctor --print-udev-rules | sudo tee /etc/udev/rules.d/60-bus-badger.rules >/dev/null
+  sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=usb
+  ```
+- **Not sure what is wrong?** Run `bus-badger-cli doctor`. It tries to open every analyzer it finds and tells you which of these applies — no permission, in use by another program, wrong Windows driver, missing firmware — with the fix for each.
 - **FX2 Firmware (FX2LP clones only):** DSLogic bitstreams are bundled automatically. When you first capture from a cold-booted FX2LP analyzer, the desktop app offers a one-click **Download & Install** prompt (SHA-256 verified from `sigrok.org`, plus a local file picker for offline benches) and caches the firmware permanently for automatic RAM upload. CLI users can run `bus-badger-cli firmware install`, or point `BUS_BADGER_FIRMWARE_DIR` to an existing folder containing `fx2lafw-*.fw`.
 
 ---
@@ -94,7 +99,7 @@ Need to decode a proprietary sensor, custom RF packet, or application-layer prot
 
 ## CLI & AI (MCP) Automation
 
-The standalone `bus-badger-cli` binary gives you headless access to hardware capture, glitch scanning, and protocol decoding — great for automated hardware-in-the-loop testing or quick bench checks. Its ten subcommands are `devices`, `capture`, `info`, `edges`, `decoders`, `decode`, `glitches`, `doctor`, `firmware`, and `mcp`:
+The standalone `bus-badger-cli` binary gives you headless access to hardware capture, glitch scanning, and protocol decoding — great for automated hardware-in-the-loop testing or quick bench checks. Its eleven subcommands are `devices`, `capture`, `info`, `edges`, `decoders`, `decode`, `glitches`, `convert`, `doctor`, `firmware`, and `mcp`. Every subcommand except `mcp` accepts `--json`; with it, failures are reported as a JSON document on stdout too:
 
 ```bash
 # Check connected analyzers, firmware, and decoders
@@ -109,13 +114,16 @@ bus-badger-cli capture --device fx2lafw --rate 24000000 --samples 500000 -o capt
 bus-badger-cli glitches capture.sr --mode single-sample
 bus-badger-cli decode capture.sr --decoder uart --channel rx=0 --option baud=115200
 
+# Convert a capture to VCD or CSV (the format follows the file extension)
+bus-badger-cli convert capture.sr capture.vcd
+
 # Launch the MCP server for AI assistants (Claude Desktop, Cursor, etc.)
 bus-badger-cli mcp
 ```
 
 The MCP server (`bus-badger-mcp`, launched via `bus-badger-cli mcp`) exposes 17 deterministic tools: `list_devices`, `doctor`, `capture`, `load_capture`, `save_capture`, `get_capture_info`, `inspect_edges`, `query_waveform_bins`, `inspect_bus`, `measure_timing`, `find_glitches`, `list_decoders`, `run_decoder`, `export_decoded`, `load_script_decoder`, `delete_script_decoder`, and `manage_session`. It also provides the `bus-badger://docs/script-api` and `bus-badger://session/summary` resources, the `reverse_engineer_capture`, `write_js_decoder`, and `diagnose_hardware` prompts, and `initialize.instructions` with tool annotations — including recursive HLA-on-HLA stacking under sandboxed Boa JS execution limits.
 
-When the desktop app is open alongside `bus-badger-cli mcp`, the built-in **Desktop MCP Control Center** streams live tool calls from the MCP server over an NDJSON activity bridge, and controls the shared live-hardware-capture safety policy: enable **Allow Live Hardware Capture** there (or set `BUS_BADGER_MCP_ALLOW_LIVE_CAPTURE`) before an MCP client may arm physical USB hardware. Synthetic `demo` captures remain allowed either way.
+When the desktop app is open alongside `bus-badger-cli mcp`, the built-in **Desktop MCP Control Center** streams live tool calls from the MCP server over an NDJSON activity bridge, and controls the shared live-hardware-capture safety policy through its **Allow Live Hardware Capture** switch. Live capture is **allowed by default**: until that switch has been turned off, or when the server runs on a machine where the desktop app has never set it, an MCP client may arm physical USB hardware. Turn the switch off, or set `BUS_BADGER_MCP_ALLOW_LIVE_CAPTURE=0` in the MCP server's environment, to forbid it. Synthetic `demo` captures remain allowed either way. `save_capture` and `export_decoded` refuse to replace an existing file unless called with `overwrite: true`.
 
 ---
 
