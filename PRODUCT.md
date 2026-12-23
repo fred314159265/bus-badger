@@ -8,7 +8,7 @@ web
 
 ## Stack
 
-delegated: Tauri v2 desktop shell (Rust backend directly calling `bus-badger-core`, `bus-badger-drivers`, `bus-badger-decoders`, `bus-badger-script-runtime`) with a React + TypeScript + Vite frontend and a dedicated Canvas 2D / WebGL2 waveform viewport for 60–120 fps zooming/panning over millions of samples.
+delegated: Tauri v2 desktop shell (Rust backend directly calling `bus-badger-core`, `bus-badger-drivers`, `bus-badger-decoders`, `bus-badger-script-runtime`) with a React + TypeScript + Vite frontend and a dedicated Canvas 2D waveform viewport for 60–120 fps zooming/panning over millions of samples.
 
 ## Users
 

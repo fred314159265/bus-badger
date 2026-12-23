@@ -21,7 +21,7 @@ Bus Badger is a modern, cross-platform (macOS + Windows + Linux) open-source log
 │   ├── research.md             # Ecosystem & DSLogic U2Basic research dossier
 │   └── architecture.md         # This document
 ├── apps/
-│   └── desktop/                # Tauri v2 + React + TypeScript + WebGL2/Canvas2D desktop UI
+│   └── desktop/                # Tauri v2 + React + TypeScript + Canvas 2D desktop UI
 └── crates/
     ├── core/                   # CaptureStore, SummaryPyramid, DecodedFrame, TriggerSpec, .sr / .vcd / .csv I/O
     ├── driver-api/             # LogicDriver & LogicDevice traits, DeviceCapabilities, DriverRegistry
@@ -120,5 +120,5 @@ function decode(ctx) {
 ## Roadmap
 - **Phase 1 (shipped):** Core engine, `.sr`/`.vcd`/`.csv` I/O, `DriverRegistry` + `demo` driver, Tier-1 Rust decoders (`uart`, `spi`, `i2c`, `can`, `onewire`), Tier-2 JS/HLA hot-reload runtime, `bus-badger-cli` (10 subcommands), and headless MCP stdio server (`bus-badger-mcp`, 17 deterministic tools + resources + prompts).
 - **Phase 2 (shipped):** Clean-room pure-Rust `nusb` drivers for DreamSourceLab DSLogic U2Basic (`0x2A0E:0x0029`, `0x0031`, `0x0035`) & DSLogic Plus and Cypress FX2LP/`fx2lafw` analyzers (DSL v2/FX2 control packets, bundled MIT `.bin`/`.fw` firmware, `VTH` DAC scaling, Buffer + Stream + RLE, 16-stage hardware triggers).
-- **Phase 3 (shipped):** Tauri v2 + React + TypeScript + WebGL2/Canvas2D desktop GUI (`apps/desktop/`) with Saleae-class dark/light UX, virtualized Protocol Data Table, live JS decoder editor (JS Studio), and the Desktop MCP Control Center streaming live MCP activity over the NDJSON bridge.
+- **Phase 3 (shipped):** Tauri v2 + React + TypeScript + Canvas 2D desktop GUI (`apps/desktop/`) with Saleae-class dark/light UX, virtualized Protocol Data Table, live JS decoder editor (JS Studio), and the Desktop MCP Control Center streaming live MCP activity over the NDJSON bridge.
 - **Phase 4 (future):** Expanded Tier-1 decoders (`i2s`, `swd`, `ws2812`), additional hardware drivers (`sipeed-slogic`, `rp2040/rp2350`), and optional `libsigrokdecode` subprocess bridge.
