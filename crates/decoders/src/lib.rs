@@ -547,6 +547,280 @@ mod tests {
         assert_eq!(frames[8].severity, FrameSeverity::Warning);
     }
 
+    /// I2C waveform builder for hand-made bus sequences: ch0 = SCL, ch1 = SDA, 1 MHz, with a
+    /// quarter clock period of 8 samples.
+    struct I2cWave {
+        scl: Vec<bool>,
+        sda: Vec<bool>,
+    }
+
+    impl I2cWave {
+        const Q: usize = 8;
+
+        fn new() -> Self {
+            let mut wave = Self {
+                scl: Vec::new(),
+                sda: Vec::new(),
+            };
+            wave.push(true, true, 4 * Self::Q);
+            wave
+        }
+
+        fn push(&mut self, scl: bool, sda: bool, samples: usize) -> &mut Self {
+            self.scl.extend(std::iter::repeat_n(scl, samples));
+            self.sda.extend(std::iter::repeat_n(sda, samples));
+            self
+        }
+
+        fn start(&mut self) -> &mut Self {
+            self.push(true, true, Self::Q).push(true, false, Self::Q).push(false, false, Self::Q)
+        }
+
+        fn repeated_start(&mut self) -> &mut Self {
+            self.push(false, true, Self::Q).start()
+        }
+
+        fn stop(&mut self) -> &mut Self {
+            self.push(false, false, Self::Q)
+                .push(true, false, Self::Q)
+                .push(true, true, 4 * Self::Q)
+        }
+
+        fn bit(&mut self, bit: bool) -> &mut Self {
+            self.push(false, bit, Self::Q).push(true, bit, Self::Q).push(false, bit, Self::Q)
+        }
+
+        fn bits(&mut self, bits: &[u8]) -> &mut Self {
+            for &b in bits {
+                self.bit(b != 0);
+            }
+            self
+        }
+
+        fn byte(&mut self, byte: u8, ack: bool) -> &mut Self {
+            for i in (0..8).rev() {
+                self.bit((byte >> i) & 1 != 0);
+            }
+            self.bit(!ack)
+        }
+
+        fn store(&self) -> CaptureStore {
+            let mut store = CaptureStore::with_default_channels(1_000_000, 2).unwrap();
+            let total = self.scl.len() as u64 + 64;
+            store.fill_range(0, 0, total, true).unwrap();
+            store.fill_range(1, 0, total, true).unwrap();
+            for (ch, line) in [(0, &self.scl), (1, &self.sda)] {
+                for (i, &level) in line.iter().enumerate() {
+                    if !level {
+                        store.set_sample(ch, i as u64, false).unwrap();
+                    }
+                }
+            }
+            store
+        }
+    }
+
+    fn decode_i2c(store: &CaptureStore, options: &[(&str, serde_json::Value)]) -> Vec<bus_badger_core::DecodedFrame> {
+        let mut request = DecodeRequest::new().with_channel("scl", 0).with_channel("sda", 1);
+        for (key, value) in options {
+            request = request.with_option(*key, value.clone());
+        }
+        default_registry().decode("i2c", store, &request).unwrap()
+    }
+
+    fn frame_types(frames: &[bus_badger_core::DecodedFrame]) -> Vec<&str> {
+        frames.iter().map(|f| f.frame_type.as_str()).collect()
+    }
+
+    #[test]
+    fn i2c_sda_change_in_the_same_sample_as_scl_rising_is_data_not_start_or_stop() {
+        // A slow capture of a fast bus: SDA is set up so shortly before SCL rises that both
+        // edges land in the same sample. SDA did not change while SCL was high.
+        let mut wave = I2cWave::new();
+        wave.start().byte(0x68 << 1, true);
+        let mut sda = false; // the ACK bit that was just sent
+        for i in (0..8).rev() {
+            let bit = (0xA5u8 >> i) & 1 != 0;
+            wave.push(false, sda, I2cWave::Q)
+                .push(true, bit, I2cWave::Q)
+                .push(false, bit, I2cWave::Q);
+            sda = bit;
+        }
+        wave.bit(false).stop();
+
+        let frames = decode_i2c(&wave.store(), &[]);
+        assert_eq!(frame_types(&frames), ["start", "address", "data", "stop"], "{frames:#?}");
+        assert_eq!(frames[2].fields["value"], json!(0xA5));
+        assert_eq!(frames[2].fields["ack"], json!(true));
+    }
+
+    #[test]
+    fn i2c_byte_cut_short_by_stop_or_repeated_start_is_reported() {
+        // Three data bits, then STOP.
+        let mut wave = I2cWave::new();
+        wave.start().byte(0x50 << 1, true).byte(0x11, true).bits(&[1, 0, 1]).stop();
+        let frames = decode_i2c(&wave.store(), &[]);
+        assert_eq!(
+            frame_types(&frames),
+            ["start", "address", "data", "incomplete_byte", "stop"],
+            "{frames:#?}"
+        );
+        let partial = &frames[3];
+        assert_eq!(partial.severity, FrameSeverity::Warning);
+        assert_eq!(partial.label, "Incomplete byte: 3 bits before STOP");
+        assert_eq!(partial.fields["bits"], json!(3));
+        assert_eq!(partial.fields["value"], json!(0b101));
+        assert_eq!(partial.fields["before"], json!("stop"));
+        assert!(partial.start_sample > frames[2].end_sample - 1);
+        assert_eq!(partial.end_sample, frames[4].start_sample, "ends at the STOP condition");
+
+        // Eight data bits but no ACK clock: the clock pulse that sets up the STOP condition
+        // must not be taken for an ACK bit.
+        let mut wave = I2cWave::new();
+        wave.start().byte(0x50 << 1, true).bits(&[1, 1, 0, 0, 0, 0, 1, 1]).stop();
+        let frames = decode_i2c(&wave.store(), &[]);
+        assert_eq!(
+            frame_types(&frames),
+            ["start", "address", "incomplete_byte", "stop"],
+            "{frames:#?}"
+        );
+        assert_eq!(frames[2].fields["bits"], json!(8));
+        assert_eq!(frames[2].fields["value"], json!(0xC3));
+        assert_eq!(
+            frames[2].label,
+            "Incomplete byte: 0xC3 without ACK/NACK bit before STOP"
+        );
+
+        // One data bit, then a repeated START.
+        let mut wave = I2cWave::new();
+        wave.start()
+            .byte(0x50 << 1, true)
+            .bits(&[0])
+            .repeated_start()
+            .byte((0x50 << 1) | 1, true)
+            .byte(0x7E, false)
+            .stop();
+        let frames = decode_i2c(&wave.store(), &[]);
+        assert_eq!(
+            frame_types(&frames),
+            ["start", "address", "incomplete_byte", "repeated_start", "address", "data", "stop"],
+            "{frames:#?}"
+        );
+        assert_eq!(frames[2].label, "Incomplete byte: 1 bit before repeated START");
+        assert_eq!(frames[2].fields["before"], json!("repeated_start"));
+        assert_eq!(frames[5].fields["value"], json!(0x7E));
+
+        // A complete transfer has nothing to report.
+        let clean = decode_i2c(&synthesize_i2c_sequence(), &[]);
+        assert!(clean.iter().all(|f| f.frame_type != "incomplete_byte"));
+    }
+
+    #[test]
+    fn i2c_glitch_filter_ignores_short_sda_and_scl_pulses() {
+        let build = |glitches: bool| {
+            let mut wave = I2cWave::new();
+            wave.start().byte(0x50 << 1, true).byte(0xF0, true).byte(0x0F, true).stop();
+            if glitches {
+                // Two-sample SDA dip while SCL is high during a 1 bit of the 0xF0 byte
+                // (looks like a START followed by a STOP), and a one-sample SCL spike while
+                // SCL is low in the 0x0F byte (looks like an extra clock pulse).
+                let high_bit_scl_high = 32 + 3 * 8 + 9 * 24 + 8 + 2;
+                assert!(wave.scl[high_bit_scl_high] && wave.sda[high_bit_scl_high]);
+                wave.sda[high_bit_scl_high] = false;
+                wave.sda[high_bit_scl_high + 1] = false;
+                let scl_low = 32 + 3 * 8 + 18 * 24 + 4 * 24 + 3;
+                assert!(!wave.scl[scl_low] && !wave.scl[scl_low - 1] && !wave.scl[scl_low + 1]);
+                wave.scl[scl_low] = true;
+            }
+            wave.store()
+        };
+        let clean = build(false);
+        let glitchy = build(true);
+        let reference = decode_i2c(&clean, &[]);
+        assert_eq!(
+            frame_types(&reference),
+            ["start", "address", "data", "data", "stop"]
+        );
+
+        // Filter off (the default): every blip is taken at face value, as before.
+        let unfiltered = decode_i2c(&glitchy, &[]);
+        assert_ne!(unfiltered, reference);
+        assert!(frame_types(&unfiltered).contains(&"repeated_start"), "{unfiltered:#?}");
+        assert_eq!(unfiltered, decode_i2c(&glitchy, &[("glitch_filter_ns", json!(0))]));
+
+        // 3 us at 1 MHz: pulses shorter than three samples are ignored.
+        let filtered = decode_i2c(&glitchy, &[("glitch_filter_ns", json!(3000))]);
+        assert_eq!(filtered, reference);
+
+        // On a clean capture the filter changes nothing.
+        assert_eq!(decode_i2c(&clean, &[("glitch_filter_ns", json!(3000))]), reference);
+        assert_eq!(
+            decode_i2c(&synthesize_i2c_sequence(), &[("glitch_filter_ns", json!(3000))]),
+            decode_i2c(&synthesize_i2c_sequence(), &[])
+        );
+
+        // A filter wider than the two-sample dip but not the real pulses still works; one
+        // narrower than the dip does not remove it.
+        assert_ne!(decode_i2c(&glitchy, &[("glitch_filter_ns", json!(2000))]), reference);
+    }
+
+    #[test]
+    fn i2c_decodes_10bit_addresses() {
+        // 10-bit address 0x2A5: first byte 11110 + A9 A8 + R/W, second byte A7..A0.
+        let mut wave = I2cWave::new();
+        wave.start()
+            .byte(0xF0 | (0x2 << 1), true)
+            .byte(0xA5, true)
+            .byte(0x42, true)
+            .repeated_start()
+            .byte(0xF0 | (0x2 << 1) | 1, true)
+            .byte(0x99, false)
+            .stop();
+        let frames = decode_i2c(&wave.store(), &[]);
+        assert_eq!(
+            frame_types(&frames),
+            ["start", "address", "data", "repeated_start", "address", "data", "stop"],
+            "{frames:#?}"
+        );
+        let write = &frames[1];
+        assert_eq!(write.label, "0x2A5 W ACK");
+        assert_eq!(write.fields["address"], json!(0x2A5));
+        assert_eq!(write.fields["hex"], json!("0x2A5"));
+        assert_eq!(write.fields["rw"], json!("write"));
+        assert_eq!(write.fields["ten_bit"], json!(true));
+        // Spans both address bytes: 2 x 9 clock periods of 24 samples, from the first SCL
+        // rising edge to just after the 18th.
+        assert_eq!(write.end_sample - write.start_sample, 17 * 24 + 1);
+        assert_eq!(frames[2].fields["value"], json!(0x42));
+
+        let read = &frames[4];
+        assert_eq!(read.label, "0x2A5 R ACK");
+        assert_eq!(read.fields["address"], json!(0x2A5));
+        assert_eq!(read.fields["rw"], json!("read"));
+        assert_eq!(read.fields["ten_bit"], json!(true));
+        assert_eq!(frames[5].fields["value"], json!(0x99));
+        assert_eq!(frames[5].fields["ack"], json!(false));
+
+        // A NACKed probe of 0x78 (what a full 7-bit bus scan produces) stays a plain address
+        // frame, and so does a 10-bit read prefix with no matching write before it.
+        let mut wave = I2cWave::new();
+        wave.start().byte(0x78 << 1, false).stop();
+        wave.start().byte((0x79 << 1) | 1, true).byte(0x01, false).stop();
+        // First address byte acknowledged, then STOP instead of the second byte.
+        wave.start().byte(0x7A << 1, true).stop();
+        let frames = decode_i2c(&wave.store(), &[]);
+        assert_eq!(
+            frame_types(&frames),
+            ["start", "address", "stop", "start", "address", "data", "stop", "start", "address", "stop"],
+            "{frames:#?}"
+        );
+        for (idx, addr, label) in [(1, 0x78, "0x78 W NACK"), (4, 0x79, "0x79 R ACK"), (8, 0x7A, "0x7A W ACK")] {
+            assert_eq!(frames[idx].fields["address"], json!(addr));
+            assert_eq!(frames[idx].label, label);
+            assert!(!frames[idx].fields.contains_key("ten_bit"));
+        }
+    }
+
     #[test]
     fn registry_lists_builtin_decoders_and_errors_on_unknown_id() {
         let reg = default_registry();

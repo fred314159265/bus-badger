@@ -854,10 +854,6 @@ fn check_case(name: &str) -> Result<(), String> {
 /// and cannot be used to hide a regression.
 const KNOWN_DEFECTS: &[(&str, &str)] = &[
     (
-        "i2c_rtc_ds1307_200khz",
-        "an SDA edge in the same sample as an SCL rising edge is decoded as START/STOP",
-    ),
-    (
         "uart_trekstor_ebr30_a_break_and_garbage",
         "break condition is reported as a 0x00 framing error instead of a break",
     ),
