@@ -202,6 +202,14 @@ export function panViewport(tab: CaptureTab, fraction: number): CaptureTab {
   return { ...tab, viewport: { startSample: start, endSample: start + span } };
 }
 
+/** Keep the current zoom and show the very start or the very end of the capture. */
+export function jumpViewportTo(tab: CaptureTab, edge: "start" | "end"): CaptureTab {
+  const span = tab.viewport.endSample - tab.viewport.startSample;
+  const start = edge === "start" ? 0 : Math.max(0, tab.recordedSampleCount - span);
+  if (start === tab.viewport.startSample) return tab;
+  return { ...tab, viewport: { startSample: start, endSample: start + span } };
+}
+
 /** Zoom around the viewport centre; `factor` < 1 zooms in, > 1 zooms out. */
 export function zoomViewport(tab: CaptureTab, factor: number): CaptureTab {
   const total = Math.max(1, tab.recordedSampleCount);

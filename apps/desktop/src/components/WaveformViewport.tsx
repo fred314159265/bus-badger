@@ -25,6 +25,7 @@ import {
   visibleFrameIndexRange,
   visibleGlitchIndexRange,
 } from "../utils/rangeIndex";
+import { waveformKeyAction, type WaveformKeyAction } from "../utils/keyboard";
 import { computeWheelViewportAction } from "../utils/viewportWheel";
 import { resolveSignalColorForTheme } from "../utils/themeColors";
 import {
@@ -75,6 +76,8 @@ interface WaveformViewportProps {
   onSelectGlitch: (glitch: GlitchPulse) => void;
   onZoomToCursors: () => void;
   onAddMarkerAtCursorA: () => void;
+  /** Keyboard pan / zoom / cursor nudge while the waveform is focused. */
+  onKeyboardAction?: (action: WaveformKeyAction) => void;
   onJumpToSample: (sample: number) => void;
   onEditJsAnalyzer: (analyzerId: string) => void;
 }
@@ -190,6 +193,7 @@ export function WaveformViewport({
   onSelectGlitch,
   onZoomToCursors,
   onAddMarkerAtCursorA,
+  onKeyboardAction,
   onJumpToSample,
   onEditJsAnalyzer,
   showSampleDots = true,
@@ -2760,6 +2764,16 @@ export function WaveformViewport({
           ref={canvasHostRef}
           className="waveform-canvas-host"
           style={{ height: totalHeight }}
+          tabIndex={0}
+          role="application"
+          aria-label="Waveform. Arrow keys pan and zoom, Home and End jump to the ends, comma and period move cursor A, with Shift cursor B."
+          onKeyDown={(e) => {
+            if (!onKeyboardAction || e.target !== e.currentTarget) return;
+            const action = waveformKeyAction(e);
+            if (!action) return;
+            e.preventDefault();
+            onKeyboardAction(action);
+          }}
           onMouseDown={handleCanvasMouseDown}
           onMouseMove={handleCanvasMouseMove}
           onMouseUp={handleCanvasMouseUp}

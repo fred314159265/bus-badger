@@ -52,6 +52,7 @@ import {
 } from "./backend/api";
 import { BottomWorkbench } from "./components/BottomWorkbench";
 import { CloseTabConfirmModal } from "./components/CloseTabConfirmModal";
+import { CommandPaletteHost } from "./components/CommandPalette";
 import { ContextualBar } from "./components/ContextualBar";
 import { DiagnosticsModal } from "./components/DiagnosticsModal";
 import { EmptyWorkspace } from "./components/EmptyWorkspace";
@@ -95,9 +96,12 @@ import {
   EMPTY_TABS_STATE,
   emptyTriggerStage,
   hideIdleChannels,
+  jumpViewportTo,
   markSaved,
   moveCursor,
   moveMarker,
+  nudgeCursor,
+  panViewport,
   patchAnalyzer,
   removeAnalyzerTree,
   removeMarker,
@@ -121,6 +125,7 @@ import {
   zoomForward,
   zoomToCursors,
   zoomToFit,
+  zoomViewport,
 } from "./state/tabsStore";
 import {
   createDemoTab,
@@ -148,7 +153,13 @@ import { getSyntheticCapture } from "./backend/browserFallback";
 import { serializeSessionJson } from "./utils/sessionFile";
 import { buildSrArchiveBytes } from "./utils/srWriter";
 import { getMaxTriggerStages, toBackendTriggerSpec } from "./utils/triggerSpec";
-import { isTextEntryTarget } from "./utils/keyboard";
+import type { PaletteActions } from "./utils/commandPalette";
+import {
+  cycleTabId,
+  globalShortcut,
+  isTextEntryTarget,
+  type WaveformKeyAction,
+} from "./utils/keyboard";
 import type {
   AnalyzerInstance,
   CaptureRunMode,
@@ -248,6 +259,9 @@ export function App() {
   // The browser-only preview opens one demo capture; the desktop app starts empty.
   const [booting, setBooting] = useState<boolean>(() => !isTauriRuntime());
   const [pendingCloseTabId, setPendingCloseTabId] = useState<string | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
+  // Filled in on every render (below) so palette entries always call current handlers.
+  const paletteActionsRef = useRef<PaletteActions | null>(null);
   const [gutterWidth, setGutterWidth] = useState<number>(() =>
     readPersistedNumber("bus-badger-gutter-width", 216, 140, 420)
   );
@@ -633,6 +647,7 @@ export function App() {
       if (
         exportOpen ||
         triggerDrawerOpen ||
+        paletteOpen ||
         pendingCloseTabId !== null ||
         firmwarePrompt !== null ||
         Boolean(document.querySelector(".popover-menu"))
@@ -703,6 +718,7 @@ export function App() {
     jumpToSample,
     exportOpen,
     triggerDrawerOpen,
+    paletteOpen,
     firmwarePrompt,
     pendingCloseTabId,
   ]);
@@ -969,6 +985,7 @@ export function App() {
       if (
         exportOpen ||
         triggerDrawerOpen ||
+        paletteOpen ||
         pendingCloseTabId !== null ||
         firmwarePrompt !== null ||
         Boolean(document.querySelector(".popover-menu"))
@@ -980,7 +997,14 @@ export function App() {
     };
     window.addEventListener("keydown", onOpenKey);
     return () => window.removeEventListener("keydown", onOpenKey);
-  }, [handleOpenSrFile, exportOpen, triggerDrawerOpen, firmwarePrompt, pendingCloseTabId]);
+  }, [
+    handleOpenSrFile,
+    exportOpen,
+    triggerDrawerOpen,
+    paletteOpen,
+    firmwarePrompt,
+    pendingCloseTabId,
+  ]);
 
   // Save one tab's capture + session sidecar. Resolves true when it was written (or
   // downloaded, in the browser preview) and false when the user cancelled or it failed.
@@ -1050,6 +1074,50 @@ export function App() {
   const handleSaveSrFile = useCallback(async () => {
     if (activeTab) await saveTab(activeTab);
   }, [activeTab, saveTab]);
+
+  // Cmd/Ctrl+K command palette, Cmd/Ctrl+S save, and tab switching
+  // (Ctrl+Tab, Ctrl+PageUp/PageDown, Cmd/Ctrl+1…9).
+  useEffect(() => {
+    const onShortcut = (e: KeyboardEvent) => {
+      const shortcut = globalShortcut(e);
+      if (!shortcut) return;
+      // The script editor has its own bindings for these keys.
+      if (e.target instanceof HTMLElement && e.target.closest(".cm-editor")) return;
+
+      if (paletteOpen) {
+        // Swallow them while the palette is up; Cmd/Ctrl+K closes it again.
+        e.preventDefault();
+        if (shortcut.type === "palette") setPaletteOpen(false);
+        return;
+      }
+      // Never act behind a dialog, drawer or open menu.
+      const blocked =
+        triggerDrawerOpen ||
+        Boolean(document.querySelector(".modal-backdrop")) ||
+        Boolean(document.querySelector(".popover-menu"));
+
+      if (shortcut.type === "save") {
+        // Always claim the key so the webview never offers to "save the page".
+        e.preventDefault();
+        if (!blocked) void handleSaveSrFile();
+        return;
+      }
+      if (blocked) return;
+      e.preventDefault();
+      if (shortcut.type === "palette") {
+        setPaletteOpen(true);
+        return;
+      }
+      const ids = tabsRef.current.map((t) => t.id);
+      const nextId =
+        shortcut.type === "cycle_tab"
+          ? cycleTabId(ids, activeTabIdResolved, shortcut.direction)
+          : (ids[shortcut.index] ?? null);
+      if (nextId && nextId !== activeTabIdResolved) setActiveTabId(nextId);
+    };
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
+  }, [activeTabIdResolved, handleSaveSrFile, paletteOpen, setActiveTabId, triggerDrawerOpen]);
 
   const handleExportCapture = useCallback(
     async (format: "vcd" | "csv") => {
@@ -2233,6 +2301,54 @@ export function App() {
       return next;
     });
 
+  // Keyboard navigation while the waveform has focus (see utils/keyboard.ts).
+  const handleWaveformKeyAction = (action: WaveformKeyAction) => {
+    updateActiveTab((t) => {
+      switch (action.type) {
+        case "pan":
+          return panViewport(t, action.fraction);
+        case "zoom":
+          return zoomViewport(t, action.factor);
+        case "jump":
+          return jumpViewportTo(t, action.to);
+        case "nudge":
+          return nudgeCursor(t, action.cursor, action.delta);
+      }
+    });
+  };
+
+  paletteActionsRef.current = {
+    openFile: () => void handleOpenSrFile(),
+    save: () => void handleSaveSrFile(),
+    startCapture: () => handleStartCapture(),
+    stopCapture: () => handleStopCapture(),
+    newLive: () => void handleNewTab("live"),
+    openDemo: () => void handleNewTab("demo"),
+    openExport: () => setExportOpen(true),
+    addDecoder: (kind) => void handleAddAnalyzer(kind),
+    toggleTheme,
+    zoomToFit: () => updateActiveTab(zoomToFit),
+    addMarker: handleAddMarkerAtCursorA,
+    openTriggerMatrix: () => setTriggerDrawerOpen(true),
+    toggleWorkbench: () => setWorkbenchOpen((v) => !v),
+    closeTab: handleCloseTab,
+    selectTab: setActiveTabId,
+    jumpToSample: (sample) => jumpToSample(sample),
+    selectGlitch: handleSelectGlitch,
+  };
+
+  const commandPalette = paletteOpen && (
+    <CommandPaletteHost
+      tabs={tabs}
+      activeTab={activeTab}
+      isCapturing={isCapturing}
+      theme={theme}
+      actionsRef={paletteActionsRef}
+      onSelectFrame={handleSelectFrame}
+      onClose={() => setPaletteOpen(false)}
+    />
+  );
+
   // Pending crash recovery banner (non-intrusive, dismissible)
   const crashBanner = pendingCrashes.length > 0 && !crashBannerDismissed && latestCrash && (
     <div className="crash-recovery-banner" role="status">
@@ -2405,6 +2521,7 @@ export function App() {
           onNewLive={() => void handleNewTab("live")}
           onOpenDemo={() => void handleNewTab("demo")}
         />
+        {commandPalette}
         {telemetryModal}
         {dropOverlay}
         {toastBanner}
@@ -2588,6 +2705,7 @@ export function App() {
             onSelectFrame={handleSelectFrame}
             onZoomToCursors={() => updateActiveTab(zoomToCursors)}
             onAddMarkerAtCursorA={handleAddMarkerAtCursorA}
+            onKeyboardAction={handleWaveformKeyAction}
             onAddMarkerAtSample={(sample) => {
               const now = Date.now();
               updateActiveTab((t) => addMarker(t, sample, now));
@@ -2858,6 +2976,7 @@ export function App() {
       )}
 
       {closeConfirmModal}
+      {commandPalette}
       {dropOverlay}
       {toastBanner}
     </div>

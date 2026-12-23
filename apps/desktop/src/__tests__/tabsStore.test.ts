@@ -16,6 +16,7 @@ import {
   createGroup,
   cycleChannelTrigger,
   deleteGroup,
+  jumpViewportTo,
   markSaved,
   moveMarker,
   nudgeCursor,
@@ -392,6 +393,17 @@ describe("viewport, cursor and trigger transitions", () => {
     expect(zoomViewport(tab, 100).viewport).toEqual({ startSample: 0, endSample: 40_000 });
     const full = zoomToFit(tab);
     expect(zoomViewport(full, 2)).toBe(full);
+  });
+
+  it("jumps to the start or end of the capture at the current zoom", () => {
+    expect(jumpViewportTo(tab, "end").viewport).toEqual({ startSample: 30_000, endSample: 40_000 });
+    expect(jumpViewportTo(tab, "start").viewport).toEqual({ startSample: 0, endSample: 10_000 });
+    const atStart = jumpViewportTo(tab, "start");
+    expect(jumpViewportTo(atStart, "start")).toBe(atStart);
+    expect(jumpViewportTo(tab, "end").dirty).toBe(false);
+    // A view wider than the capture cannot move.
+    const wide = { ...tab, recordedSampleCount: 5_000, viewport: { startSample: 0, endSample: 10_000 } };
+    expect(jumpViewportTo(wide, "end")).toBe(wide);
   });
 
   it("nudges cursors by whole samples and clamps at the ends", () => {

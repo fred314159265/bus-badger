@@ -1447,7 +1447,15 @@ export function RightInspector({
                     <div>T — Jump to Trigger</div>
                     <div>M — Drop Marker at Cursor A</div>
                     <div>Alt+← / Alt+→ — Zoom History</div>
-                    <div>Ctrl+S — Run JS Decoder</div>
+                    <div>Ctrl+K — Command Palette</div>
+                    <div>Ctrl+S — Save Capture (.sr)</div>
+                    <div>Ctrl+S (Script Editor) — Run JS Decoder</div>
+                    <div>Ctrl+Tab / Ctrl+1…9 — Switch Tabs</div>
+                    <div>← / → (Waveform) — Pan</div>
+                    <div>↑ / ↓ (Waveform) — Zoom In / Out</div>
+                    <div>Home / End (Waveform) — Start / End</div>
+                    <div>, / . (Waveform) — Nudge Cursor A</div>
+                    <div>Shift+, / . (Waveform) — Nudge Cursor B</div>
                   </div>
                 </div>
               </>
