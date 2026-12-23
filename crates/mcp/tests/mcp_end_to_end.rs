@@ -219,6 +219,8 @@ function decode(ctx) {
 
     // 8. Save & reload .sr, plus export .vcd and .csv
     let tmp_dir = std::env::temp_dir().join(format!("bus_badger_mcp_test_{}", std::process::id()));
+    // `save_capture` refuses to replace existing files; clear leftovers of an aborted run.
+    let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let sr_path = tmp_dir.join("test_roundtrip.sr");
     let vcd_path = tmp_dir.join("test_export.vcd");
@@ -619,6 +621,8 @@ async fn mcp_new_features_resources_prompts_hla_stacking_timing_bus_and_session(
     assert_eq!(marker["marker"]["id"], "M1");
 
     let tmp_dir = std::env::temp_dir().join(format!("bus_badger_mcp_v2_{}", std::process::id()));
+    // `save_capture`/`export_decoded` refuse to replace existing files; clear leftovers.
+    let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let sr_path = tmp_dir.join("with_markers.sr");
     let csv_path = tmp_dir.join("decoded.csv");
