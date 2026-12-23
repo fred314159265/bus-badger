@@ -1127,6 +1127,7 @@ mod tests {
         assert!(ids.contains(&"i2c".to_string()));
         assert!(ids.contains(&"can".to_string()));
         assert!(ids.contains(&"onewire".to_string()));
+        assert!(ids.contains(&"i2s".to_string()));
 
         let store = CaptureStore::with_default_channels(1_000_000, 1).unwrap();
         assert!(matches!(
@@ -1716,8 +1717,11 @@ mod tests {
 
     /// The arbitration and control field of a CAN FD frame, plus enough of a body to look
     /// like one on the wire. The body is not a valid FD frame (no stuff count, CRC-17 or
-    /// fixed stuff bits): the decoder must give up at the FDF bit and not look at it.
-    fn can_fd_wire_bits(id: u32, extended: bool) -> Vec<u8> {
+    /// fixed stuff bits). With `res_recessive` the bit after FDF is recessive, which marks
+    /// a frame format later than CAN FD (CAN XL): the decoder must give up there and not
+    /// look at the body. (Valid CAN FD frames are tested in `tests/can_fd.rs` and against
+    /// real captures in `tests/golden_corpus.rs`.)
+    fn can_fd_wire_bits(id: u32, extended: bool, res_recessive: bool) -> Vec<u8> {
         let mut bits = vec![0u8]; // SOF
         if extended {
             bits.extend((0..11).rev().map(|i| ((id >> (18 + i)) & 1) as u8));
@@ -1728,7 +1732,7 @@ mod tests {
             bits.extend((0..11).rev().map(|i| ((id >> i) & 1) as u8));
             bits.extend([0, 0]); // RRS, IDE
         }
-        bits.extend([1, 0, 0, 0]); // FDF (recessive), res, BRS, ESI
+        bits.extend([1, u8::from(res_recessive), 0, 0]); // FDF (recessive), res, BRS, ESI
         bits.extend([1, 0, 0, 1]); // DLC 9 = 12 data bytes
         for byte in [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC] {
             bits.extend((0..8).rev().map(|i| (byte >> i) & 1));
@@ -1741,11 +1745,11 @@ mod tests {
     }
 
     #[test]
-    fn can_fd_frames_are_reported_as_unsupported_and_decoding_resumes() {
+    fn frames_of_an_unsupported_format_are_reported_as_such_and_decoding_resumes() {
         let follow_up = plain_can_frame(0x321, &[0xDE, 0xAD]);
         for (id, extended) in [(0x555u32, false), (0x1ABC_DEF0, true)] {
             let mut bits = vec![1u8; 16];
-            bits.extend(can_fd_wire_bits(id, extended));
+            bits.extend(can_fd_wire_bits(id, extended, true));
             bits.extend([1u8; 4]);
             bits.extend(build_can_wire_bits(&follow_up));
             let store = can_capture_from_bits(10_000_000, 20, &bits);
@@ -1757,16 +1761,19 @@ mod tests {
             let fd = &decoded[0];
             assert_eq!(fd.severity, FrameSeverity::Warning);
             assert!(
-                fd.label.contains("CAN FD frame") && fd.label.contains("not supported by this decoder"),
+                fd.label.contains("the bit after FDF is recessive")
+                    && fd.label.contains("not supported by this decoder"),
                 "{}",
                 fd.label
             );
             assert_eq!(fd.fields["id"], json!(id));
             assert_eq!(fd.fields["extended"], json!(extended));
             assert_eq!(fd.fields["fd"], json!(true));
+            assert_eq!(fd.fields["supported"], json!(false));
+            assert_eq!(fd.fields["reason"], json!("reserved_bit_recessive"));
             assert_eq!(fd.start_sample, 16 * 20, "starts at SOF");
             // Ends with the frame: after EOF, before the next frame's SOF.
-            let fd_bits = can_fd_wire_bits(id, extended).len() as u64;
+            let fd_bits = can_fd_wire_bits(id, extended, true).len() as u64;
             let frame_end = (16 + fd_bits - 3) * 20;
             assert!(
                 fd.end_sample.abs_diff(frame_end) <= 20,
@@ -1777,6 +1784,39 @@ mod tests {
 
             assert_eq!(decoded[1].severity, FrameSeverity::Normal);
             assert_eq!(decoded[1].fields["id"], json!(0x321));
+            assert_eq!(decoded[1].fields["data"], json!([0xDE, 0xAD]));
+        }
+    }
+
+    #[test]
+    fn can_fd_frame_with_a_bogus_crc_field_is_an_error_and_decoding_resumes() {
+        // CAN FD frames are decoded. This one has a CAN FD header and data field followed
+        // by 21 arbitrary bits where the stuff count, CRC-17 and fixed stuff bits belong.
+        let follow_up = plain_can_frame(0x321, &[0xDE, 0xAD]);
+        for (id, extended) in [(0x555u32, false), (0x1ABC_DEF0, true)] {
+            let mut bits = vec![1u8; 16];
+            bits.extend(can_fd_wire_bits(id, extended, false));
+            bits.extend([1u8; 4]);
+            bits.extend(build_can_wire_bits(&follow_up));
+            let store = can_capture_from_bits(10_000_000, 20, &bits);
+            let decoded = decode_can(&store, 500_000);
+
+            let types: Vec<&str> = decoded.iter().map(|f| f.frame_type.as_str()).collect();
+            assert_eq!(types, ["crc_error", "can_frame"], "id {id:#X}: {decoded:#?}");
+            let fd = &decoded[0];
+            assert_eq!(fd.severity, FrameSeverity::Error);
+            assert_eq!(fd.fields["fd"], json!(true));
+            assert_eq!(fd.fields["id"], json!(id));
+            assert_eq!(fd.fields["extended"], json!(extended));
+            assert_eq!(fd.fields["dlc"], json!(9));
+            assert_eq!(
+                fd.fields["data"],
+                json!([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC])
+            );
+            assert_eq!(fd.fields["crc_ok"], json!(false));
+            assert_eq!(fd.start_sample, 16 * 20, "starts at SOF");
+            assert!(fd.end_sample <= decoded[1].start_sample);
+            assert_eq!(decoded[1].severity, FrameSeverity::Normal);
             assert_eq!(decoded[1].fields["data"], json!([0xDE, 0xAD]));
         }
     }

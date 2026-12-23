@@ -18,6 +18,50 @@ pub fn can_crc15_step(mut crc: u16, bit: u8) -> u16 {
     crc
 }
 
+/// Single step of the ISO 11898-1 CAN FD 17-bit CRC (polynomial `0x3685B`), used for frames
+/// with up to 16 data bytes. The register starts at [`CAN_FD_CRC17_INIT`].
+pub fn can_fd_crc17_step(crc: u32, bit: u8) -> u32 {
+    crc_step(crc, bit, 17, 0x1685B)
+}
+
+/// Single step of the ISO 11898-1 CAN FD 21-bit CRC (polynomial `0x302899`), used for frames
+/// with more than 16 data bytes. The register starts at [`CAN_FD_CRC21_INIT`].
+pub fn can_fd_crc21_step(crc: u32, bit: u8) -> u32 {
+    crc_step(crc, bit, 21, 0x102899)
+}
+
+/// Initial value of the CRC-17 register: only the most significant bit set (ISO CAN FD).
+pub const CAN_FD_CRC17_INIT: u32 = 1 << 16;
+/// Initial value of the CRC-21 register: only the most significant bit set (ISO CAN FD).
+pub const CAN_FD_CRC21_INIT: u32 = 1 << 20;
+
+/// One step of an MSB-first CRC of `width` bits; `poly` is the generator without its top bit.
+fn crc_step(crc: u32, bit: u8, width: u32, poly: u32) -> u32 {
+    let feedback = ((crc >> (width - 1)) & 1) ^ u32::from(bit & 1);
+    let shifted = (crc << 1) & ((1 << width) - 1);
+    if feedback != 0 {
+        shifted ^ poly
+    } else {
+        shifted
+    }
+}
+
+/// Number of data bytes a DLC stands for in a CAN FD frame.
+pub fn can_fd_dlc_to_len(dlc: u8) -> usize {
+    const LENGTHS: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64];
+    LENGTHS[usize::from(dlc & 0x0F)]
+}
+
+/// The 3-bit Gray code that carries the stuff bit count (modulo 8) in a CAN FD frame.
+pub fn can_fd_stuff_count_gray(count: u8) -> u8 {
+    let count = count & 7;
+    count ^ (count >> 1)
+}
+
+fn gray_to_stuff_count(gray: u8) -> u8 {
+    (0..8).find(|count| can_fd_stuff_count_gray(*count) == gray & 7).unwrap_or(0)
+}
+
 fn format_can_id(id: u32, extended: bool) -> String {
     if extended {
         format!("0x{id:08X}")
@@ -30,8 +74,8 @@ impl ProtocolDecoder for CanDecoder {
     fn meta(&self) -> DecoderMeta {
         DecoderMeta {
             id: "can".into(),
-            name: "CAN 2.0A/B".into(),
-            description: "Controller Area Network (CAN 2.0A 11-bit & CAN 2.0B 29-bit) with bit-stuffing, ISO 11898-1 CRC-15, ACK verification, and error/overload frame detection. CAN FD frames are recognised and reported as unsupported.".into(),
+            name: "CAN / CAN FD".into(),
+            description: "Controller Area Network: classic CAN (11-bit and 29-bit identifiers) with bit stuffing, CRC-15, ACK verification and error/overload frame detection, and ISO CAN FD (FDF/BRS/ESI, bit-rate switch, up to 64 data bytes, stuff count, CRC-17/CRC-21 with fixed stuff bits).".into(),
             tier: "rust".into(),
             channels: vec![ChannelDecl {
                 id: "rx".into(),
@@ -58,6 +102,27 @@ impl ProtocolDecoder for CanDecoder {
                     description: "Bit sampling point percentage (10..=95)".into(),
                     default: json!(75.0),
                     choices: vec![json!(62.5), json!(75.0), json!(80.0), json!(87.5)],
+                },
+                OptionDecl {
+                    id: "data_bitrate".into(),
+                    name: "CAN FD Data Bitrate".into(),
+                    description: "Bitrate of the data phase of CAN FD frames with bit-rate switch (BRS), in bits/second. Not used for classic CAN frames".into(),
+                    default: json!(2_000_000),
+                    choices: vec![
+                        json!(500_000),
+                        json!(1_000_000),
+                        json!(2_000_000),
+                        json!(4_000_000),
+                        json!(5_000_000),
+                        json!(8_000_000),
+                    ],
+                },
+                OptionDecl {
+                    id: "data_sample_point".into(),
+                    name: "CAN FD Data Sample Point (%)".into(),
+                    description: "Bit sampling point percentage in the CAN FD data phase (10..=95)".into(),
+                    default: json!(75.0),
+                    choices: vec![json!(62.5), json!(70.0), json!(75.0), json!(80.0), json!(87.5)],
                 },
                 OptionDecl {
                     id: "invert".into(),
@@ -98,6 +163,10 @@ struct CanConfig {
     bit_samples: f64,
     /// Sample point as a fraction of the bit time.
     sample_point_frac: f64,
+    /// CAN FD data phase: configured bitrate, bit time in samples, sample point fraction.
+    data_bitrate: u64,
+    data_bit_samples: f64,
+    data_sample_point_frac: f64,
     invert: bool,
 }
 
@@ -119,6 +188,20 @@ impl CanConfig {
             ));
         }
         let invert = request.option_bool("invert", false)?;
+        let data_bitrate = request.option_u64("data_bitrate", 2_000_000)?;
+        if data_bitrate == 0 {
+            return Err(DecoderError::InvalidOption(
+                "data_bitrate".into(),
+                "must be > 0".into(),
+            ));
+        }
+        let data_sample_point = request.option_f64("data_sample_point", 75.0)?;
+        if !(10.0..=95.0).contains(&data_sample_point) {
+            return Err(DecoderError::InvalidOption(
+                "data_sample_point".into(),
+                "must be between 10.0 and 95.0".into(),
+            ));
+        }
 
         let bit_samples = capture.sample_rate() as f64 / bitrate as f64;
         if bit_samples < 2.0 {
@@ -135,6 +218,12 @@ impl CanConfig {
             ch,
             bit_samples,
             sample_point_frac: sample_point / 100.0,
+            // A data bitrate the sample rate cannot resolve is not an error here: it only
+            // matters if the capture contains a CAN FD frame that switches bit rate, and
+            // that frame is then reported as not decodable (see `FdUnsupported`).
+            data_bitrate,
+            data_bit_samples: capture.sample_rate() as f64 / data_bitrate as f64,
+            data_sample_point_frac: data_sample_point / 100.0,
             invert,
         })
     }
@@ -145,8 +234,12 @@ enum BitStop {
     EndOfCapture,
     /// Six equal consecutive bits; `level` is the (logical) level of the run.
     StuffError { pos: u64, level: u8 },
-    /// The FDF bit is recessive: this is a CAN FD frame.
-    FdFrame { id: u32, extended: bool },
+    /// A CAN FD frame (FDF recessive) that cannot be decoded; see [`FdUnsupported`].
+    FdFrame {
+        id: u32,
+        extended: bool,
+        reason: FdUnsupported,
+    },
     Core(CoreError),
 }
 
@@ -156,8 +249,18 @@ impl From<CoreError> for BitStop {
     }
 }
 
+/// Why a frame with a recessive FDF bit is reported as `can_fd` (not decoded).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FdUnsupported {
+    /// The bit after FDF is recessive: not CAN FD but a later frame format (CAN XL).
+    ReservedBitRecessive,
+    /// The frame switches to the data bitrate, and the capture has fewer than two samples
+    /// per data-phase bit.
+    DataBitrateTooHigh,
+}
+
 /// Reads the bits of one CAN frame: bit timing with resynchronisation, destuffing and the
-/// running CRC.
+/// running CRCs.
 struct BitReader<'a, 'w> {
     sampler: BitSampler<'a>,
     edges: &'w mut EdgeWindow<'a>,
@@ -169,6 +272,10 @@ struct BitReader<'a, 'w> {
     stuff_bits: u32,
     crc: u16,
     crc_enabled: bool,
+    /// The CAN FD CRCs, which unlike CRC-15 also cover the stuff bits. Both are kept from
+    /// SOF on, because which one applies is only known once the DLC has been read.
+    fd_crc17: u32,
+    fd_crc21: u32,
 }
 
 impl<'a, 'w> BitReader<'a, 'w> {
@@ -196,6 +303,8 @@ impl<'a, 'w> BitReader<'a, 'w> {
             stuff_bits: 0,
             crc: can_crc15_step(0, 0),
             crc_enabled: true,
+            fd_crc17: can_fd_crc17_step(CAN_FD_CRC17_INIT, 0),
+            fd_crc21: can_fd_crc21_step(CAN_FD_CRC21_INIT, 0),
         }
     }
 
@@ -258,12 +367,14 @@ impl<'a, 'w> BitReader<'a, 'w> {
         let (stuff, pos) = self.next_raw_bit()?;
         if stuff != self.run_bit {
             self.stuff_bits += 1;
+            self.fd_crc_feed(stuff);
             self.run_bit = stuff;
             self.run_len = 1;
             return Ok(None);
         }
         if let Some(next_cell_start) = self.missed_stuff_pulse(prev_sample_point, pos)? {
             self.stuff_bits += 1;
+            self.fd_crc_feed(self.run_bit ^ 1);
             self.clock.start_at(next_cell_start);
             // The stuff bit broke the run; the sample just taken starts a new one.
             self.run_len = 0;
@@ -295,8 +406,15 @@ impl<'a, 'w> BitReader<'a, 'w> {
 
         if self.crc_enabled {
             self.crc = can_crc15_step(self.crc, bit);
+            self.fd_crc_feed(bit);
         }
         Ok((bit, pos))
+    }
+
+    /// Feed one wire bit (data or stuff bit) to the CAN FD CRCs.
+    fn fd_crc_feed(&mut self, bit: u8) {
+        self.fd_crc17 = can_fd_crc17_step(self.fd_crc17, bit);
+        self.fd_crc21 = can_fd_crc21_step(self.fd_crc21, bit);
     }
 
     /// Read a bit of the fixed-form trailer (CRC delimiter, ACK, EOF), which is not stuffed.
@@ -343,10 +461,7 @@ impl<'a, 'w> BitReader<'a, 'w> {
             // where it is transmitted recessive.
             let (fdf, _) = self.next_destuffed_bit()?;
             if fdf == 1 {
-                return Err(BitStop::FdFrame {
-                    id: id_base,
-                    extended: false,
-                });
+                return self.read_fd_frame(sof, cfg, id_base, false);
             }
             (id_base, false, rtr_or_srr == 1)
         } else {
@@ -356,7 +471,7 @@ impl<'a, 'w> BitReader<'a, 'w> {
             let (rtr_bit, _) = self.next_destuffed_bit()?;
             let (fdf, _) = self.next_destuffed_bit()?;
             if fdf == 1 {
-                return Err(BitStop::FdFrame { id, extended: true });
+                return self.read_fd_frame(sof, cfg, id, true);
             }
             let (_r0, _) = self.next_destuffed_bit()?;
             (id, true, rtr_bit == 1)
@@ -436,6 +551,193 @@ impl<'a, 'w> BitReader<'a, 'w> {
                 .with_field("crc_expected", json!(crc_expected))
                 .with_field("crc_ok", json!(crc_ok))
                 .with_field("ack", json!(ack))
+                .with_field("form_ok", json!(form_ok))
+                .with_field("stuff_bits", json!(self.stuff_bits)),
+            last_pos,
+        ))
+    }
+
+    /// Read one bit of the CAN FD CRC field, where dynamic stuffing does not apply.
+    fn next_crc_field_bit(&mut self) -> std::result::Result<u8, BitStop> {
+        let (bit, _) = self.next_raw_bit()?;
+        self.run_bit = bit;
+        Ok(bit)
+    }
+
+    /// Read a fixed stuff bit of the CAN FD CRC field. Returns whether it is, as required,
+    /// the inverse of the bit before it.
+    fn take_fixed_stuff_bit(&mut self) -> std::result::Result<bool, BitStop> {
+        let previous = self.run_bit;
+        Ok(self.next_crc_field_bit()? != previous)
+    }
+
+    /// Read the rest of a CAN FD frame, from the bit after FDF. On success: the frame and
+    /// the sample point of its last EOF bit.
+    ///
+    /// Layout after FDF (ISO 11898-1:2015): res, BRS, ESI, DLC, data (0..=64 bytes), then
+    /// the CRC field, which has a fixed stuff bit before its first bit and after every
+    /// fourth bit and consists of the stuff count (3 bits, Gray coded), its parity bit and
+    /// CRC-17 (up to 16 data bytes) or CRC-21. The bit rate switches at the sample point of
+    /// the BRS bit and back at the sample point of the CRC delimiter.
+    fn read_fd_frame(
+        &mut self,
+        sof: u64,
+        cfg: &CanConfig,
+        id: u32,
+        extended: bool,
+    ) -> std::result::Result<(DecodedFrame, u64), BitStop> {
+        let end = self.sampler.end();
+        let (res, _) = self.next_destuffed_bit()?;
+        if res == 1 {
+            return Err(BitStop::FdFrame {
+                id,
+                extended,
+                reason: FdUnsupported::ReservedBitRecessive,
+            });
+        }
+        let (brs, _) = self.next_destuffed_bit()?;
+        let brs = brs == 1;
+        if brs {
+            if cfg.data_bit_samples < 2.0 {
+                return Err(BitStop::FdFrame {
+                    id,
+                    extended,
+                    reason: FdUnsupported::DataBitrateTooHigh,
+                });
+            }
+            self.clock
+                .switch_timing_at_sample_point(cfg.data_bit_samples, cfg.data_sample_point_frac);
+        }
+        let (esi, _) = self.next_destuffed_bit()?;
+        let esi = esi == 1;
+
+        let (dlc_u32, _) = self.read_destuffed_bits(4)?;
+        let dlc = dlc_u32 as u8;
+        let data_len = can_fd_dlc_to_len(dlc);
+        let mut data = Vec::with_capacity(data_len);
+        for _ in 0..data_len {
+            let (b, _) = self.read_destuffed_bits(8)?;
+            data.push(b as u8);
+        }
+
+        // CRC field. If the data field ends on a five-bit run, no dynamic stuff bit follows:
+        // the first fixed stuff bit takes its place.
+        self.crc_enabled = false;
+        let mut fixed_stuff_ok = self.take_fixed_stuff_bit()?;
+        let mut gray = 0u8;
+        let mut ones = 0u8;
+        for _ in 0..3 {
+            let bit = self.next_crc_field_bit()?;
+            self.fd_crc_feed(bit);
+            gray = (gray << 1) | bit;
+            ones += bit;
+        }
+        let parity = self.next_crc_field_bit()?;
+        self.fd_crc_feed(parity);
+        // Even parity over the three count bits and the parity bit.
+        let stuff_count_parity_ok = (ones + parity).is_multiple_of(2);
+        let stuff_count = gray_to_stuff_count(gray);
+        let stuff_count_expected = (self.stuff_bits % 8) as u8;
+        let stuff_count_ok = stuff_count == stuff_count_expected;
+
+        let (crc_bits, crc_expected) = if data_len <= 16 {
+            (17u32, self.fd_crc17)
+        } else {
+            (21u32, self.fd_crc21)
+        };
+        let mut crc_rx = 0u32;
+        for i in 0..crc_bits {
+            if i % 4 == 0 {
+                fixed_stuff_ok &= self.take_fixed_stuff_bit()?;
+            }
+            crc_rx = (crc_rx << 1) | u32::from(self.next_crc_field_bit()?);
+        }
+        let crc_ok = crc_rx == crc_expected;
+
+        // CRC delimiter: sampled in the data phase; the nominal bit rate resumes at its
+        // sample point.
+        self.run_len = 0;
+        let (crc_delim, _) = self.next_raw_bit()?;
+        if brs {
+            self.clock
+                .switch_timing_at_sample_point(cfg.bit_samples, cfg.sample_point_frac);
+        }
+        let (ack_slot, _) = self.next_raw_bit()?;
+        let (mut ack_delim, _) = self.next_raw_bit()?;
+        // CAN FD receivers accept an ACK that is two bits long (acknowledging nodes are
+        // not exactly in phase after the data phase): a dominant bit after a dominant ACK
+        // slot is still ACK, and the delimiter follows it.
+        let long_ack = ack_slot == 0 && ack_delim == 0;
+        if long_ack {
+            ack_delim = self.next_raw_bit()?.0;
+        }
+        let mut eof_ok = true;
+        let mut last_pos = self.clock.cell_start() as u64;
+        for _ in 0..7 {
+            let (eb, pos) = self.next_raw_bit()?;
+            if eb != 1 {
+                eof_ok = false;
+            }
+            last_pos = pos;
+        }
+
+        let ack = ack_slot == 0;
+        let form_ok = crc_delim == 1 && ack_delim == 1 && eof_ok && fixed_stuff_ok;
+        let frame_end = ((last_pos as f64) + cfg.bit_samples * (1.0 - cfg.sample_point_frac))
+            .round()
+            .min(end as f64) as u64;
+
+        let id_hex = format_can_id(id, extended);
+        let data_hex: Vec<String> = data.iter().map(|b| format!("{b:02X}")).collect();
+        let data_str = data_hex.join(" ");
+
+        // A wrong stuff count (or its parity) is a CRC error in ISO 11898-1.
+        let (frame_type, severity, suffix) = if !crc_ok {
+            ("crc_error", FrameSeverity::Error, " (CRC ERR)")
+        } else if !stuff_count_ok || !stuff_count_parity_ok {
+            ("crc_error", FrameSeverity::Error, " (STUFF COUNT ERR)")
+        } else if !form_ok {
+            ("form_error", FrameSeverity::Error, " (FORM ERR)")
+        } else if !ack {
+            ("can_fd_frame", FrameSeverity::Warning, " (NACK)")
+        } else {
+            ("can_fd_frame", FrameSeverity::Normal, "")
+        };
+
+        let ext_tag = if extended { "X" } else { "" };
+        let brs_tag = if brs { " BRS" } else { "" };
+        let esi_tag = if esi { " ESI" } else { "" };
+        let label = if data_str.is_empty() {
+            format!("{id_hex}{ext_tag} FD{brs_tag}{esi_tag} [{data_len}]{suffix}")
+        } else {
+            format!("{id_hex}{ext_tag} FD{brs_tag}{esi_tag} [{data_len}] {data_str}{suffix}")
+        };
+
+        Ok((
+            DecodedFrame::new(sof, frame_end.max(sof + 1), frame_type, label)
+                .with_severity(severity)
+                .with_field("id", json!(id))
+                .with_field("id_hex", json!(id_hex))
+                .with_field("extended", json!(extended))
+                .with_field("rtr", json!(false))
+                .with_field("fd", json!(true))
+                .with_field("brs", json!(brs))
+                .with_field("esi", json!(esi))
+                .with_field("dlc", json!(dlc))
+                .with_field("length", json!(data_len))
+                .with_field("data", json!(data))
+                .with_field("data_hex", json!(data_str))
+                .with_field("crc", json!(crc_rx))
+                .with_field("crc_expected", json!(crc_expected))
+                .with_field("crc_ok", json!(crc_ok))
+                .with_field("crc_bits", json!(crc_bits))
+                .with_field("stuff_count", json!(stuff_count))
+                .with_field("stuff_count_expected", json!(stuff_count_expected))
+                .with_field("stuff_count_ok", json!(stuff_count_ok))
+                .with_field("stuff_count_parity_ok", json!(stuff_count_parity_ok))
+                .with_field("fixed_stuff_ok", json!(fixed_stuff_ok))
+                .with_field("ack", json!(ack))
+                .with_field("long_ack", json!(long_ack))
                 .with_field("form_ok", json!(form_ok))
                 .with_field("stuff_bits", json!(self.stuff_bits)),
             last_pos,
@@ -557,7 +859,7 @@ fn can_frames<'a>(
         // means this was not a frame start: wait for the bus to go idle and start over
         // from a real SOF, without reporting anything.
         let believable = in_sync
-            || matches!(&parse_res, Ok((frame, _)) if frame.frame_type == "can_frame")
+            || matches!(&parse_res, Ok((frame, _)) if matches!(frame.frame_type.as_str(), "can_frame" | "can_fd_frame"))
             || matches!(&parse_res, Err(BitStop::EndOfCapture));
         if !believable {
             let (resume, _) =
@@ -578,9 +880,9 @@ fn can_frames<'a>(
                 synced = true;
                 out.emit(frame)?;
             }
-            Err(BitStop::FdFrame { id, extended }) => {
-                // CAN FD: the rest of the frame uses a different layout, CRC and possibly
-                // a different bit rate. Say so, then skip to the end of the frame.
+            Err(BitStop::FdFrame { id, extended, reason }) => {
+                // A CAN FD (or later) frame that cannot be decoded. Say so, then skip to
+                // the end of the frame.
                 let (resume, idle_start) =
                     skip_to_idle(capture, edges, ch, sof + 1, end, dom_raw_level, idle_needed)?;
                 // The bus goes recessive for good after the ACK slot; ACK delimiter and
@@ -589,22 +891,34 @@ fn can_frames<'a>(
                     .min(end)
                     .max(sof + 1);
                 let id_hex = format_can_id(id, extended);
+                let (reason_id, label) = match reason {
+                    FdUnsupported::ReservedBitRecessive => (
+                        "reserved_bit_recessive",
+                        format!(
+                            "Frame {id_hex} — the bit after FDF is recessive (CAN XL or a later format): not supported by this decoder"
+                        ),
+                    ),
+                    FdUnsupported::DataBitrateTooHigh => (
+                        "data_bitrate_too_high",
+                        format!(
+                            "CAN FD frame {id_hex} — not decoded: it switches to the data bitrate ({} bit/s), which needs a sample rate of at least {} Hz",
+                            cfg.data_bitrate,
+                            cfg.data_bitrate.saturating_mul(2)
+                        ),
+                    ),
+                };
                 cursor = resume.max(frame_end.min(end));
                 prev_frame_end = None;
                 synced = true;
                 out.emit(
-                    DecodedFrame::new(
-                        sof,
-                        frame_end,
-                        "can_fd",
-                        format!("CAN FD frame {id_hex} — not supported by this decoder"),
-                    )
-                    .with_severity(FrameSeverity::Warning)
-                    .with_field("id", json!(id))
-                    .with_field("id_hex", json!(id_hex))
-                    .with_field("extended", json!(extended))
-                    .with_field("fd", json!(true))
-                    .with_field("supported", json!(false)),
+                    DecodedFrame::new(sof, frame_end, "can_fd", label)
+                        .with_severity(FrameSeverity::Warning)
+                        .with_field("id", json!(id))
+                        .with_field("id_hex", json!(id_hex))
+                        .with_field("extended", json!(extended))
+                        .with_field("fd", json!(true))
+                        .with_field("supported", json!(false))
+                        .with_field("reason", json!(reason_id)),
                 )?;
             }
             Err(BitStop::StuffError { pos: err_pos, level }) => {

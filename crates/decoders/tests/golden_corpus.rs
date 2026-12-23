@@ -14,7 +14,10 @@
 mod common;
 
 use bus_badger_core::DecodedFrame;
-use common::{golden_names, load_capture, load_golden, run_decoder, Golden};
+use common::{
+    can_fd_crc_field, can_fd_reference_bits, golden_names, load_capture, load_golden, run_decoder,
+    Golden,
+};
 use serde_json::Value;
 
 /// One decoded fact in the vocabulary shared by both tools.
@@ -400,9 +403,19 @@ fn normalise_can_expected(golden: &Golden, end_tolerance: u64) -> Vec<Event> {
         .map(|ev| {
             assert_eq!(kind(ev), "frame", "unknown can golden event kind");
             if ev["fd"].as_bool() == Some(true) {
-                // Deliberate difference: sigrok decodes CAN FD; this decoder is CAN 2.0 only
-                // and must say so explicitly instead of reporting a CRC or stuff error.
-                return Event::new("can_fd_frame_not_supported").at("start", u(ev, "s"), 0);
+                return Event::new(can_fd_frame_facts(
+                    u(ev, "id"),
+                    ev["ext"].as_bool().expect("ext"),
+                    ev["brs"].as_bool().expect("brs"),
+                    ev["esi"].as_bool().expect("esi"),
+                    u(ev, "dlc"),
+                    &value_list(&ev["data"]),
+                    u(ev, "crc"),
+                    ev["crc_type"].as_str().expect("crc_type"),
+                    ev["ack"].as_bool().expect("ack"),
+                ))
+                .at("start", u(ev, "s"), 0)
+                .at("end", u(ev, "e"), end_tolerance);
             }
             Event::new(can_frame_facts(
                 u(ev, "id"),
@@ -434,10 +447,72 @@ fn normalise_can_actual(frames: &[DecodedFrame], end_tolerance: u64) -> Vec<Even
             ))
             .at("start", f.start_sample, 0)
             .at("end", f.end_sample, end_tolerance),
-            "can_fd" => Event::new("can_fd_frame_not_supported").at("start", f.start_sample, 0),
+            "can_fd_frame" => {
+                let data = value_list(&f.fields["data"]);
+                let crc_bits = field_u64(f, "crc_bits") as u32;
+                // The oracle reports the CRC field as transmitted, fixed stuff bits and all.
+                // Rebuild that from what we decoded; it only works for a field without
+                // errors, which is what `can_fd_frame` says it is.
+                assert!(field_bool(f, "stuff_count_parity_ok") && field_bool(f, "fixed_stuff_ok"));
+                let crc_field = can_fd_crc_field(
+                    can_fd_last_bit_before_crc_field(field_u64(f, "dlc"), &data),
+                    field_u64(f, "stuff_count") as u8,
+                    field_u64(f, "crc"),
+                    crc_bits,
+                );
+                Event::new(can_fd_frame_facts(
+                    field_u64(f, "id"),
+                    field_bool(f, "extended"),
+                    field_bool(f, "brs"),
+                    field_bool(f, "esi"),
+                    field_u64(f, "dlc"),
+                    &data,
+                    crc_field,
+                    &format!("CRC-{crc_bits}"),
+                    field_bool(f, "ack"),
+                ))
+                .at("start", f.start_sample, 0)
+                .at("end", f.end_sample, end_tolerance)
+            }
             other => Event::new(format!("{other} ({})", f.label)).at("start", f.start_sample, 0),
         })
         .collect()
+}
+
+// ---- CAN FD ----
+//
+// Deliberate difference: libsigrokdecode does not take the CAN FD CRC field apart. Its "CRC-17
+// sequence" / "CRC-21 sequence" value is the whole field as transmitted: a fixed stuff bit,
+// the stuff count (3 bits, Gray coded) and its parity bit, then the CRC with a fixed stuff bit
+// before every group of four bits (27 or 32 bits in total). It verifies none of it. We report
+// stuff count, parity, CRC and the validity of the fixed stuff bits separately and check all
+// of them. To compare, the transmitted field is rebuilt from our decoded values
+// (`common::can_fd_crc_field`); and `can_fd_real_frames_carry_the_crc_the_standard_prescribes`
+// computes what the field must be from the frame contents alone, independently of both
+// decoders.
+
+#[allow(clippy::too_many_arguments)]
+fn can_fd_frame_facts(
+    id: u64,
+    ext: bool,
+    brs: bool,
+    esi: bool,
+    dlc: u64,
+    data: &[u64],
+    crc_field: u64,
+    crc_type: &str,
+    ack: bool,
+) -> String {
+    format!(
+        "fd_frame id=0x{id:X} ext={ext} brs={brs} esi={esi} dlc={dlc} data=[{}] crc_field=0x{crc_field:X} ({crc_type}) ack={ack}",
+        hex_list(data)
+    )
+}
+
+/// The last bit of the data field (of the DLC when there is no data): the bit the first
+/// fixed stuff bit of the CRC field is the inverse of.
+fn can_fd_last_bit_before_crc_field(dlc: u64, data: &[u64]) -> u8 {
+    (data.last().copied().unwrap_or(dlc) & 1) as u8
 }
 
 /// CRC-15 of a CAN frame for the test side, written as polynomial long division so that it
@@ -1076,7 +1151,25 @@ const CAN_CASES: &[&str] = &[
     "can_mcp2515_125k_bus_load_25percent",
     "can_nmea2000_250k_undersampled",
     "can_fd_std_without_brs_8",
+    "can_fd_std_brs_8",
+    "can_fd_std_without_brs_64",
+    "can_fd_std_brs_64",
+    "can_fd_ext_without_brs_8",
     "can_fd_ext_brs_8",
+    "can_fd_ext_without_brs_64",
+    "can_fd_ext_brs_64",
+];
+
+/// The CAN FD captures: one frame each, sent by a PEAK PCAN-USB Pro FD in ISO mode.
+const CAN_FD_CASES: &[&str] = &[
+    "can_fd_std_without_brs_8",
+    "can_fd_std_brs_8",
+    "can_fd_std_without_brs_64",
+    "can_fd_std_brs_64",
+    "can_fd_ext_without_brs_8",
+    "can_fd_ext_brs_8",
+    "can_fd_ext_without_brs_64",
+    "can_fd_ext_brs_64",
 ];
 
 /// CAN cases compared by `check_can_undersampled_case` instead of event by event.
@@ -1142,6 +1235,55 @@ fn can_undersampled_capture_recovers_every_frame_the_oracle_received_intact() {
             ours_valid_not_in_oracle: 3,
         }
     );
+}
+
+/// Known-answer test for CRC-17, CRC-21, the stuff count and the fixed stuff bits against
+/// real hardware: for each real CAN FD frame, the CRC field the standard prescribes for its
+/// contents (computed by `common::can_fd_reference_bits`, which shares nothing with the decoder)
+/// must be the field that was on the wire (as the oracle read it), and the decoder must have
+/// taken that field apart correctly.
+#[test]
+fn can_fd_real_frames_carry_the_crc_the_standard_prescribes() {
+    let (mut crc17_frames, mut crc21_frames) = (0, 0);
+    for name in CAN_FD_CASES {
+        let golden = load_golden(name);
+        let frames = run_decoder(&golden);
+        assert_eq!((golden.events.len(), frames.len()), (1, 1), "{name}");
+        let (ev, frame) = (&golden.events[0], &frames[0]);
+        let data = value_list(&ev["data"]);
+        let expected = can_fd_reference_bits(
+            u(ev, "id") as u32,
+            ev["ext"].as_bool().unwrap(),
+            ev["brs"].as_bool().unwrap(),
+            ev["esi"].as_bool().unwrap(),
+            u(ev, "dlc") as u8,
+            &data.iter().map(|b| *b as u8).collect::<Vec<u8>>(),
+        );
+        let stuff_bits = expected.stuff_bits;
+        assert_eq!(
+            u(ev, "crc"),
+            expected.crc_field,
+            "{name}: CRC field on the wire (oracle) vs. the one computed from the frame contents"
+        );
+
+        assert_eq!(frame.frame_type, "can_fd_frame", "{name}: {frame:?}");
+        assert_eq!(frame.severity, bus_badger_core::FrameSeverity::Normal, "{name}");
+        assert_eq!(field_u64(frame, "stuff_bits") as usize, stuff_bits, "{name}");
+        assert_eq!(field_u64(frame, "stuff_count") as usize, stuff_bits % 8, "{name}");
+        assert_eq!(field_u64(frame, "stuff_count_expected") as usize, stuff_bits % 8, "{name}");
+        assert_eq!(field_u64(frame, "crc"), field_u64(frame, "crc_expected"), "{name}");
+        for flag in ["crc_ok", "stuff_count_ok", "stuff_count_parity_ok", "fixed_stuff_ok", "form_ok", "ack"] {
+            assert!(field_bool(frame, flag), "{name}: {flag}");
+        }
+        assert_eq!(field_u64(frame, "length") as usize, data.len(), "{name}");
+        match field_u64(frame, "crc_bits") {
+            17 => crc17_frames += 1,
+            21 => crc21_frames += 1,
+            other => panic!("{name}: crc_bits {other}"),
+        }
+    }
+    // Four frames with 8 data bytes (CRC-17) and four with 64 (CRC-21).
+    assert_eq!((crc17_frames, crc21_frames), (4, 4));
 }
 
 /// The parts of the 1-Wire captures the oracle cannot vouch for, checked another way.

@@ -1,7 +1,21 @@
 {
+  "can_fd_ext_brs_64": {
+    "blocks": [
+      "c301d220e042abf7"
+    ],
+    "frames": 1
+  },
+  "can_fd_ext_brs_64@middle": {
+    "blocks": [],
+    "frames": 0
+  },
+  "can_fd_ext_brs_64@tail": {
+    "blocks": [],
+    "frames": 0
+  },
   "can_fd_ext_brs_8": {
     "blocks": [
-      "10b667d19f24f979"
+      "a700906ef2b8e6be"
     ],
     "frames": 1
   },
@@ -13,9 +27,79 @@
     "blocks": [],
     "frames": 0
   },
+  "can_fd_ext_without_brs_64": {
+    "blocks": [
+      "8275beb24f09a15d"
+    ],
+    "frames": 1
+  },
+  "can_fd_ext_without_brs_64@middle": {
+    "blocks": [],
+    "frames": 0
+  },
+  "can_fd_ext_without_brs_64@tail": {
+    "blocks": [],
+    "frames": 0
+  },
+  "can_fd_ext_without_brs_8": {
+    "blocks": [
+      "09eb37a6d567ec88"
+    ],
+    "frames": 1
+  },
+  "can_fd_ext_without_brs_8@middle": {
+    "blocks": [],
+    "frames": 0
+  },
+  "can_fd_ext_without_brs_8@tail": {
+    "blocks": [],
+    "frames": 0
+  },
+  "can_fd_std_brs_64": {
+    "blocks": [
+      "3235885e8483a8b5"
+    ],
+    "frames": 1
+  },
+  "can_fd_std_brs_64@middle": {
+    "blocks": [],
+    "frames": 0
+  },
+  "can_fd_std_brs_64@tail": {
+    "blocks": [],
+    "frames": 0
+  },
+  "can_fd_std_brs_8": {
+    "blocks": [
+      "5f24db58c401589e"
+    ],
+    "frames": 1
+  },
+  "can_fd_std_brs_8@middle": {
+    "blocks": [],
+    "frames": 0
+  },
+  "can_fd_std_brs_8@tail": {
+    "blocks": [],
+    "frames": 0
+  },
+  "can_fd_std_without_brs_64": {
+    "blocks": [
+      "588ff69e32aafa6f"
+    ],
+    "frames": 1
+  },
+  "can_fd_std_without_brs_64@middle": {
+    "blocks": [],
+    "frames": 0
+  },
+  "can_fd_std_without_brs_64@tail": {
+    "blocks": [],
+    "frames": 0
+  },
   "can_fd_std_without_brs_8": {
     "blocks": [
-      "45560c73805227f9"
+      "331c193ae0174f93"
     ],
     "frames": 1
   },
@@ -102,7 +186,7 @@
   },
   "demo_can_on_spi_clk_inverted": {
     "blocks": [
-      "4db0ca2ef08f4a79"
+      "221f0723aecd54db"
     ],
     "frames": 2
   },

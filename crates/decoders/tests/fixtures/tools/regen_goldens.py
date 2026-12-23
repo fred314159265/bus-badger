@@ -202,12 +202,21 @@ def convert_can(anns, case):
         elif cls == "reserved-bit":
             if t.startswith("Flexible data format: 1"):
                 cur["fd"] = True
+            elif t.startswith("Bit rate switch: "):
+                cur["brs"] = t.endswith(": 1")
+            elif t.startswith("Error state indicator: "):
+                cur["esi"] = t.endswith(": 1")
         elif cls == "dlc":
             cur["dlc"] = int(t.rsplit(" ", 1)[1])
         elif cls == "data":
             cur["data"].append(int(t.rsplit("0x", 1)[1], 16))
         elif cls == "crc-sequence":
+            # For a CAN FD frame the oracle does not take the CRC field apart: its value is
+            # the whole field as transmitted (stuff count, parity, CRC-17 or CRC-21, and the
+            # fixed stuff bits in between), 27 or 32 bits, first bit most significant.
             cur["crc"] = int(t.rsplit("0x", 1)[1], 16)
+            if cur["fd"]:
+                cur["crc_type"] = t.split(" ", 1)[0]
         elif cls == "ack-slot":
             cur["ack"] = t.endswith(": ACK")
         elif cls == "warning":
@@ -429,6 +438,36 @@ CASES = [
     dict(name="can_fd_ext_brs_8", proto="can", capture="can/can_fd_ext_brs_8.sr",
          upstream="can/can_fd/arbitrary_traffic/can_fd_ext_brs_8.sr",
          output="can/can_fd_ext_brs_8.output",
+         pd="can:can_rx=0:nominal_bitrate=1000000",
+         channels={"rx": 0}, options={"bitrate": 1000000}),
+    dict(name="can_fd_std_brs_8", proto="can", capture="can/can_fd_std_brs_8.sr",
+         upstream="can/can_fd/arbitrary_traffic/can_fd_std_brs_8.sr",
+         output="can/can_fd_std_brs_8.output",
+         pd="can:can_rx=0:nominal_bitrate=1000000",
+         channels={"rx": 0}, options={"bitrate": 1000000}),
+    dict(name="can_fd_std_without_brs_64", proto="can", capture="can/can_fd_std_without_brs_64.sr",
+         upstream="can/can_fd/arbitrary_traffic/can_fd_std_without_brs_64.sr",
+         output="can/can_fd_std_without_brs_64.output",
+         pd="can:can_rx=0:nominal_bitrate=1000000",
+         channels={"rx": 0}, options={"bitrate": 1000000}),
+    dict(name="can_fd_std_brs_64", proto="can", capture="can/can_fd_std_brs_64.sr",
+         upstream="can/can_fd/arbitrary_traffic/can_fd_std_brs_64.sr",
+         output="can/can_fd_std_brs_64.output",
+         pd="can:can_rx=0:nominal_bitrate=1000000",
+         channels={"rx": 0}, options={"bitrate": 1000000}),
+    dict(name="can_fd_ext_without_brs_8", proto="can", capture="can/can_fd_ext_without_brs_8.sr",
+         upstream="can/can_fd/arbitrary_traffic/can_fd_ext_without_brs_8.sr",
+         output="can/can_fd_ext_without_brs_8.output",
+         pd="can:can_rx=0:nominal_bitrate=1000000",
+         channels={"rx": 0}, options={"bitrate": 1000000}),
+    dict(name="can_fd_ext_without_brs_64", proto="can", capture="can/can_fd_ext_without_brs_64.sr",
+         upstream="can/can_fd/arbitrary_traffic/can_fd_ext_without_brs_64.sr",
+         output="can/can_fd_ext_without_brs_64.output",
+         pd="can:can_rx=0:nominal_bitrate=1000000",
+         channels={"rx": 0}, options={"bitrate": 1000000}),
+    dict(name="can_fd_ext_brs_64", proto="can", capture="can/can_fd_ext_brs_64.sr",
+         upstream="can/can_fd/arbitrary_traffic/can_fd_ext_brs_64.sr",
+         output="can/can_fd_ext_brs_64.output",
          pd="can:can_rx=0:nominal_bitrate=1000000",
          channels={"rx": 0}, options={"bitrate": 1000000}),
     # ---- 1-Wire ----

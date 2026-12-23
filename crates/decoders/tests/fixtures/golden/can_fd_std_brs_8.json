@@ -1,0 +1,22 @@
+{
+  "name": "can_fd_std_brs_8",
+  "decoder": "can",
+  "capture": "can/can_fd_std_brs_8.sr",
+  "channels": {
+    "rx": 0
+  },
+  "options": {
+    "bitrate": 1000000
+  },
+  "oracle": {
+    "implementation": "libsigrokdecode (sigrok protocol decoders)",
+    "capture_source": "sigrok-dumps@0ad13477abc9:can/can_fd/arbitrary_traffic/can_fd_std_brs_8.sr",
+    "expected_output_source": "sigrok-test@fc52cda196a4:decoder/test/can/can_fd_std_brs_8.output",
+    "decoder_stack": "can:can_rx=0:nominal_bitrate=1000000",
+    "equivalent_sigrok_cli": "sigrok-cli -i can/can_fd/arbitrary_traffic/can_fd_std_brs_8.sr -P can:can_rx=0:nominal_bitrate=1000000 --protocol-decoder-samplenum -A can",
+    "generated_by": "tools/regen_goldens.py (re-shapes the oracle dump; see README.md)"
+  },
+  "events": [
+    {"k":"frame","s":1014,"ext":false,"fd":true,"rtr":false,"data":[0,1,2,3,4,5,6,7],"id":66,"brs":true,"esi":false,"dlc":8,"crc":29013437,"crc_type":"CRC-17","ack":true,"e":9031}
+  ]
+}

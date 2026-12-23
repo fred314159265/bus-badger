@@ -1,0 +1,22 @@
+{
+  "name": "can_fd_ext_brs_64",
+  "decoder": "can",
+  "capture": "can/can_fd_ext_brs_64.sr",
+  "channels": {
+    "rx": 0
+  },
+  "options": {
+    "bitrate": 1000000
+  },
+  "oracle": {
+    "implementation": "libsigrokdecode (sigrok protocol decoders)",
+    "capture_source": "sigrok-dumps@0ad13477abc9:can/can_fd/arbitrary_traffic/can_fd_ext_brs_64.sr",
+    "expected_output_source": "sigrok-test@fc52cda196a4:decoder/test/can/can_fd_ext_brs_64.output",
+    "decoder_stack": "can:can_rx=0:nominal_bitrate=1000000",
+    "equivalent_sigrok_cli": "sigrok-cli -i can/can_fd/arbitrary_traffic/can_fd_ext_brs_64.sr -P can:can_rx=0:nominal_bitrate=1000000 --protocol-decoder-samplenum -A can",
+    "generated_by": "tools/regen_goldens.py (re-shapes the oracle dump; see README.md)"
+  },
+  "events": [
+    {"k":"frame","s":4998,"ext":true,"fd":true,"rtr":false,"data":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63],"id":66,"brs":true,"esi":false,"dlc":15,"crc":2058532173,"crc_type":"CRC-21","ack":true,"e":38669}
+  ]
+}
