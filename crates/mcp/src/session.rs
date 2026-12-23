@@ -3,7 +3,10 @@ use bus_badger_core::{
     DecodedFrame, Edge, FrameSeverity, GlitchMode, GlitchPulse, PulseMeasurement, SummaryBin,
 };
 use bus_badger_decoders::{DecodeRequest, DecoderMeta, DecoderRegistry};
-use bus_badger_driver_api::{CaptureConfig, DeviceInfo, DriverRegistry, DriverSummary};
+use bus_badger_driver_api::{
+    AccessStatus, CaptureConfig, DeviceDiagnostic, DeviceInfo, DriverDiagnostics, DriverRegistry,
+    DriverSummary, ScanFailure,
+};
 use bus_badger_script_runtime::{
     ScriptDecoder, ScriptDecoderKind, ScriptDecoderMeta, ScriptDiagnostic,
 };
@@ -281,6 +284,119 @@ pub struct BusChannelRef {
     pub name: String,
 }
 
+/// One thing `doctor` found wrong, with the single action that fixes it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DoctorIssue {
+    pub driver_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    /// `"scan_error"`, `"host_check"`, or a device access status such as
+    /// `"permission_denied"`, `"busy"`, `"wrong_os_driver"`, `"firmware_missing"`, `"other"`.
+    pub kind: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+/// What every registered driver reported about its own health, folded into one verdict.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DoctorDiagnosis {
+    /// `true` only when every driver could scan, every host-side prerequisite is present
+    /// and every detected device could be opened and claimed.
+    pub ok: bool,
+    pub drivers: Vec<DriverDiagnostics>,
+    pub scan_errors: Vec<ScanFailure>,
+    pub device_checks: Vec<DeviceDiagnostic>,
+    pub issues: Vec<DoctorIssue>,
+}
+
+impl DoctorDiagnosis {
+    /// Fold per-driver diagnostics into the overall verdict and a flat list of issues.
+    pub fn from_drivers(drivers: Vec<DriverDiagnostics>) -> Self {
+        let mut scan_errors = Vec::new();
+        let mut device_checks = Vec::new();
+        let mut issues = Vec::new();
+        for d in &drivers {
+            if let Some(err) = &d.scan_error {
+                scan_errors.push(ScanFailure {
+                    driver_id: d.driver_id.clone(),
+                    error: err.clone(),
+                });
+                issues.push(DoctorIssue {
+                    driver_id: d.driver_id.clone(),
+                    device_id: None,
+                    kind: "scan_error".into(),
+                    summary: format!(
+                        "The {} driver could not look for devices: {err}",
+                        d.driver_name
+                    ),
+                    fix: Some(scan_error_fix().to_string()),
+                });
+            }
+            for check in d.checks.iter().filter(|c| !c.ok) {
+                issues.push(DoctorIssue {
+                    driver_id: d.driver_id.clone(),
+                    device_id: None,
+                    kind: "host_check".into(),
+                    summary: check.detail.clone(),
+                    fix: check.fix.clone(),
+                });
+            }
+            for dev in &d.devices {
+                device_checks.push(dev.clone());
+                if dev.status != AccessStatus::Ok {
+                    issues.push(DoctorIssue {
+                        driver_id: d.driver_id.clone(),
+                        device_id: Some(dev.device_id.clone()),
+                        kind: dev.status.as_str().into(),
+                        summary: dev.detail.clone(),
+                        fix: dev.fix.clone(),
+                    });
+                }
+            }
+        }
+        Self {
+            ok: drivers.iter().all(DriverDiagnostics::is_ok),
+            drivers,
+            scan_errors,
+            device_checks,
+            issues,
+        }
+    }
+
+    /// Add the diagnosis to a `doctor` JSON object: sets `ok` and adds the
+    /// `driver_diagnostics`, `scan_errors`, `device_checks` and `issues` fields.
+    pub fn merge_into(&self, doctor_json: &mut Value) {
+        if let Some(obj) = doctor_json.as_object_mut() {
+            obj.insert("ok".into(), json!(self.ok));
+            obj.insert("driver_diagnostics".into(), json!(self.drivers));
+            obj.insert("scan_errors".into(), json!(self.scan_errors));
+            obj.insert("device_checks".into(), json!(self.device_checks));
+            obj.insert("issues".into(), json!(self.issues));
+        }
+    }
+}
+
+fn scan_error_fix() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "Check that USB is available to this process (`ls /sys/bus/usb/devices`); inside a container or sandbox, pass the USB bus through."
+    } else {
+        "Check that USB is available to this process and retry; if it persists, attach `bus-badger-cli doctor --bundle doctor.zip` to a bug report."
+    }
+}
+
+/// One-line, OS-specific USB setup note kept for the pre-existing `usb_hint` doctor field.
+/// The per-device `device_checks` / `issues` fields carry the actual diagnosis.
+pub fn usb_setup_note() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Windows: analyzers must be bound to WinUSB (use Zadig if DSView's legacy libusbK/libusb-win32 driver is installed). See `device_checks` for what is bound now."
+    } else if cfg!(target_os = "linux") {
+        "Linux: install the udev rules printed by `bus-badger-cli doctor --print-udev-rules` into /etc/udev/rules.d/60-bus-badger.rules. See `device_checks` for whether each device is accessible now."
+    } else {
+        "macOS: native IOKit USB access via nusb requires no extra kernel extensions. See `device_checks` for whether each device is accessible now."
+    }
+}
+
 struct CaptureSlot {
     store: CaptureStore,
     session_json: Option<String>,
@@ -444,6 +560,17 @@ impl SessionEngine {
 
     pub async fn scan_devices(&self) -> Vec<DeviceInfo> {
         self.drivers.scan_all().await
+    }
+
+    /// Scan every driver, keeping the error of each driver that could not enumerate.
+    pub async fn scan_devices_detailed(&self) -> bus_badger_driver_api::ScanReport {
+        self.drivers.scan_all_detailed().await
+    }
+
+    /// Run every driver's own diagnostics (host prerequisites plus a non-destructive
+    /// open + claim of each detected device) and fold them into one verdict.
+    pub async fn diagnose(&self) -> DoctorDiagnosis {
+        DoctorDiagnosis::from_drivers(self.drivers.diagnose_all().await)
     }
 
     pub async fn capture(
@@ -1509,20 +1636,9 @@ impl SessionEngine {
             })
             .collect();
 
-        let usb_hint = if cfg!(target_os = "windows") {
-            "Windows: nusb requires WinUSB bound to DSLogic/FX2LP devices (use Zadig if DSView's legacy libusbK/libusb-win32 driver is installed)."
-        } else if cfg!(target_os = "linux") {
-            "Linux: add udev rules granting user access to VID 2a0e (DSLogic) and 0925/1d50/04b4 (FX2LP)."
-        } else {
-            "macOS: native IOKit USB access via nusb requires no extra kernel extensions."
-        };
+        let diagnosis = self.diagnose().await;
 
-        let all_bitstreams_ok = dslogic_bitstreams
-            .iter()
-            .all(|b| b.get("available").and_then(Value::as_bool) == Some(true));
-
-        json!({
-            "ok": all_bitstreams_ok,
+        let mut report = json!({
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "allow_live_hardware_capture": crate::activity::is_live_hardware_capture_allowed(),
@@ -1532,8 +1648,12 @@ impl SessionEngine {
             "dslogic_bitstreams": dslogic_bitstreams,
             "fx2lafw_profiles": fx2_profiles,
             "detected_devices": devices,
-            "usb_hint": usb_hint
-        })
+            "usb_hint": usb_setup_note()
+        });
+        // `ok` is the drivers' own verdict: scans worked, host prerequisites are present
+        // and every detected device could actually be opened and claimed.
+        diagnosis.merge_into(&mut report);
+        report
     }
 }
 

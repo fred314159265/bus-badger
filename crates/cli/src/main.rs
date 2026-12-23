@@ -283,6 +283,11 @@ enum Commands {
         /// Include a .sr capture in the diagnostic bundle (requires `--bundle`, max 25 MiB)
         #[arg(long, value_name = "SR_PATH")]
         include_capture: Option<PathBuf>,
+
+        /// Print the Linux udev rules for every supported analyzer and exit
+        /// (install as /etc/udev/rules.d/60-bus-badger.rules)
+        #[arg(long, conflicts_with_all = ["json", "bundle", "include_capture"])]
+        print_udev_rules: bool,
     },
 
     /// Run the headless MCP JSON-RPC 2.0 server over stdio
@@ -628,13 +633,23 @@ async fn main() -> Result<()> {
             json,
             bundle,
             include_capture,
+            print_udev_rules,
         } => {
+            if print_udev_rules {
+                // Exactly the bytes of packaging/linux/60-bus-badger.rules, so the output
+                // can be piped straight into /etc/udev/rules.d/.
+                print!("{}", bus_badger_drivers::udev::udev_rules());
+                return Ok(());
+            }
             if bundle.is_none() && include_capture.is_some() {
                 bail!("--include-capture requires --bundle <PATH>");
             }
             let drivers = engine.list_drivers();
             let devices = engine.scan_devices().await;
             let decoders = engine.list_decoders();
+            // Each driver's own verdict: host prerequisites plus a non-destructive
+            // open + claim of every detected device.
+            let diagnosis = engine.diagnose().await;
 
             let dslogic_bitstreams: Vec<Value> = bus_badger_drivers::dslogic::profiles::DSLOGIC_PROFILES
                 .iter()
@@ -666,20 +681,9 @@ async fn main() -> Result<()> {
                 })
                 .collect();
 
-            let usb_hint = if cfg!(target_os = "windows") {
-                "Windows: nusb requires WinUSB bound to DSLogic/FX2LP devices (use Zadig if DSView's legacy libusbK/libusb-win32 driver is installed)."
-            } else if cfg!(target_os = "linux") {
-                "Linux: add udev rules granting user access to VID 2a0e (DSLogic) and 0925/1d50/04b4 (FX2LP)."
-            } else {
-                "macOS: native IOKit USB access via nusb requires no extra kernel extensions."
-            };
+            let usb_hint = bus_badger_mcp::session::usb_setup_note();
 
-            let all_bitstreams_ok = dslogic_bitstreams
-                .iter()
-                .all(|b| b.get("available").and_then(Value::as_bool) == Some(true));
-
-            let doctor_json = serde_json::json!({
-                "ok": all_bitstreams_ok,
+            let mut doctor_json = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
@@ -690,6 +694,9 @@ async fn main() -> Result<()> {
                 "detected_devices": serde_json::to_value(&devices)?,
                 "usb_hint": usb_hint
             });
+            // Sets `ok` from the real result and adds `driver_diagnostics`, `scan_errors`,
+            // `device_checks` and `issues`.
+            diagnosis.merge_into(&mut doctor_json);
 
             if let Some(dest_path) = bundle {
                 use std::io::Read as _;
@@ -802,9 +809,38 @@ async fn main() -> Result<()> {
                 if !fx2_fw_status.all_installed {
                     println!("    Tip: run `bus-badger-cli firmware install` to download & cache sigrok fx2lafw firmware.");
                 }
-                println!("  Connected Devices: {}", devices.len());
-                for dev in &devices {
-                    println!("    - {} ({} {})", dev.id, dev.vendor, dev.model);
+                for failure in &diagnosis.scan_errors {
+                    println!(
+                        "  [FAIL] {} could not scan for devices: {}",
+                        failure.driver_id, failure.error
+                    );
+                }
+                println!("  Connected Devices: {}", diagnosis.device_checks.len());
+                for check in &diagnosis.device_checks {
+                    let ok = check.status == bus_badger_driver_api::AccessStatus::Ok;
+                    println!(
+                        "    [{}] {} ({}): {}",
+                        if ok { "OK" } else { "FAIL" },
+                        check.device_id,
+                        check.model,
+                        if ok {
+                            check.detail.as_str()
+                        } else {
+                            check.status.label()
+                        }
+                    );
+                }
+                if diagnosis.issues.is_empty() {
+                    println!("  Result: OK - no problems found.");
+                } else {
+                    println!("  Result: {} problem(s) found:", diagnosis.issues.len());
+                    for (i, issue) in diagnosis.issues.iter().enumerate() {
+                        let subject = issue.device_id.as_deref().unwrap_or(&issue.driver_id);
+                        println!("    {}. [{}] {}: {}", i + 1, issue.kind, subject, issue.summary);
+                        if let Some(fix) = &issue.fix {
+                            println!("       Fix: {fix}");
+                        }
+                    }
                 }
                 println!("  USB Setup Note: {usb_hint}");
             }

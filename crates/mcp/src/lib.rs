@@ -10,8 +10,8 @@ pub use activity::{
 };
 pub use server::{handle_raw_line, run_stdio_server};
 pub use session::{
-    AllDecodersInfo, CaptureSummary, DecodeQuery, DecodeRunResult, SessionEngine, SessionError,
-    SessionMarker,
+    AllDecodersInfo, CaptureSummary, DecodeQuery, DecodeRunResult, DoctorDiagnosis, DoctorIssue,
+    SessionEngine, SessionError, SessionMarker,
 };
 
 #[cfg(test)]

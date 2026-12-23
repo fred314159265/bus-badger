@@ -36,6 +36,18 @@ fn cli_end_to_end_doctor_devices_capture_info_glitches_and_decoders() {
         assert!(b["size_bytes"].as_u64().unwrap() > 100_000);
     }
     assert!(doctor["fx2lafw_profiles"].as_array().unwrap().len() >= 6);
+    // `ok` now comes from the drivers' own checks; the per-driver detail is alongside it.
+    assert_eq!(doctor["scan_errors"], serde_json::json!([]));
+    assert_eq!(doctor["issues"], serde_json::json!([]));
+    let driver_diags = doctor["driver_diagnostics"].as_array().unwrap();
+    assert_eq!(driver_diags.len(), 3);
+    let demo_check = doctor["device_checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["device_id"] == "demo:default")
+        .expect("demo device must be probed");
+    assert_eq!(demo_check["status"], "ok");
 
     // 2. `devices --json` lists demo, dslogic, fx2lafw drivers
     let devices = run_cli_json(&["devices", "--json"]);
@@ -503,4 +515,32 @@ fn cli_doctor_bundle_writes_valid_zip() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn cli_doctor_prints_the_packaged_udev_rules() {
+    let out = Command::new(cli_bin())
+        .args(["doctor", "--print-udev-rules"])
+        .output()
+        .expect("failed to execute bus-badger-cli");
+    assert!(out.status.success());
+    let printed = String::from_utf8(out.stdout).unwrap();
+
+    // Byte-identical to the file packagers ship, so piping it to /etc/udev/rules.d works.
+    let packaged = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packaging/linux/60-bus-badger.rules"),
+    )
+    .expect("packaging/linux/60-bus-badger.rules must exist");
+    assert_eq!(printed, packaged);
+
+    assert!(printed.contains("TAG+=\"uaccess\""));
+    assert!(!printed.contains("0666"));
+    assert!(printed.contains("ATTR{idVendor}==\"2a0e\""));
+
+    // It is a standalone action: combining it with report flags is a usage error.
+    let conflict = Command::new(cli_bin())
+        .args(["doctor", "--print-udev-rules", "--json"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
 }
