@@ -108,6 +108,7 @@ function defaultHandlers(): Map<string, CommandHandler> {
   h.set("watch_js_file", (a) => a.path);
   h.set("log_frontend_event", () => null);
   h.set("run_native_decoder", () => ({ frames: [], elapsed_ms: 0.5 }));
+  h.set("cancel_decode", () => 0);
   h.set("run_script_decoder", () => ({
     ok: true,
     frames: [],

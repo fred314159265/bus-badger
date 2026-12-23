@@ -145,6 +145,8 @@ export type PaletteDecoderKind =
   | "i2c"
   | "can"
   | "onewire"
+  | "i2s"
+  | "swd"
   | "js_hla"
   | "js_protocol";
 
@@ -152,8 +154,10 @@ const DECODER_LABELS: [PaletteDecoderKind, string][] = [
   ["i2c", "I2C"],
   ["spi", "SPI"],
   ["uart", "UART"],
-  ["can", "CAN"],
+  ["can", "CAN / CAN FD"],
   ["onewire", "1-Wire"],
+  ["i2s", "I2S"],
+  ["swd", "SWD"],
   ["js_hla", "JS high-level analyzer"],
   ["js_protocol", "JS protocol decoder"],
 ];

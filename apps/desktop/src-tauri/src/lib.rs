@@ -10,7 +10,7 @@ use bus_badger_core::{
     PulseMeasurement, SrLoadProgress, TriggerSpec,
 };
 mod telemetry;
-use bus_badger_decoders::{DecodeRequest, DecoderMeta, DecoderRegistry};
+use bus_badger_decoders::{DecodeControl, DecodeRequest, DecoderMeta, DecoderRegistry, StopReason};
 use bus_badger_driver_api::{
     CaptureConfig, CaptureMode, CaptureProgress, DeviceInfo, DriverRegistry,
 };
@@ -32,6 +32,9 @@ use tauri_plugin_dialog::DialogExt;
 use tokio::task::JoinHandle;
 
 const MAX_DESKTOP_LOG_BYTES: u64 = 2 * 1024 * 1024;
+/// Upper bound on frames returned from a single native decode in the desktop backend.
+/// Matches `script-runtime`'s 250k frame cap so IPC and the webview stay responsive.
+pub const DESKTOP_MAX_DECODE_FRAMES: usize = 250_000;
 
 static TELEMETRY_MANAGER: OnceLock<Arc<telemetry::TelemetryManager>> = OnceLock::new();
 static FRONTEND_CRASH_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -308,6 +311,7 @@ pub struct DesktopState {
     /// exactly its own watchers.
     watchers: Mutex<HashMap<(String, String), WatchEntry>>,
     active_captures: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    active_decodes: Mutex<HashMap<(String, String), Arc<AtomicBool>>>,
     path_grants: Mutex<PathGrants>,
     hardware_lock: tokio::sync::Mutex<()>,
 }
@@ -337,6 +341,7 @@ impl DesktopState {
             scripts: Arc::new(Mutex::new(HashMap::new())),
             watchers: Mutex::new(HashMap::new()),
             active_captures: Mutex::new(HashMap::new()),
+            active_decodes: Mutex::new(HashMap::new()),
             path_grants: Mutex::new(PathGrants::default()),
             hardware_lock: tokio::sync::Mutex::new(()),
         }
@@ -494,8 +499,61 @@ impl DesktopState {
         Ok(true)
     }
 
+    fn begin_decode(&self, session_id: &str, analyzer_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.active_decodes.lock() {
+            if let Some(prev) = map.insert(
+                (session_id.to_string(), analyzer_id.to_string()),
+                Arc::clone(&flag),
+            ) {
+                if !analyzer_id.is_empty() {
+                    prev.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        flag
+    }
+
+    fn finish_decode(&self, session_id: &str, analyzer_id: &str, flag: &Arc<AtomicBool>) {
+        if let Ok(mut map) = self.active_decodes.lock() {
+            let key = (session_id.to_string(), analyzer_id.to_string());
+            if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, flag)) {
+                map.remove(&key);
+            }
+        }
+    }
+
+    /// Signal cancellation to an in-flight native decode for `session_id`, or to all
+    /// decodes in that session when `analyzer_id` is `None` or empty. Returns the number
+    /// of active decodes signalled.
+    pub fn cancel_decode(&self, session_id: &str, analyzer_id: Option<&str>) -> usize {
+        let Ok(map) = self.active_decodes.lock() else {
+            return 0;
+        };
+        match analyzer_id.filter(|aid| !aid.is_empty()) {
+            Some(aid) => {
+                if let Some(flag) = map.get(&(session_id.to_string(), aid.to_string())) {
+                    flag.store(true, Ordering::Relaxed);
+                    1
+                } else {
+                    0
+                }
+            }
+            None => {
+                let mut count = 0;
+                for ((sid, _), flag) in map.iter() {
+                    if sid == session_id {
+                        flag.store(true, Ordering::Relaxed);
+                        count += 1;
+                    }
+                }
+                count
+            }
+        }
+    }
+
     /// Release everything a closed tab held: its capture stores (and their disk spool),
-    /// cached frames, any in-flight capture's cancel token, and its JS file watchers.
+    /// cached frames, any in-flight capture or decode cancel tokens, and its JS file watchers.
     /// Returns whether the session existed.
     pub fn close_session(&self, session_id: &str) -> bool {
         if let Ok(mut map) = self.active_captures.lock() {
@@ -503,6 +561,7 @@ impl DesktopState {
                 flag.store(true, Ordering::Relaxed);
             }
         }
+        self.cancel_decode(session_id, None);
         if let Ok(mut watchers) = self.watchers.lock() {
             watchers.retain(|(sid, _), entry| {
                 if sid == session_id {
@@ -668,6 +727,11 @@ impl std::ops::Deref for SharedFrames {
 pub struct NativeDecodeResponse {
     pub frames: SharedFrames,
     pub elapsed_ms: f64,
+    pub truncated: bool,
+    pub stop_reason: Option<&'static str>,
+    pub cancelled: bool,
+    pub max_frames: usize,
+    pub position_sample: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1648,7 +1712,7 @@ fn resolve_upstream(
     if let Some(hit) = cache_get(cache, &key) {
         return Ok(hit);
     }
-    let frames = match node.kind {
+    let (frames, cacheable) = match node.kind {
         UpstreamKind::Native => {
             let decoder_id = node.decoder_id.as_deref().ok_or_else(|| {
                 format!(
@@ -1665,8 +1729,12 @@ fn resolve_upstream(
                 start_sample: None,
                 end_sample: None,
             };
-            dec.decode(store, &req)
-                .map_err(|e| format!("upstream decoder '{decoder_id}' failed: {e}"))?
+            let mut out = Vec::new();
+            let control = DecodeControl::new().with_max_frames(DESKTOP_MAX_DECODE_FRAMES);
+            let summary = dec
+                .decode_stream(store, &req, &mut out, control)
+                .map_err(|e| format!("upstream decoder '{decoder_id}' failed: {e}"))?;
+            (out, summary.stop_reason == StopReason::Completed)
         }
         UpstreamKind::Script => {
             let source = node.source.as_deref().ok_or_else(|| {
@@ -1684,7 +1752,7 @@ fn resolve_upstream(
                 )
             })?;
             let input: &[DecodedFrame] = upstream.as_deref().map(Vec::as_slice).unwrap_or(&[]);
-            script
+            let frames = script
                 .run(store, &node.channels, &node.options, input)
                 .map_err(|e| {
                     format!(
@@ -1693,14 +1761,18 @@ fn resolve_upstream(
                         e.diagnostic().message
                     )
                 })?
-                .frames
+                .frames;
+            (frames, true)
         }
     };
     let frames = Arc::new(frames);
-    cache_put(cache, key, &frames);
+    if cacheable {
+        cache_put(cache, key, &frames);
+    }
     Ok(frames)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_native_decoder_core(
     store: &CaptureStore,
     decoders: &DecoderRegistry,
@@ -1708,37 +1780,110 @@ fn run_native_decoder_core(
     decoder_id: &str,
     channels: BTreeMap<String, usize>,
     options: BTreeMap<String, Value>,
+    cancel: Option<&AtomicBool>,
+    max_frames: usize,
 ) -> Result<NativeDecodeResponse, String> {
     let t0 = Instant::now();
+    if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return Ok(NativeDecodeResponse {
+            frames: SharedFrames(Arc::new(Vec::new())),
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            truncated: true,
+            stop_reason: Some("cancelled"),
+            cancelled: true,
+            max_frames,
+            position_sample: 0,
+        });
+    }
     let key = recipe_key("native", decoder_id, &channels, &options, None);
-    let frames = match cache_get(cache, &key) {
-        Some(hit) => hit,
-        None => {
-            let dec = decoders
-                .get(decoder_id)
-                .ok_or_else(|| format!("unknown decoder '{decoder_id}'"))?;
-            let req = DecodeRequest {
-                channels,
-                options,
-                start_sample: None,
-                end_sample: None,
-            };
-            let frames = Arc::new(dec.decode(store, &req).map_err(|e| e.to_string())?);
+    if let Some(hit) = cache_get(cache, &key) {
+        return Ok(NativeDecodeResponse {
+            frames: SharedFrames(hit),
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            truncated: false,
+            stop_reason: None,
+            cancelled: false,
+            max_frames,
+            position_sample: store.sample_count(),
+        });
+    }
+    let dec = decoders
+        .get(decoder_id)
+        .ok_or_else(|| format!("unknown decoder '{decoder_id}'"))?;
+    let req = DecodeRequest {
+        channels,
+        options,
+        start_sample: None,
+        end_sample: None,
+    };
+    let mut out = Vec::new();
+    let mut control = DecodeControl::new().with_max_frames(max_frames);
+    if let Some(flag) = cancel {
+        control = control.with_cancel(flag);
+    }
+    let summary = dec
+        .decode_stream(store, &req, &mut out, control)
+        .map_err(|e| e.to_string())?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    match summary.stop_reason {
+        StopReason::Completed => {
+            let frames = Arc::new(out);
             // Stacked analyzers that name this decoder as their parent reuse these frames.
             cache_put(cache, key, &frames);
-            frames
+            Ok(NativeDecodeResponse {
+                frames: SharedFrames(frames),
+                elapsed_ms,
+                truncated: false,
+                stop_reason: None,
+                cancelled: false,
+                max_frames,
+                position_sample: summary.position,
+            })
         }
-    };
-    Ok(NativeDecodeResponse {
-        frames: SharedFrames(frames),
-        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    })
+        StopReason::FrameLimit => Ok(NativeDecodeResponse {
+            frames: SharedFrames(Arc::new(out)),
+            elapsed_ms,
+            truncated: true,
+            stop_reason: Some("frame_limit"),
+            cancelled: false,
+            max_frames,
+            position_sample: summary.position,
+        }),
+        StopReason::Cancelled => Ok(NativeDecodeResponse {
+            frames: SharedFrames(Arc::new(Vec::new())),
+            elapsed_ms,
+            truncated: true,
+            stop_reason: Some("cancelled"),
+            cancelled: true,
+            max_frames,
+            position_sample: summary.position,
+        }),
+        StopReason::SinkStopped => Ok(NativeDecodeResponse {
+            frames: SharedFrames(Arc::new(out)),
+            elapsed_ms,
+            truncated: true,
+            stop_reason: Some("stopped"),
+            cancelled: false,
+            max_frames,
+            position_sample: summary.position,
+        }),
+    }
+}
+
+#[tauri::command]
+fn cancel_decode(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    analyzer_id: Option<String>,
+) -> usize {
+    state.cancel_decode(&session_id, analyzer_id.as_deref())
 }
 
 #[tauri::command]
 async fn run_native_decoder(
     state: State<'_, DesktopState>,
     session_id: String,
+    analyzer_id: Option<String>,
     decoder_id: String,
     channels: BTreeMap<String, usize>,
     options: BTreeMap<String, Value>,
@@ -1747,16 +1892,29 @@ async fn run_native_decoder(
         "backend:run_native_decoder",
         state.get_session_with_cache(&session_id),
     )?;
+    let aid = analyzer_id.unwrap_or_default();
+    let token = state.begin_decode(&session_id, &aid);
+    let token_for_task = Arc::clone(&token);
     let decoders = Arc::clone(&state.decoders);
     let res = tokio::task::spawn_blocking(move || {
         let store = session
             .read()
             .map_err(|_| "session lock poisoned".to_string())?;
-        run_native_decoder_core(&store, &decoders, &cache, &decoder_id, channels, options)
+        run_native_decoder_core(
+            &store,
+            &decoders,
+            &cache,
+            &decoder_id,
+            channels,
+            options,
+            Some(token_for_task.as_ref()),
+            DESKTOP_MAX_DECODE_FRAMES,
+        )
     })
     .await
     .map_err(|e| format!("run_native_decoder worker failed: {e}"))
     .and_then(|r| r);
+    state.finish_decode(&session_id, &aid, &token);
     log_err("backend:run_native_decoder", res)
 }
 
@@ -2579,6 +2737,7 @@ pub fn run() {
             find_glitches,
             channel_stats,
             run_native_decoder,
+            cancel_decode,
             run_script_decoder,
             pick_open_path,
             pick_save_path,
@@ -2637,6 +2796,38 @@ mod tests {
         assert!(decoders.iter().any(|d| d.id == "i2c"));
         assert!(decoders.iter().any(|d| d.id == "can"));
         assert!(decoders.iter().any(|d| d.id == "onewire"));
+        assert!(decoders.iter().any(|d| d.id == "i2s"));
+        assert!(decoders.iter().any(|d| d.id == "swd"));
+    }
+
+    #[test]
+    fn desktop_decoder_config_matches_rust_registry() {
+        let ts = include_str!("../../src/utils/decoderConfig.ts");
+        for meta in bus_badger_decoders::default_registry().list() {
+            let id_marker = format!("id: \"{}\"", meta.id);
+            assert!(
+                ts.contains(&id_marker),
+                "decoderConfig.ts is missing decoder '{id_marker}'"
+            );
+            for ch in &meta.channels {
+                let ch_marker = format!("id: \"{}\"", ch.id);
+                assert!(
+                    ts.contains(&ch_marker),
+                    "decoderConfig.ts is missing channel '{}' for decoder '{}'",
+                    ch.id,
+                    meta.id
+                );
+            }
+            for opt in &meta.options {
+                let opt_marker = format!("id: \"{}\"", opt.id);
+                assert!(
+                    ts.contains(&opt_marker),
+                    "decoderConfig.ts is missing option '{}' for decoder '{}'",
+                    opt.id,
+                    meta.id
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -3225,9 +3416,13 @@ function decode(ctx) {
             "i2c",
             i2c_channels.clone(),
             BTreeMap::new(),
+            None,
+            DESKTOP_MAX_DECODE_FRAMES,
         )
         .unwrap();
         assert!(!native.frames.is_empty());
+        assert!(!native.truncated);
+        assert!(!native.cancelled);
         assert_eq!(cache.lock().unwrap().len(), 1);
 
         let parent = native_node("an-i2c", "i2c", &[("scl", 5), ("sda", 6)]);
@@ -3267,6 +3462,8 @@ function decode(ctx) {
             "i2c",
             channel_map(&[("scl", 6), ("sda", 5)]),
             BTreeMap::new(),
+            None,
+            DESKTOP_MAX_DECODE_FRAMES,
         );
         if let Ok(other) = other {
             assert!(other.frames.iter().all(|f| f.label != "sentinel"));
@@ -3553,5 +3750,76 @@ function decode(ctx) {
                 level: 1,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn run_native_decoder_core_respects_max_frames_without_caching() {
+        let store = demo_store().await;
+        let decoders = bus_badger_decoders::default_registry();
+        let cache = Mutex::new(FrameCache::default());
+        let res = run_native_decoder_core(
+            &store,
+            &decoders,
+            &cache,
+            "i2c",
+            channel_map(&[("scl", 5), ("sda", 6)]),
+            BTreeMap::new(),
+            None,
+            3,
+        )
+        .unwrap();
+        assert_eq!(res.frames.len(), 3);
+        assert!(res.truncated);
+        assert_eq!(res.stop_reason, Some("frame_limit"));
+        assert!(!res.cancelled);
+        assert_eq!(res.max_frames, 3);
+        assert_eq!(cache.lock().unwrap().len(), 0, "truncated result must not be cached");
+    }
+
+    #[tokio::test]
+    async fn run_native_decoder_core_respects_cancel_flag_without_caching() {
+        let store = demo_store().await;
+        let decoders = bus_badger_decoders::default_registry();
+        let cache = Mutex::new(FrameCache::default());
+        let flag = AtomicBool::new(true);
+        let res = run_native_decoder_core(
+            &store,
+            &decoders,
+            &cache,
+            "i2c",
+            channel_map(&[("scl", 5), ("sda", 6)]),
+            BTreeMap::new(),
+            Some(&flag),
+            DESKTOP_MAX_DECODE_FRAMES,
+        )
+        .unwrap();
+        assert!(res.frames.is_empty());
+        assert!(res.truncated);
+        assert_eq!(res.stop_reason, Some("cancelled"));
+        assert!(res.cancelled);
+        assert_eq!(cache.lock().unwrap().len(), 0, "cancelled result must not be cached");
+    }
+
+    #[test]
+    fn begin_decode_supersedes_previous_and_close_session_cancels_tab_decodes() {
+        let state = DesktopState::new();
+        state.insert_session("tab-1".into(), small_store(100)).unwrap();
+        state.insert_session("tab-2".into(), small_store(100)).unwrap();
+
+        let first = state.begin_decode("tab-1", "an-1");
+        let second = state.begin_decode("tab-1", "an-1");
+        assert!(first.load(Ordering::Relaxed), "superseded decode must be cancelled");
+        assert!(!second.load(Ordering::Relaxed));
+
+        // Finishing the stale token must not clear the newer entry.
+        state.finish_decode("tab-1", "an-1", &first);
+        assert_eq!(state.active_decodes.lock().unwrap().len(), 1);
+
+        let other_tab = state.begin_decode("tab-2", "an-1");
+        assert_eq!(state.cancel_decode("tab-1", Some("missing")), 0);
+        assert!(state.close_session("tab-1"));
+        assert!(second.load(Ordering::Relaxed), "close_session must cancel tab decodes");
+        assert!(!other_tab.load(Ordering::Relaxed), "other tab's decode must be untouched");
+        state.finish_decode("tab-2", "an-1", &other_tab);
     }
 }

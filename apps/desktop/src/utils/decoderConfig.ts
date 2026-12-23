@@ -1,6 +1,6 @@
 import type { AnalyzerInstance, ChannelConfig } from "../types/studio";
 
-export type NativeDecoderId = "i2c" | "uart" | "spi" | "can" | "onewire";
+export type NativeDecoderId = "i2c" | "uart" | "spi" | "can" | "onewire" | "i2s" | "swd";
 
 export interface DecoderChannelSlot {
   id: string;
@@ -41,7 +41,23 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
       { id: "scl", label: "SCL (Clock)", required: true, nameHint: /(?:^|[\s_\-.])scl(?:$|[\s_\-.0-9])|i2c.*clk/i },
       { id: "sda", label: "SDA (Data)", required: true, nameHint: /(?:^|[\s_\-.])sda(?:$|[\s_\-.0-9])|i2c.*dat/i },
     ],
-    options: [],
+    options: [
+      {
+        id: "glitch_filter_ns",
+        label: "Glitch Filter (ns)",
+        kind: "number",
+        defaultValue: 0,
+        min: 0,
+        max: 1000,
+        step: 10,
+        choices: [
+          { label: "Off (0 ns)", value: 0 },
+          { label: "20 ns", value: 20 },
+          { label: "50 ns (I2C spec)", value: 50 },
+          { label: "100 ns", value: 100 },
+        ],
+      },
+    ],
     swappablePair: ["scl", "sda"],
   },
   uart: {
@@ -185,7 +201,7 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
   },
   can: {
     id: "can",
-    label: "CAN",
+    label: "CAN / CAN FD",
     channels: [
       { id: "rx", label: "CAN RX", required: true, nameHint: /can|(?:^|[\s_\-.])rx(?:$|[\s_\-.0-9])/i },
     ],
@@ -218,6 +234,36 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
         ],
       },
       {
+        id: "data_bitrate",
+        label: "FD Data Bitrate (bps)",
+        kind: "number",
+        defaultValue: 2_000_000,
+        min: 10_000,
+        max: 20_000_000,
+        step: 1000,
+        choices: [
+          { label: "500 kbps", value: 500_000 },
+          { label: "1 Mbps", value: 1_000_000 },
+          { label: "2 Mbps", value: 2_000_000 },
+          { label: "4 Mbps", value: 4_000_000 },
+          { label: "5 Mbps", value: 5_000_000 },
+          { label: "8 Mbps", value: 8_000_000 },
+        ],
+      },
+      {
+        id: "data_sample_point",
+        label: "FD Data Sample Point",
+        kind: "select",
+        defaultValue: 75.0,
+        choices: [
+          { label: "62.5%", value: 62.5 },
+          { label: "70.0%", value: 70.0 },
+          { label: "75.0%", value: 75.0 },
+          { label: "80.0%", value: 80.0 },
+          { label: "87.5%", value: 87.5 },
+        ],
+      },
+      {
         id: "invert",
         label: "Invert Polarity",
         kind: "boolean",
@@ -244,7 +290,123 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
       },
     ],
   },
+  i2s: {
+    id: "i2s",
+    label: "I2S",
+    channels: [
+      { id: "sck", label: "SCK / BCLK (Clock)", required: true, nameHint: /i2s.*(sck|bclk|clk)|(?:^|[\s_\-.])(bclk|sck)(?:$|[\s_\-.0-9])/i },
+      { id: "ws", label: "WS / LRCLK (Word Select)", required: true, nameHint: /(?:^|[\s_\-.])(ws|lrclk|wclk|fs)(?:$|[\s_\-.0-9])/i },
+      { id: "sd", label: "SD (Serial Data)", required: true, nameHint: /i2s.*(sd|dat)|(?:^|[\s_\-.])(sd|sdin|sdout|din|dout)(?:$|[\s_\-.0-9])/i },
+    ],
+    options: [
+      {
+        id: "format",
+        label: "Format",
+        kind: "select",
+        defaultValue: "i2s",
+        choices: [
+          { label: "Philips I2S", value: "i2s" },
+          { label: "Left-Justified", value: "left_justified" },
+          { label: "Right-Justified", value: "right_justified" },
+        ],
+      },
+      {
+        id: "word_size",
+        label: "Word Size",
+        kind: "number",
+        defaultValue: 0,
+        min: 0,
+        max: 64,
+        step: 1,
+        choices: [
+          { label: "Auto (Full Slot)", value: 0 },
+          { label: "8-bit", value: 8 },
+          { label: "16-bit", value: 16 },
+          { label: "20-bit", value: 20 },
+          { label: "24-bit", value: 24 },
+          { label: "32-bit", value: 32 },
+        ],
+      },
+      {
+        id: "bit_order",
+        label: "Bit Order",
+        kind: "select",
+        defaultValue: "msb",
+        choices: [
+          { label: "MSB first", value: "msb" },
+          { label: "LSB first", value: "lsb" },
+        ],
+      },
+      {
+        id: "ws_left",
+        label: "WS Level For Left",
+        kind: "select",
+        defaultValue: "low",
+        choices: [
+          { label: "Low (0 = Left)", value: "low" },
+          { label: "High (1 = Left)", value: "high" },
+        ],
+      },
+      {
+        id: "sample_edge",
+        label: "Sample Edge",
+        kind: "select",
+        defaultValue: "rising",
+        choices: [
+          { label: "Rising Edge", value: "rising" },
+          { label: "Falling Edge", value: "falling" },
+        ],
+      },
+    ],
+  },
+  swd: {
+    id: "swd",
+    label: "SWD",
+    channels: [
+      { id: "swclk", label: "SWCLK (Clock)", required: true, nameHint: /swclk|swd.*clk|(?:^|[\s_\-.])tck(?:$|[\s_\-.0-9])/i },
+      { id: "swdio", label: "SWDIO (Data)", required: true, nameHint: /swdio|swd.*(io|dat)|(?:^|[\s_\-.])tms(?:$|[\s_\-.0-9])/i },
+    ],
+    options: [
+      {
+        id: "turnaround",
+        label: "Turnaround",
+        kind: "select",
+        defaultValue: 1,
+        choices: [
+          { label: "1 cycle", value: 1 },
+          { label: "2 cycles", value: 2 },
+          { label: "3 cycles", value: 3 },
+          { label: "4 cycles", value: 4 },
+        ],
+      },
+      {
+        id: "overrun_detection",
+        label: "Overrun Detection",
+        kind: "select",
+        defaultValue: "auto",
+        choices: [
+          { label: "Auto (CTRL/STAT)", value: "auto" },
+          { label: "Always On", value: "on" },
+          { label: "Always Off", value: "off" },
+        ],
+      },
+      {
+        id: "strict_start",
+        label: "Strict Start",
+        kind: "boolean",
+        defaultValue: false,
+      },
+    ],
+    swappablePair: ["swclk", "swdio"],
+  },
 };
+
+export function getNativeRowLabels(decoderId: string, baseName: string): string[] {
+  if (decoderId === "spi") return [`${baseName} MOSI`, `${baseName} MISO`];
+  if (decoderId === "i2s") return [`${baseName} Left`, `${baseName} Right`];
+  if (decoderId === "swd") return [`${baseName} Phases`, `${baseName} Transactions`];
+  return [baseName];
+}
 
 export function getNativeDecoderSchema(decoderId: string): NativeDecoderSchema | null {
   if (decoderId in NATIVE_DECODER_SCHEMAS) {

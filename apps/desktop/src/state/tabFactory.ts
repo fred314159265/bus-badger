@@ -17,6 +17,7 @@ import type {
   GlitchRule,
   HardwareAcquisitionSettings,
 } from "../types/studio";
+import { getNativeRowLabels } from "../utils/decoderConfig";
 import { sanitizeHardwareSettings } from "../utils/hardwareLimits";
 import { parseSessionJson } from "../utils/sessionFile";
 import { rerunAnalyzers } from "./analyzerRunner";
@@ -370,8 +371,7 @@ export async function hydrateLoadedSrFromSummary(
           channels: a.channels,
           options: a.options,
           frames: [],
-          rowLabels:
-            a.decoderId === "spi" ? [`${a.name} MOSI`, `${a.name} MISO`] : [a.name],
+          rowLabels: getNativeRowLabels(a.decoderId, a.name),
         }
       : {
           id: a.id,

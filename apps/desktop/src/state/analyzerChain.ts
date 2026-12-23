@@ -205,6 +205,7 @@ export function mergeRunResults(
       ...a,
       frames: r.frames,
       elapsedMs: r.elapsedMs,
+      truncated: r.truncated,
       logs: r.logs,
       diagnostic: r.diagnostic,
       lastGoodFrames: r.lastGoodFrames,

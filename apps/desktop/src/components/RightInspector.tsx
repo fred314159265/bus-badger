@@ -68,8 +68,11 @@ interface RightInspectorProps {
     channels: Record<string, number>,
     options: Record<string, unknown>
   ) => void;
-  onAddAnalyzer: (kind: "uart" | "spi" | "i2c" | "can" | "onewire" | "js_hla" | "js_protocol") => void;
+  onAddAnalyzer: (
+    kind: "uart" | "spi" | "i2c" | "can" | "onewire" | "i2s" | "swd" | "js_hla" | "js_protocol"
+  ) => void;
   onDeleteAnalyzer: (id: string) => void;
+  onCancelDecode?: (analyzerId: string) => void;
   /** Re-stack a JS HLA on another decoder (`undefined` = no input decoder). */
   onSetAnalyzerParent: (id: string, parentId: string | undefined) => void;
   onEditJsAnalyzer: (id: string) => void;
@@ -113,14 +116,32 @@ function getInlineOptionSummary(a: AnalyzerInstance): string {
     return `Mode ${mode}`;
   }
   if (a.decoderId === "i2c") {
-    return "Pins";
+    const filt = Number(a.options.glitch_filter_ns ?? 0);
+    return filt > 0 ? `${filt}ns filt` : "Pins";
   }
   if (a.decoderId === "can") {
+    const fmt = (bps: number) =>
+      bps >= 1_000_000 ? `${bps / 1_000_000}M` : `${Math.round(bps / 1_000)}k`;
     const bitrate = Number(a.options.bitrate ?? 500_000);
+    const dataBitrate =
+      a.options.data_bitrate !== undefined ? Number(a.options.data_bitrate) : null;
+    if (dataBitrate !== null && Number.isFinite(dataBitrate) && dataBitrate > 0) {
+      return `${fmt(bitrate)}/${fmt(dataBitrate)}`;
+    }
     return bitrate >= 1_000_000 ? `${bitrate / 1_000_000} Mbps` : `${Math.round(bitrate / 1_000)} kbps`;
   }
   if (a.decoderId === "onewire") {
     return a.options.speed === "overdrive" ? "Overdrive" : "Standard";
+  }
+  if (a.decoderId === "i2s") {
+    const fmt = String(a.options.format ?? "i2s");
+    const ws = Number(a.options.word_size ?? 0);
+    const label =
+      fmt === "left_justified" ? "Left-J" : fmt === "right_justified" ? "Right-J" : "Philips";
+    return ws > 0 ? `${label} ${ws}b` : label;
+  }
+  if (a.decoderId === "swd") {
+    return `TA ${Number(a.options.turnaround ?? 1)}c`;
   }
   return a.kind === "js_hla" ? "JS HLA" : "JS Proto";
 }
@@ -154,6 +175,7 @@ export function RightInspector({
   onUpdateAnalyzerConfig,
   onAddAnalyzer,
   onDeleteAnalyzer,
+  onCancelDecode,
   onSetAnalyzerParent,
   onEditJsAnalyzer,
   maxTriggerStages,
@@ -372,7 +394,7 @@ export function RightInspector({
                           onAddAnalyzer("can");
                         }}
                       >
-                        <span>CAN 2.0A/B</span>
+                        <span>CAN / CAN FD</span>
                         <span className="kbd-hint">Rust</span>
                       </button>
                       <button
@@ -384,6 +406,28 @@ export function RightInspector({
                         }}
                       >
                         <span>1-Wire Bus</span>
+                        <span className="kbd-hint">Rust</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="popover-item"
+                        onClick={() => {
+                          setAddMenuOpen(false);
+                          onAddAnalyzer("i2s");
+                        }}
+                      >
+                        <span>I2S Audio</span>
+                        <span className="kbd-hint">Rust</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="popover-item"
+                        onClick={() => {
+                          setAddMenuOpen(false);
+                          onAddAnalyzer("swd");
+                        }}
+                      >
+                        <span>ARM SWD</span>
                         <span className="kbd-hint">Rust</span>
                       </button>
                       <div className="popover-divider" />
@@ -432,7 +476,7 @@ export function RightInspector({
                   >
                     No protocol decoders active on this capture. Click{" "}
                     <strong style={{ color: "var(--text-primary)" }}>Add Analyzer</strong> above to
-                    decode I2C, SPI, UART, CAN, 1-Wire, or a custom JS decoder.
+                    decode I2C, SPI, UART, CAN / CAN FD, 1-Wire, I2S, SWD, or a custom JS decoder.
                   </div>
                 )}
 
@@ -466,10 +510,37 @@ export function RightInspector({
                               </span>
                             )}
                           </div>
-                          <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                            {isDecoding
-                              ? "Decoding…"
-                              : `${a.frames.length.toLocaleString()} frames · ${a.elapsedMs ?? 0} ms`}
+                          <div
+                            className="mono"
+                            style={{
+                              fontSize: 10.5,
+                              color: "var(--text-muted)",
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 6,
+                            }}
+                          >
+                            {isDecoding ? (
+                              <>
+                                <span>Decoding…</span>
+                                {onCancelDecode && (
+                                  <button
+                                    type="button"
+                                    className="config-inline-chip"
+                                    style={{ height: 16, fontSize: 9.5, padding: "0 5px" }}
+                                    onClick={() => onCancelDecode(a.id)}
+                                    aria-label={`Cancel decoding ${a.name}`}
+                                  >
+                                    Cancel
+                                  </button>
+                                )}
+                              </>
+                            ) : (
+                              <span>
+                                {a.frames.length.toLocaleString()}
+                                {a.truncated ? "+ (capped)" : ""} frames · {a.elapsedMs ?? 0} ms
+                              </span>
+                            )}
                           </div>
                           {pinSummary && (
                             <div
@@ -677,7 +748,8 @@ export function RightInspector({
                                               const parsed = Number(e.target.value);
                                               if (
                                                 Number.isFinite(parsed) &&
-                                                parsed > 0 &&
+                                                parsed >= (opt.min ?? 1) &&
+                                                (opt.max === undefined || parsed <= opt.max) &&
                                                 parsed !== numVal
                                               ) {
                                                 const nextOpts = { ...a.options, [opt.id]: parsed };
@@ -693,6 +765,42 @@ export function RightInspector({
                                           />
                                         </div>
                                       </div>
+                                    );
+                                  }
+
+                                  if (opt.kind === "number") {
+                                    const numVal = Number(rawVal);
+                                    return (
+                                      <label key={opt.id} className="analyzer-config-field">
+                                        <span className="analyzer-config-label">{opt.label}</span>
+                                        <input
+                                          type="number"
+                                          className="analyzer-config-input mono"
+                                          min={opt.min}
+                                          max={opt.max}
+                                          step={opt.step}
+                                          defaultValue={numVal}
+                                          key={`${a.id}-${opt.id}-${numVal}`}
+                                          aria-label={opt.label}
+                                          onBlur={(e) => {
+                                            const parsed = Number(e.target.value);
+                                            if (
+                                              Number.isFinite(parsed) &&
+                                              parsed >= (opt.min ?? 0) &&
+                                              (opt.max === undefined || parsed <= opt.max) &&
+                                              parsed !== numVal
+                                            ) {
+                                              const nextOpts = { ...a.options, [opt.id]: parsed };
+                                              onUpdateAnalyzerConfig(a.id, a.channels, nextOpts);
+                                            }
+                                          }}
+                                          onKeyDown={(e) => {
+                                            if (e.key === "Enter") {
+                                              (e.currentTarget as HTMLInputElement).blur();
+                                            }
+                                          }}
+                                        />
+                                      </label>
                                     );
                                   }
 

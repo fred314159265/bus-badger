@@ -19,7 +19,13 @@ export interface AnalyzerRuntime {
     decoderId: string,
     channels: Record<string, number>,
     options: Record<string, unknown>
-  ) => Promise<{ frames: DecodedFrame[]; elapsedMs: number }>;
+  ) => Promise<{
+    frames: DecodedFrame[];
+    elapsedMs: number;
+    truncated?: boolean;
+    stopReason?: string | null;
+    cancelled?: boolean;
+  }>;
   runScript: (params: {
     sessionId: string;
     analyzerId: string;
@@ -56,6 +62,10 @@ export interface AnalyzerRunOutcome {
   analyzer: AnalyzerInstance;
   /** Set when a native decoder could not run (bad pin mapping, unknown decoder, ...). */
   error?: string;
+  /** Set when a native decode was cancelled before finishing. */
+  cancelled?: boolean;
+  /** Set when a native decode stopped early at the frame cap. */
+  truncated?: boolean;
 }
 
 /**
@@ -79,7 +89,14 @@ export async function runAnalyzer(
         analyzer.channels,
         effectiveAnalyzerOptions(analyzer)
       );
-      return { analyzer: { ...analyzer, frames: res.frames, elapsedMs: res.elapsedMs } };
+      if (res.cancelled) {
+        return { analyzer, cancelled: true };
+      }
+      const truncated = Boolean(res.truncated);
+      return {
+        analyzer: { ...analyzer, frames: res.frames, elapsedMs: res.elapsedMs, truncated },
+        truncated,
+      };
     } catch (err) {
       return {
         analyzer: opts.freshData ? { ...analyzer, frames: [], elapsedMs: 0 } : analyzer,
@@ -169,6 +186,8 @@ function needsRun(analyzers: AnalyzerInstance[], analyzer: AnalyzerInstance): bo
 export interface RerunResult {
   analyzers: AnalyzerInstance[];
   errors: { analyzerId: string; name: string; message: string }[];
+  cancelledIds: Set<string>;
+  truncated: { analyzerId: string; name: string; frameCount: number }[];
 }
 
 /**
@@ -191,6 +210,8 @@ export async function rerunAnalyzers(
 ): Promise<RerunResult> {
   const current = new Map(analyzers.map((a) => [a.id, a]));
   const errors: RerunResult["errors"] = [];
+  const cancelledIds = new Set<string>();
+  const truncated: RerunResult["truncated"] = [];
   /** Analyzers that could not run in this pass, with the reason their children inherit. */
   const blocked = new Map<string, string>();
   const snapshot = () => analyzers.map((a) => current.get(a.id) ?? a);
@@ -199,6 +220,11 @@ export async function rerunAnalyzers(
     if (opts.only && !opts.only.has(original.id)) continue;
     const analyzer = current.get(original.id) ?? original;
     const stack = snapshot();
+
+    if (analyzer.parentId !== undefined && cancelledIds.has(analyzer.parentId)) {
+      cancelledIds.add(analyzer.id);
+      continue;
+    }
 
     const upstreamFailure =
       analyzer.parentId !== undefined ? blocked.get(analyzer.parentId) : undefined;
@@ -231,6 +257,17 @@ export async function rerunAnalyzers(
 
     const outcome = await runAnalyzer(sessionId, stack, analyzer, opts);
     current.set(analyzer.id, outcome.analyzer);
+    if (outcome.cancelled) {
+      cancelledIds.add(analyzer.id);
+      continue;
+    }
+    if (outcome.truncated) {
+      truncated.push({
+        analyzerId: analyzer.id,
+        name: analyzer.name,
+        frameCount: outcome.analyzer.frames.length,
+      });
+    }
     if (outcome.error) {
       errors.push({
         analyzerId: analyzer.id,
@@ -243,7 +280,7 @@ export async function rerunAnalyzers(
       );
     }
   }
-  return { analyzers: snapshot(), errors };
+  return { analyzers: snapshot(), errors, cancelledIds, truncated };
 }
 
 export { mergeRunResults, withDescendantIds } from "./analyzerChain";

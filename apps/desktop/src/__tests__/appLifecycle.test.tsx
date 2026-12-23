@@ -200,7 +200,13 @@ describe("opening a saved capture", () => {
 
     await waitFor(() => expect(fakeBackend.callsTo("run_script_decoder")).toHaveLength(2));
     expect(fakeBackend.callsTo("run_native_decoder").map((c) => c.args)).toEqual([
-      { sessionId, decoderId: "i2c", channels: { scl: 0, sda: 1 }, options: expect.any(Object) },
+      {
+        sessionId,
+        analyzerId: "an-i2c",
+        decoderId: "i2c",
+        channels: { scl: 0, sda: 1 },
+        options: expect.any(Object),
+      },
     ]);
 
     const [first, second] = fakeBackend.callsTo("run_script_decoder").map((c) => c.args.request);
@@ -280,5 +286,153 @@ describe("opening a saved capture", () => {
       ["M3", 4200],
     ]);
     expect({ ...second.saved, markers: [] }).toEqual({ ...first.saved, markers: [] });
+  });
+
+  it("adds I2S and SWD with expected defaults", async () => {
+    installDemoCapture();
+    render(<App />);
+    const sessionId = await openDemoCapture();
+
+    fireEvent.click(screen.getByRole("button", { name: "Protocol Analyzers" }));
+    await screen.findByText("Protocol Analyzers");
+    fireEvent.click(screen.getByRole("button", { name: /Add Analyzer/i }));
+    fireEvent.click(screen.getByRole("button", { name: /I2S Audio/i }));
+
+    await waitFor(() =>
+      expect(fakeBackend.callsTo("run_native_decoder").some((c) => c.args.decoderId === "i2s")).toBe(
+        true
+      )
+    );
+    const i2sCall = fakeBackend.callsTo("run_native_decoder").find((c) => c.args.decoderId === "i2s")!;
+    expect(i2sCall.args.sessionId).toBe(sessionId);
+    expect(i2sCall.args.options).toEqual({
+      format: "i2s",
+      word_size: 0,
+      bit_order: "msb",
+      ws_left: "low",
+      sample_edge: "rising",
+    });
+    expect(Object.keys(i2sCall.args.channels as Record<string, number>).sort()).toEqual([
+      "sck",
+      "sd",
+      "ws",
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: /Add Analyzer/i }));
+    fireEvent.click(screen.getByRole("button", { name: /ARM SWD/i }));
+
+    await waitFor(() =>
+      expect(fakeBackend.callsTo("run_native_decoder").some((c) => c.args.decoderId === "swd")).toBe(
+        true
+      )
+    );
+    const swdCall = fakeBackend.callsTo("run_native_decoder").find((c) => c.args.decoderId === "swd")!;
+    expect(swdCall.args.options).toEqual({
+      turnaround: 1,
+      overrun_detection: "auto",
+      strict_start: false,
+    });
+    expect(Object.keys(swdCall.args.channels as Record<string, number>).sort()).toEqual([
+      "swclk",
+      "swdio",
+    ]);
+  });
+
+  it("allows setting I2C glitch_filter_ns to 50 and back to 0", async () => {
+    installSrFile(JSON.stringify(SAVED_SESSION));
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /Open \.sr Capture/ }));
+    await screen.findByRole("tab", { name: /bench\.sr/ });
+    await waitFor(() => expect(fakeBackend.callsTo("run_native_decoder")).toHaveLength(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Protocol Analyzers" }));
+    await screen.findByText("Protocol Analyzers");
+    // Expand the I2C analyzer config drawer
+    fireEvent.click(screen.getByTitle("Configure pins and decoder options"));
+    const input50 = (await screen.findByLabelText("Glitch Filter (ns) custom value")) as HTMLInputElement;
+    fireEvent.change(input50, { target: { value: "50" } });
+    fireEvent.blur(input50);
+
+    await waitFor(() =>
+      expect(
+        fakeBackend
+          .callsTo("run_native_decoder")
+          .some((c) => (c.args.options as Record<string, unknown>).glitch_filter_ns === 50)
+      ).toBe(true)
+    );
+
+    const input0 = (await screen.findByLabelText("Glitch Filter (ns) custom value")) as HTMLInputElement;
+    fireEvent.change(input0, { target: { value: "0" } });
+    fireEvent.blur(input0);
+
+    await waitFor(() => {
+      const i2cCalls = fakeBackend
+        .callsTo("run_native_decoder")
+        .filter((c) => c.args.decoderId === "i2c");
+      const last = i2cCalls[i2cCalls.length - 1];
+      expect((last.args.options as Record<string, unknown>).glitch_filter_ns).toBe(0);
+    });
+  });
+
+  it("cancels an in-flight decode and preserves previously decoded frames", async () => {
+    installSrFile(JSON.stringify(SAVED_SESSION));
+    let callCount = 0;
+    let resolveSecond!: (value: unknown) => void;
+    fakeBackend.on("run_native_decoder", () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return {
+          elapsed_ms: 1.5,
+          truncated: false,
+          stop_reason: null,
+          cancelled: false,
+          frames: [
+            {
+              start_sample: 10,
+              end_sample: 20,
+              frame_type: "address",
+              label: "0x48 W ACK",
+              fields: { address: 0x48, rw: "write", ack: true },
+              row: 0,
+              severity: "normal",
+            },
+          ],
+        };
+      }
+      return new Promise((resolve) => {
+        resolveSecond = resolve;
+      });
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /Open \.sr Capture/ }));
+    await screen.findByRole("tab", { name: /bench\.sr/ });
+    const sessionId = fakeBackend.lastCall("load_sr_file")?.args.sessionId as string;
+    fireEvent.click(screen.getByRole("button", { name: "Protocol Analyzers" }));
+    await screen.findByText(/1 frames/);
+
+    fireEvent.click(screen.getByTitle("Configure pins and decoder options"));
+    const input = (await screen.findByLabelText("Glitch Filter (ns) custom value")) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "50" } });
+    fireEvent.blur(input);
+
+    const cancelBtn = await screen.findByRole("button", { name: /Cancel decoding I2C0/i });
+    fireEvent.click(cancelBtn);
+
+    expect(fakeBackend.callsTo("cancel_decode").map((c) => c.args)).toContainEqual({
+      sessionId,
+      analyzerId: "an-i2c",
+    });
+
+    resolveSecond({
+      elapsed_ms: 5,
+      truncated: true,
+      stop_reason: "cancelled",
+      cancelled: true,
+      frames: [],
+    });
+
+    await waitFor(() => expect(screen.queryByText("Decoding…")).toBeNull());
+    expect(screen.getByText(/1 frames/)).toBeTruthy();
   });
 });

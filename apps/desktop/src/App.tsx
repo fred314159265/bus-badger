@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 import {
+  cancelDecode,
   closeSession,
   dismissCrashReport,
   exportCaptureFile,
@@ -139,6 +140,7 @@ import {
 import { buildLlmDecoderPrompt, JS_TEMPLATES } from "./templates/jsTemplates";
 import {
   getDefaultDecoderOptions,
+  getNativeRowLabels,
   normalizeNativeOptions,
   pickDefaultDecoderChannels,
 } from "./utils/decoderConfig";
@@ -2115,7 +2117,7 @@ export function App() {
   };
 
   const handleAddAnalyzer = async (
-    kind: "uart" | "spi" | "i2c" | "can" | "onewire" | "js_hla" | "js_protocol"
+    kind: "uart" | "spi" | "i2c" | "can" | "onewire" | "i2s" | "swd" | "js_hla" | "js_protocol"
   ) => {
     if (!activeTab) return;
     const tabId = activeTab.id;
@@ -2163,12 +2165,14 @@ export function App() {
     const newId = `an-${kind}-${Date.now()}`;
     const channels = pickDefaultDecoderChannels(kind, activeTab.channels);
     const options = getDefaultDecoderOptions(kind);
-    const labelMap: Record<"uart" | "spi" | "i2c" | "can" | "onewire", string> = {
+    const labelMap: Record<"uart" | "spi" | "i2c" | "can" | "onewire" | "i2s" | "swd", string> = {
       uart: "UART",
       spi: "SPI",
       i2c: "I2C",
       can: "CAN",
       onewire: "1-Wire",
+      i2s: "I2S",
+      swd: "SWD",
     };
     const newAn: AnalyzerInstance = {
       id: newId,
@@ -2182,10 +2186,7 @@ export function App() {
       options,
       elapsedMs: 0,
       frames: [],
-      rowLabels:
-        kind === "spi"
-          ? ["SPI MOSI", "SPI MISO"]
-          : [labelMap[kind]],
+      rowLabels: getNativeRowLabels(kind, labelMap[kind]),
     };
     updateTab(tabId, (t) => addAnalyzer(t, newAn));
     setInspectorPanel("analyzers");
@@ -2196,9 +2197,14 @@ export function App() {
       const outcome = await runAnalyzer(tabId, [...activeTab.analyzers, newAn], newAn, {
         freshData: false,
       });
+      if (outcome.cancelled) return;
       updateTab(tabId, (t) => applyAnalyzerResults(t, [outcome.analyzer], new Set([newId])));
       if (outcome.error) {
         notify(`${labelMap[kind]} decode error: ${outcome.error}`);
+      } else if (outcome.truncated) {
+        notify(
+          `Added ${labelMap[kind]} decoder (first ${outcome.analyzer.frames.length.toLocaleString()} frames — display limit reached)`
+        );
       } else {
         notify(
           `Added ${labelMap[kind]} decoder (${outcome.analyzer.frames.length.toLocaleString()} frames) — adjust pins in right panel`
@@ -2232,13 +2238,24 @@ export function App() {
       // Re-decode this analyzer, then everything stacked on it (at any depth).
       const stack = patchAnalyzer(activeTab, id, patch).analyzers;
       const ids = withDescendantIds(stack, id);
-      const { analyzers: results, errors } = await rerunAnalyzers(tabId, stack, {
-        freshData: false,
-        only: ids,
-      });
-      updateTab(tabId, (t) => applyAnalyzerResults(t, results, ids));
+      const { analyzers: results, errors, cancelledIds, truncated } = await rerunAnalyzers(
+        tabId,
+        stack,
+        {
+          freshData: false,
+          only: ids,
+        }
+      );
+      const idsToApply = new Set([...ids].filter((aid) => !cancelledIds.has(aid)));
+      if (idsToApply.size > 0) {
+        updateTab(tabId, (t) => applyAnalyzerResults(t, results, idsToApply));
+      }
       if (errors.length > 0) {
         notify(`Decoder config error: ${errors[0].message}`);
+      } else if (truncated.length > 0) {
+        notify(
+          `${truncated[0].name} output capped at ${truncated[0].frameCount.toLocaleString()} frames`
+        );
       }
     } catch (err) {
       notify(`Decoder config error: ${String(err)}`);
@@ -2247,11 +2264,20 @@ export function App() {
     }
   };
 
+  const handleCancelDecode = (analyzerId: string) => {
+    if (!activeTab) return;
+    void cancelDecode(activeTab.id, analyzerId);
+    setDecodingAnalyzerId((cur) => (cur === analyzerId ? null : cur));
+  };
+
   const handleToggleAnalyzerEnabled = (id: string) => {
     if (!activeTab) return;
     const target = activeTab.analyzers.find((a) => a.id === id);
     if (!target) return;
     const enabled = !target.enabled;
+    if (!enabled) {
+      void cancelDecode(activeTab.id, id);
+    }
     updateTab(activeTab.id, (t) => setAnalyzerEnabled(t, id, enabled));
     if (enabled && target.frames.length === 0) {
       // Disabled analyzers are skipped when new data arrives, so decode on enable.
@@ -2262,6 +2288,9 @@ export function App() {
   const handleDeleteAnalyzer = (id: string) => {
     if (!activeTab) return;
     const removedIds = analyzerTreeIds(activeTab, id);
+    for (const rid of removedIds) {
+      void cancelDecode(activeTab.id, rid);
+    }
     for (const a of activeTab.analyzers) {
       if (removedIds.has(a.id) && a.watching) void unwatchJsFile(activeTab.id, a.id);
     }
@@ -2867,6 +2896,7 @@ export function App() {
           onUpdateAnalyzerConfig={handleUpdateAnalyzerConfig}
           onAddAnalyzer={handleAddAnalyzer}
           onDeleteAnalyzer={handleDeleteAnalyzer}
+          onCancelDecode={handleCancelDecode}
           onSetAnalyzerParent={handleSetAnalyzerParent}
           onEditJsAnalyzer={(id) => {
             setActiveJsAnalyzerId(id);

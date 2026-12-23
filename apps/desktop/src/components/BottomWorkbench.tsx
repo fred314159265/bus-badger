@@ -270,7 +270,7 @@ export function BottomWorkbench({
   );
 
   const protoChips = useMemo(() => {
-    const knownOrder = ["UART", "SPI", "I2C", "CAN", "1-WIRE", "HLA"];
+    const knownOrder = ["UART", "SPI", "I2C", "CAN", "1-WIRE", "I2S", "SWD", "HLA"];
     const customs = new Set<string>();
     let hasHla = allFrames.some((f) => f.layer === "hla");
     for (const a of tab.analyzers) {

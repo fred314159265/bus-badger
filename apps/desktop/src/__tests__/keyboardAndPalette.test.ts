@@ -201,8 +201,10 @@ describe("command palette entries", () => {
       "Add decoder: I2C",
       "Add decoder: SPI",
       "Add decoder: UART",
-      "Add decoder: CAN",
+      "Add decoder: CAN / CAN FD",
       "Add decoder: 1-Wire",
+      "Add decoder: I2S",
+      "Add decoder: SWD",
       "Add decoder: JS high-level analyzer",
       "Add decoder: JS protocol decoder",
       "Zoom to fit",
@@ -345,6 +347,12 @@ describe("command palette search", () => {
   it("requires every typed word and ranks label matches first", () => {
     const decoder = searchPalette(items, frames, "add spi");
     expect(decoder.map((r) => r.label)).toEqual(["Add decoder: SPI"]);
+    expect(searchPalette(items, frames, "add i2s").map((r) => r.label)).toEqual([
+      "Add decoder: I2S",
+    ]);
+    expect(searchPalette(items, frames, "add swd").map((r) => r.label)).toEqual([
+      "Add decoder: SWD",
+    ]);
     // "export" matches the Export action's label and nothing else's.
     expect(searchPalette(items, frames, "EXPORT")[0].label).toBe("Export…");
     // A keyword-only match ("png") still finds the action.

@@ -89,6 +89,7 @@ export interface AnalyzerInstance {
   filePath?: string;
   watching?: boolean;
   elapsedMs?: number;
+  truncated?: boolean;
   logs?: string[];
   diagnostic?: ScriptDiagnostic | null;
   lastGoodFrames?: DecodedFrame[];

@@ -822,7 +822,13 @@ export async function runNativeDecoder(
   decoderId: string,
   channels: Record<string, number>,
   options: Record<string, unknown>
-): Promise<{ frames: DecodedFrame[]; elapsedMs: number }> {
+): Promise<{
+  frames: DecodedFrame[];
+  elapsedMs: number;
+  truncated: boolean;
+  stopReason: string | null;
+  cancelled: boolean;
+}> {
   if (isTauriRuntime()) {
     const res = await invoke<{
       frames: {
@@ -835,9 +841,15 @@ export async function runNativeDecoder(
         severity: "normal" | "info" | "warning" | "error";
       }[];
       elapsed_ms: number;
-    }>("run_native_decoder", { sessionId, decoderId, channels, options });
+      truncated?: boolean;
+      stop_reason?: string | null;
+      cancelled?: boolean;
+    }>("run_native_decoder", { sessionId, analyzerId, decoderId, channels, options });
     return {
       elapsedMs: Number(res.elapsed_ms.toFixed(2)),
+      truncated: Boolean(res.truncated),
+      stopReason: res.stop_reason ?? null,
+      cancelled: Boolean(res.cancelled),
       frames: res.frames.map((f, idx) => ({
         id: `${analyzerId}-${idx}`,
         analyzerId,
@@ -853,7 +865,18 @@ export async function runNativeDecoder(
       })),
     };
   }
-  return runSyntheticNativeDecoder(sessionId, analyzerId, decoderId, channels, options);
+  const fallback = runSyntheticNativeDecoder(sessionId, analyzerId, decoderId, channels, options);
+  return { ...fallback, truncated: false, stopReason: null, cancelled: false };
+}
+
+export async function cancelDecode(sessionId: string, analyzerId?: string): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>("cancel_decode", {
+      sessionId,
+      analyzerId: analyzerId ?? null,
+    });
+  }
+  return 0;
 }
 
 /**
@@ -1541,7 +1564,7 @@ export async function getSanitizedDoctorSummary(): Promise<Record<string, unknow
     arch: "web",
     version: "0.5.1",
     detected_devices: [],
-    native_decoders: ["uart", "spi", "i2c", "can", "onewire"],
+    native_decoders: ["uart", "spi", "i2c", "can", "onewire", "i2s", "swd"],
     usb_hint: "Browser preview mode — USB hardware requires the desktop app.",
   };
 }
