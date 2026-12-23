@@ -372,10 +372,12 @@ describe("browser fallback waveform, glitch detection, and decoders", () => {
 });
 
 describe("session sidecar serialization and LLM prompt builder", () => {
-  it("serializes PulseView-compatible bus-badger-session/v1 JSON with filePath & markers", () => {
+  it("serializes PulseView-compatible bus-badger-session/v2 JSON with filePath & markers", () => {
     const tab = makeMinimalTab();
     const parsed = JSON.parse(serializeSessionJson(tab)) as Record<string, unknown>;
-    expect(parsed.schema).toBe("bus-badger-session/v1");
+    // The sidecar was bumped to v2 (groups, viewport, trigger); every v1 key is unchanged.
+    expect(parsed.schema).toBe("bus-badger-session/v2");
+    expect(parsed.version).toBe(2);
     expect(parsed.sampleRate).toBe(1_000_000);
     expect(parsed.triggerSample).toBe(4_000);
     expect(parsed.cursors).toEqual({ a: 4000, b: 4500 });
@@ -1286,7 +1288,7 @@ describe("hardwareLimits — DSLogic operating envelope constraints", () => {
     trigger: {
       enabled: false,
       preTriggerPercent: 10,
-      stages: [{ id: "S1", logic: "AND", repeatCount: 1, conditions: {} }],
+      stages: [{ id: "S1", repeatCount: 1, conditions: {} }],
     },
   };
 
