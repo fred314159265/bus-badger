@@ -1,0 +1,35 @@
+{
+  "name": "can_mcp2515_125k_bus_load_25percent",
+  "decoder": "can",
+  "capture": "can/mcp2515dm-bm-125kbits_bus_load_25percent.sr",
+  "channels": {
+    "rx": 2
+  },
+  "options": {
+    "bitrate": 125000
+  },
+  "oracle": {
+    "implementation": "libsigrokdecode (sigrok protocol decoders)",
+    "capture_source": "sigrok-dumps@0ad13477abc9:can/microchip_mcp2515dm-bm/mcp2515dm-bm-125kbits_bus_load_25percent.sr",
+    "expected_output_source": "sigrok-test@fc52cda196a4:decoder/test/can/mcp2515dm-bm-125kbits_bus_load_25percent.output",
+    "decoder_stack": "can:can_rx=2:nominal_bitrate=125000",
+    "equivalent_sigrok_cli": "sigrok-cli -i can/microchip_mcp2515dm-bm/mcp2515dm-bm-125kbits_bus_load_25percent.sr -P can:can_rx=2:nominal_bitrate=125000 --protocol-decoder-samplenum -A can",
+    "generated_by": "tools/regen_goldens.py (re-shapes the oracle dump; see README.md)"
+  },
+  "events": [
+    {"k":"frame","s":245785,"ext":true,"fd":false,"rtr":false,"data":[0,1,2,3],"id":341905972,"dlc":4,"crc":16319,"ack":true,"e":249113},
+    {"k":"frame","s":1141859,"ext":false,"fd":false,"rtr":false,"data":[0,17],"id":272,"dlc":2,"crc":19474,"ack":true,"e":1143905},
+    {"k":"frame","s":2037932,"ext":false,"fd":false,"rtr":false,"data":[170,187,204,221,238,255,10,11],"id":1360,"dlc":8,"crc":20412,"ack":true,"e":2041515},
+    {"k":"frame","s":2934005,"ext":true,"fd":false,"rtr":false,"data":[0,1,2,3],"id":341905972,"dlc":4,"crc":16319,"ack":true,"e":2937332},
+    {"k":"frame","s":3830078,"ext":false,"fd":false,"rtr":false,"data":[0,17],"id":272,"dlc":2,"crc":19474,"ack":true,"e":3832125},
+    {"k":"frame","s":4726152,"ext":false,"fd":false,"rtr":false,"data":[170,187,204,221,238,255,10,11],"id":1360,"dlc":8,"crc":20412,"ack":true,"e":4729735},
+    {"k":"frame","s":5622225,"ext":true,"fd":false,"rtr":false,"data":[0,1,2,3],"id":341905972,"dlc":4,"crc":16319,"ack":true,"e":5625552},
+    {"k":"frame","s":6518330,"ext":false,"fd":false,"rtr":false,"data":[0,17],"id":272,"dlc":2,"crc":19474,"ack":true,"e":6520377},
+    {"k":"frame","s":7414403,"ext":false,"fd":false,"rtr":false,"data":[170,187,204,221,238,255,10,11],"id":1360,"dlc":8,"crc":20412,"ack":true,"e":7417987},
+    {"k":"frame","s":8310476,"ext":true,"fd":false,"rtr":false,"data":[0,1,2,3],"id":341905972,"dlc":4,"crc":16319,"ack":true,"e":8313804},
+    {"k":"frame","s":9206550,"ext":false,"fd":false,"rtr":false,"data":[0,17],"id":272,"dlc":2,"crc":19474,"ack":true,"e":9208597},
+    {"k":"frame","s":10102623,"ext":false,"fd":false,"rtr":false,"data":[170,187,204,221,238,255,10,11],"id":1360,"dlc":8,"crc":20412,"ack":true,"e":10106207},
+    {"k":"frame","s":10998696,"ext":true,"fd":false,"rtr":false,"data":[0,1,2,3],"id":341905972,"dlc":4,"crc":16319,"ack":true,"e":11002024},
+    {"k":"frame","s":11894801,"ext":false,"fd":false,"rtr":false,"data":[0,17],"id":272,"dlc":2,"crc":19474,"ack":true,"e":11896848}
+  ]
+}

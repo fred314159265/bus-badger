@@ -3,6 +3,7 @@ mod block_reader;
 pub mod capture;
 pub mod compactor;
 pub mod diagnostics;
+pub mod edge_cursor;
 pub mod error;
 pub mod io;
 pub mod memory;
@@ -20,6 +21,7 @@ pub use diagnostics::{
     sanitize_json_value, sanitize_session_json_for_slice, write_crash_report,
     write_diagnostic_bundle_zip, CrashReport, DiagnosticBundleInput, DiagnosticBundleResult,
 };
+pub use edge_cursor::{EdgeCursor, EdgeWindow, DEFAULT_EDGE_BATCH};
 pub use error::{CoreError, Result};
 pub use io::{
     export_csv, export_csv_range, export_vcd, format_sr_samplerate, load_sr,

@@ -1,0 +1,43 @@
+{
+  "name": "i2c_bh1750_hresolutionmode",
+  "decoder": "i2c",
+  "capture": "i2c/bh1750_hresolutionmode.sr",
+  "channels": {
+    "scl": 0,
+    "sda": 1
+  },
+  "options": {},
+  "oracle": {
+    "implementation": "libsigrokdecode (sigrok protocol decoders)",
+    "capture_source": "sigrok-dumps@0ad13477abc9:i2c/rohm_bh1750/bh1750_hresolutionmode.sr",
+    "expected_output_source": "sigrok-test@fc52cda196a4:decoder/test/i2c/bh1750_hresolutionmode.output",
+    "decoder_stack": "i2c:scl=0:sda=1",
+    "equivalent_sigrok_cli": "sigrok-cli -i i2c/rohm_bh1750/bh1750_hresolutionmode.sr -P i2c:scl=0:sda=1 --protocol-decoder-samplenum -A i2c",
+    "generated_by": "tools/regen_goldens.py (re-shapes the oracle dump; see README.md)"
+  },
+  "events": [
+    {"k":"start","s":1000},
+    {"k":"address","s":1007,"addr":35,"rw":"write","ack":true,"ack_s":1047},
+    {"k":"data","s":1055,"v":1,"ack":true,"ack_s":1095},
+    {"k":"stop","s":1105},
+    {"k":"start","s":1120},
+    {"k":"address","s":1127,"addr":35,"rw":"write","ack":true,"ack_s":1167},
+    {"k":"data","s":1175,"v":66,"ack":true,"ack_s":1215},
+    {"k":"repeated_start","s":1225},
+    {"k":"address","s":1234,"addr":35,"rw":"write","ack":true,"ack_s":1274},
+    {"k":"data","s":1282,"v":101,"ack":true,"ack_s":1322},
+    {"k":"repeated_start","s":1332},
+    {"k":"address","s":1344,"addr":35,"rw":"write","ack":true,"ack_s":1384},
+    {"k":"data","s":1391,"v":32,"ack":true,"ack_s":1431},
+    {"k":"stop","s":1441},
+    {"k":"start","s":1501},
+    {"k":"address","s":1509,"addr":35,"rw":"write","ack":true,"ack_s":1549},
+    {"k":"data","s":1556,"v":32,"ack":true,"ack_s":1596},
+    {"k":"stop","s":1606},
+    {"k":"start","s":63800},
+    {"k":"address","s":63807,"addr":35,"rw":"read","ack":true,"ack_s":63847},
+    {"k":"data","s":63854,"v":0,"ack":true,"ack_s":63894},
+    {"k":"data","s":63902,"v":41,"ack":false,"ack_s":63942},
+    {"k":"stop","s":63953}
+  ]
+}
