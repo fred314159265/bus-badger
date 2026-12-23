@@ -21,3 +21,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+zip.workspace = true

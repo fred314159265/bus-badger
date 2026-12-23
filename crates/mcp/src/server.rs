@@ -288,8 +288,14 @@ fn parse_error(e: &serde_json::Error) -> Value {
 }
 
 /// Run the Bus Badger headless MCP server over newline-delimited JSON-RPC 2.0 on stdio.
+///
+/// This is the entry point behind `bus-badger-cli mcp`, and the only one that streams tool
+/// activity to the Desktop MCP Control Center (see
+/// [`default_activity_log_path`](crate::activity::default_activity_log_path)).
 pub async fn run_stdio_server(engine: SessionEngine) -> std::io::Result<()> {
-    run_server(engine, tokio::io::stdin(), tokio::io::stdout()).await
+    let connection =
+        McpConnection::new().with_activity_log(crate::activity::default_activity_log_path());
+    run_connection(engine, tokio::io::stdin(), tokio::io::stdout(), connection).await
 }
 
 /// Run the MCP server over any newline-delimited JSON-RPC 2.0 byte stream.
@@ -305,17 +311,28 @@ pub async fn run_stdio_server(engine: SessionEngine) -> std::io::Result<()> {
 /// * queue everything else to run afterwards.
 ///
 /// When the input ends, requests already received are still completed and answered.
-pub async fn run_server<R, W>(
+///
+/// Tool activity is not written to the per-user activity log; use [`run_stdio_server`] for
+/// the user-facing server that does.
+pub async fn run_server<R, W>(engine: SessionEngine, reader: R, writer: W) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_connection(engine, reader, writer, McpConnection::new()).await
+}
+
+async fn run_connection<R, W>(
     mut engine: SessionEngine,
     reader: R,
     mut writer: W,
+    mut connection: McpConnection,
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut lines = BufReader::new(reader).lines();
-    let mut connection = McpConnection::new();
     let mut backlog: VecDeque<Value> = VecDeque::new();
     let mut input_open = true;
     let mut input_error = None;
@@ -407,11 +424,12 @@ pub async fn handle_raw_line(engine: &mut SessionEngine, line: &str) -> Option<V
     McpConnection::new().handle_line(engine, line).await
 }
 
-/// Per-connection MCP protocol state: the version agreed in `initialize`, which decides
-/// whether JSON-RPC batches are accepted.
+/// Per-connection MCP state: the protocol version agreed in `initialize` (which decides
+/// whether JSON-RPC batches are accepted) and where tool activity is logged, if anywhere.
 #[derive(Debug, Default)]
 pub struct McpConnection {
     protocol_version: Option<&'static str>,
+    activity_log: Option<std::path::PathBuf>,
 }
 
 /// Result of running one tool.
@@ -422,8 +440,16 @@ enum ToolOutcome {
 }
 
 impl McpConnection {
+    /// A connection that does not log tool activity anywhere.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Append one NDJSON event per tool call to `path` (the Desktop MCP Control Center tails
+    /// this file). `None` disables activity logging.
+    pub fn with_activity_log(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.activity_log = path;
+        self
     }
 
     /// The protocol version agreed by the last successful `initialize`, if any.
@@ -759,12 +785,12 @@ impl McpConnection {
                     ToolOutcome::Finished(result) => Some(result),
                     ToolOutcome::Cancelled => None,
                 };
-                if let Some(log_path) = crate::activity::default_activity_log_path() {
+                if let Some(log_path) = self.activity_log.as_deref() {
                     let cancelled = Err("cancelled by the client before it finished".to_string());
                     let logged = result.as_ref().unwrap_or(&cancelled);
                     let ev =
                         crate::activity::build_activity_event(tool_name, &args, logged, elapsed_ms);
-                    let _ = crate::activity::append_activity_event(&log_path, &ev);
+                    let _ = crate::activity::append_activity_event(log_path, &ev);
                 }
 
                 match result {

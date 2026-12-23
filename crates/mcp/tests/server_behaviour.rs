@@ -957,3 +957,83 @@ async fn file_writing_tools_are_annotated_as_destructive_and_document_overwrite(
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Loaded-file warnings and the activity log
+// ---------------------------------------------------------------------------------------
+
+/// A sigrok `.sr` archive with one logic channel, four samples, and no `samplerate` line.
+fn sr_without_sample_rate() -> Vec<u8> {
+    use std::io::Write;
+    let metadata = "[global]\nsigrok version=0.5.2\n\n[device 1]\ncapturefile=logic-1\n\
+                    total probes=1\nprobe1=A\nunitsize=1\n";
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let members: [(&str, &[u8]); 3] = [
+        ("version", b"2"),
+        ("metadata", metadata.as_bytes()),
+        ("logic-1-1", &[0, 1, 0, 1]),
+    ];
+    for (name, data) in members {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(data).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[tokio::test]
+async fn problems_found_while_loading_a_file_are_reported_in_the_summary() {
+    let dir = scratch_dir("load_warnings");
+    let path = dir.join("no_rate.sr");
+    std::fs::write(&path, sr_without_sample_rate()).unwrap();
+
+    let mut engine = engine_with("scripted", Script::default());
+    let loaded = call_ok(
+        &mut engine,
+        "load_capture",
+        json!({ "path": path.to_string_lossy() }),
+    )
+    .await;
+    let warnings: Vec<&str> = loaded["warnings"]
+        .as_array()
+        .expect("warnings array")
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("sample rate"), "{warnings:?}");
+
+    // Later looks at the same capture keep saying so.
+    let info = call_ok(&mut engine, "get_capture_info", json!({})).await;
+    assert_eq!(info["warnings"], loaded["warnings"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn tool_activity_is_logged_only_where_the_connection_says_so() {
+    let dir = scratch_dir("activity_log");
+    let log = dir.join("activity.ndjson");
+    let request = tool_call(1, "list_decoders", json!({})).to_string();
+
+    // A plain connection (what `run_server` and these tests use) writes no activity file.
+    let mut engine = engine_with("scripted", Script::default());
+    McpConnection::new()
+        .handle_line(&mut engine, &request)
+        .await
+        .expect("response");
+    assert!(!log.exists());
+
+    // A connection given a log path appends one event per tool call to exactly that file.
+    let mut conn = McpConnection::new().with_activity_log(Some(log.clone()));
+    for _ in 0..2 {
+        conn.handle_line(&mut engine, &request).await.expect("response");
+    }
+    let events: Vec<Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("NDJSON event"))
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|e| e["tool"] == "list_decoders"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

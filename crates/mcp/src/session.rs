@@ -1002,7 +1002,9 @@ impl SessionEngine {
             channels: stats,
             channel_activity: activity,
             markers: slot.markers.clone(),
-            warnings: Vec::new(),
+            // Non-fatal problems found while loading this capture from a file (assumed sample
+            // rate, skipped analog channels, ...). Capture paths replace these with theirs.
+            warnings: store.load_warnings().iter().map(ToString::to_string).collect(),
         })
     }
 

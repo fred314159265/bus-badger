@@ -549,7 +549,8 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Info { file, json } => {
-            let summary = engine.load_sr_file(&file)?;
+            // `info --json` prints the summary, which already carries `warnings`.
+            let summary = load_capture_file(&mut engine, &file, json)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
@@ -566,7 +567,7 @@ async fn run(cli: Cli) -> Result<()> {
             limit,
             json,
         } => {
-            let summary = engine.load_sr_file(&file)?;
+            let summary = load_capture_file(&mut engine, &file, false)?;
             let edges = engine.inspect_edges(channel, start, end, limit)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&edges)?);
@@ -627,7 +628,7 @@ async fn run(cli: Cli) -> Result<()> {
             limit,
             json,
         } => {
-            let summary = engine.load_sr_file(&file)?;
+            let summary = load_capture_file(&mut engine, &file, false)?;
 
             let decoder_id = if let Some(script_path) = script {
                 let src = std::fs::read_to_string(&script_path)
@@ -706,7 +707,7 @@ async fn run(cli: Cli) -> Result<()> {
             limit,
             json,
         } => {
-            let summary = engine.load_sr_file(&file)?;
+            let summary = load_capture_file(&mut engine, &file, false)?;
             let glitch_mode =
                 parse_glitch_mode(&mode, ratio, max_ns, max_samples, summary.sample_rate)?;
 
@@ -758,8 +759,7 @@ async fn run(cli: Cli) -> Result<()> {
                         )
                     })?,
             };
-            let summary = engine
-                .load_sr_file(&input)
+            let summary = load_capture_file(&mut engine, &input, false)
                 .with_context(|| format!("failed to read '{}'", input.display()))?;
             match engine.save_active_guarded(&output, &fmt, force) {
                 Ok(()) => {}
@@ -1091,6 +1091,22 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Load a capture file and report non-fatal load problems (assumed sample rate, skipped analog
+/// channels, ...) on stderr, unless `warnings_in_output` says the caller prints them itself.
+fn load_capture_file(
+    engine: &mut SessionEngine,
+    file: &std::path::Path,
+    warnings_in_output: bool,
+) -> std::result::Result<bus_badger_mcp::CaptureSummary, SessionError> {
+    let summary = engine.load_sr_file(file)?;
+    if !warnings_in_output {
+        for warning in &summary.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+    Ok(summary)
 }
 
 fn print_capture_summary(summary: &bus_badger_mcp::CaptureSummary) {

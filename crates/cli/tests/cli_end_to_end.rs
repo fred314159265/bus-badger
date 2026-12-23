@@ -28,7 +28,6 @@ fn run_cli_json(args: &[&str]) -> Value {
 fn cli_end_to_end_doctor_devices_capture_info_glitches_and_decoders() {
     // 1. `doctor --json` verifies all 3 drivers and all 6 bundled DSLogic FPGA bitstreams
     let doctor = run_cli_json(&["doctor", "--json"]);
-    assert_eq!(doctor["ok"], Value::Bool(true));
     let bitstreams = doctor["dslogic_bitstreams"].as_array().unwrap();
     assert_eq!(bitstreams.len(), 6);
     for b in bitstreams {
@@ -36,9 +35,16 @@ fn cli_end_to_end_doctor_devices_capture_info_glitches_and_decoders() {
         assert!(b["size_bytes"].as_u64().unwrap() > 100_000);
     }
     assert!(doctor["fx2lafw_profiles"].as_array().unwrap().len() >= 6);
-    // `ok` now comes from the drivers' own checks; the per-driver detail is alongside it.
-    assert_eq!(doctor["scan_errors"], serde_json::json!([]));
-    assert_eq!(doctor["issues"], serde_json::json!([]));
+    // `ok` comes from the drivers' own checks. Whether it is true depends on the machine
+    // running the test (an analyzer may be plugged in and busy, or USB enumeration may be
+    // unavailable), so assert that it is consistent with the reported problems instead.
+    let scan_errors = doctor["scan_errors"].as_array().unwrap();
+    let issues = doctor["issues"].as_array().unwrap();
+    assert_eq!(
+        doctor["ok"],
+        Value::Bool(scan_errors.is_empty() && issues.is_empty()),
+        "`ok` must be true exactly when nothing is reported: {doctor}"
+    );
     let driver_diags = doctor["driver_diagnostics"].as_array().unwrap();
     assert_eq!(driver_diags.len(), 3);
     let demo_check = doctor["device_checks"]
@@ -760,4 +766,55 @@ fn cli_capture_accepts_a_trigger_timeout() {
     ]);
     assert_eq!(twice.code, Some(1));
     assert!(twice.stderr.contains("pass only one"), "{}", twice.stderr);
+}
+
+/// A sigrok `.sr` archive with one logic channel, four samples, and no `samplerate` line.
+fn sr_without_sample_rate() -> Vec<u8> {
+    use std::io::Write;
+    let metadata = "[global]\nsigrok version=0.5.2\n\n[device 1]\ncapturefile=logic-1\n\
+                    total probes=1\nprobe1=A\nunitsize=1\n";
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let members: [(&str, &[u8]); 3] = [
+        ("version", b"2"),
+        ("metadata", metadata.as_bytes()),
+        ("logic-1-1", &[0, 1, 0, 1]),
+    ];
+    for (name, data) in members {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(data).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[test]
+fn problems_found_while_loading_a_file_are_shown_to_the_user() {
+    let dir = std::env::temp_dir().join(format!("bus_badger_cli_load_warn_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("no_rate.sr").to_string_lossy().to_string();
+    std::fs::write(&path, sr_without_sample_rate()).unwrap();
+
+    // Text mode: the warning goes to stderr, for every command that reads a capture.
+    for args in [
+        vec!["info", path.as_str()],
+        vec!["edges", path.as_str(), "--channel", "0"],
+        vec!["glitches", path.as_str()],
+    ] {
+        let run = run_cli(&args);
+        assert_eq!(run.code, Some(0), "{args:?}: {}", run.stderr);
+        assert!(
+            run.stderr.contains("warning:") && run.stderr.contains("sample rate"),
+            "{args:?}: {}",
+            run.stderr
+        );
+    }
+
+    // `info --json` carries it in the document instead of printing it twice.
+    let json = run_cli(&["info", path.as_str(), "--json"]);
+    assert_eq!(json.code, Some(0), "{}", json.stderr);
+    let doc: Value = serde_json::from_str(&json.stdout).expect("info JSON");
+    assert_eq!(doc["warnings"].as_array().unwrap().len(), 1);
+    assert!(!json.stderr.contains("warning:"), "{}", json.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
 }
