@@ -4,8 +4,11 @@ import {
   EMPTY_TABS_STATE,
   addMarker,
   analyzerTreeIds,
+  applyAnalyzerResults,
   applyCaptureProgress,
+  applyDemoCaptureResult,
   applyHardwareCaptureResult,
+  applyHardwareSettings,
   assignChannelToGroup,
   beginHardwareCapture,
   centerViewportOn,
@@ -24,10 +27,13 @@ import {
   restoreAfterFailedCapture,
   selectActiveTab,
   setAnalyzerParent,
+  setGlitches,
   setViewport,
+  switchDevice,
   syncChannelsToTier,
   tabsReducer,
   toggleGroupCollapsed,
+  toggleSnap,
   zoomBack,
   zoomForward,
   zoomToFit,
@@ -406,5 +412,130 @@ describe("viewport, cursor and trigger transitions", () => {
       preTriggerPercent: 10,
       stages: [{ id: "S1", repeatCount: 1, conditions: {} }],
     });
+  });
+});
+
+describe("decode results, device and settings transitions", () => {
+  const i2c = makeNative("an-i2c", "i2c", { frames: [makeFrame("an-i2c", 0)] });
+  const hla = makeScript("an-hla", "js_hla", "an-i2c");
+  const tab = makeTab({
+    kind: "demo",
+    dirty: false,
+    analyzers: [i2c, hla],
+    hardware: { ...makeTab().hardware, deviceId: "demo:0", channelTier: 4 },
+  });
+
+  it("merges decode results without clobbering edits made while the decode ran", () => {
+    const edited = patchAnalyzer(tab, "an-hla", { source: "// newer edit" }, { dirty: false });
+    const results = [
+      { ...i2c, frames: [makeFrame("an-i2c", 1), makeFrame("an-i2c", 2)], elapsedMs: 3 },
+      { ...hla, source: "// stale", frames: [makeFrame("an-hla", 9)], logs: ["ran"] },
+    ];
+    const merged = applyAnalyzerResults(edited, results);
+    expect(merged.analyzers[0].frames).toHaveLength(2);
+    expect(merged.analyzers[0].elapsedMs).toBe(3);
+    expect(merged.analyzers[1].source).toBe("// newer edit");
+    expect(merged.analyzers[1].frames).toHaveLength(1);
+    expect(merged.analyzers[1].logs).toEqual(["ran"]);
+    expect(merged.dirty).toBe(false);
+    // Restricting to an id set leaves the others exactly as they were.
+    const partial = applyAnalyzerResults(edited, results, new Set(["an-hla"]));
+    expect(partial.analyzers[0]).toBe(edited.analyzers[0]);
+    // Results for an analyzer that was deleted meanwhile are dropped.
+    const afterDelete = applyAnalyzerResults(removeAnalyzerTree(edited, "an-hla"), results);
+    expect(afterDelete.analyzers.map((a) => a.id)).toEqual(["an-i2c"]);
+  });
+
+  it("stores glitch scan results and, when given, the rule and scope that produced them", () => {
+    const pulse = {
+      id: "g-1",
+      channel: 0,
+      channelName: "D0",
+      startSample: 1,
+      endSample: 2,
+      widthSamples: 1,
+      widthUs: 1,
+      level: 1 as const,
+    };
+    const scanned = setGlitches(tab, [pulse]);
+    expect(scanned.glitches).toEqual([pulse]);
+    expect(scanned.glitchScope).toBe("non_clock");
+    expect(scanned.dirty).toBe(false);
+    const reconfigured = setGlitches(tab, [], { rule: tab.glitchRule, scope: "all" });
+    expect(reconfigured.glitchScope).toBe("all");
+    expect(reconfigured.glitches).toEqual([]);
+  });
+
+  it("toggles snapping", () => {
+    expect(toggleSnap(tab).snapEnabled).toBe(false);
+    expect(toggleSnap(toggleSnap(tab)).snapEnabled).toBe(true);
+  });
+
+  it("applies hardware settings, resizing channel rows only when the tier changes", () => {
+    const sameTier = applyHardwareSettings(tab, { ...tab.hardware, sampleRateHz: 2_000_000 });
+    expect(sameTier.channels).toBe(tab.channels);
+    expect(sameTier.hardware.sampleRateHz).toBe(2_000_000);
+    expect(sameTier.dirty).toBe(false);
+    const wider = applyHardwareSettings(tab, { ...tab.hardware, channelTier: 8 });
+    expect(wider.channels).toHaveLength(8);
+    expect(wider.channels.every((c) => c.visible)).toBe(true);
+  });
+
+  it("drops the simulator's names, groups and decoders when moving to real hardware", () => {
+    const grouped = assignChannelToGroup(createGroup(tab, { id: "g1" }), 0, "g1");
+    const named = { ...grouped, channels: grouped.channels.map((c) => ({ ...c, name: "SPI_CLK" })) };
+    const hw = { ...tab.hardware, deviceId: "dslogic:1", deviceName: "DSLogic Plus", channelTier: 8 };
+    const live = switchDevice(named, {
+      hardware: hw,
+      isReal: true,
+      title: "DSLogic Plus — Live",
+      switchingFromDemo: true,
+    });
+    expect(live.kind).toBe("live");
+    expect(live.title).toBe("DSLogic Plus — Live");
+    expect(live.groups).toEqual([]);
+    expect(live.analyzers).toEqual([]);
+    expect(live.channels.map((c) => c.name)).toEqual(["D0", "D1", "D2", "D3", "D4", "D5", "D6", "D7"]);
+    expect(live.channels.every((c) => c.groupId === null)).toBe(true);
+
+    // Between two real devices everything the user set up is kept.
+    const keep = switchDevice(
+      { ...named, kind: "live" },
+      { hardware: hw, isReal: true, title: "Other — Live", switchingFromDemo: false }
+    );
+    expect(keep.groups).toHaveLength(1);
+    expect(keep.analyzers).toHaveLength(2);
+    expect(keep.channels[0]).toMatchObject({ name: "SPI_CLK", groupId: "g1" });
+  });
+
+  it("adopts a finished demo capture while keeping the user's setup", () => {
+    let latest = assignChannelToGroup(createGroup(tab, { id: "g1", name: "Bus" }), 1, "g1");
+    latest = addMarker(latest, 100, 1);
+    latest = {
+      ...latest,
+      snapEnabled: false,
+      channels: latest.channels.map((c) => (c.index === 1 ? { ...c, name: "MY_SIG" } : c)),
+    };
+    const fresh = makeTab({
+      kind: "demo",
+      recordedSampleCount: 12_345,
+      viewport: { startSample: 0, endSample: 12_345 },
+      channels: [0, 1, 2, 3].map((i) => makeChannel(i, { edgeCount: 77, groupId: "demo-group" })),
+      groups: [{ id: "demo-group", name: "Simulator", color: "#fff", collapsed: false }],
+      analyzers: [makeNative("fresh-default")],
+    });
+    const decoded = [{ ...i2c, frames: [] }, hla];
+    const next = applyDemoCaptureResult(latest, fresh, decoded);
+    expect(next.recordedSampleCount).toBe(12_345);
+    expect(next.hardware.sampleCount).toBe(12_345);
+    expect(next.viewport).toEqual({ startSample: 0, endSample: 12_345 });
+    expect(next.analyzers).toBe(decoded);
+    expect(next.groups).toEqual(latest.groups);
+    expect(next.channels[1]).toMatchObject({ name: "MY_SIG", groupId: "g1", edgeCount: 77 });
+    // The simulator's own group id is not one of the user's groups.
+    expect(next.channels[0].groupId).toBeNull();
+    expect(next.markers).toEqual([]);
+    expect(next.snapEnabled).toBe(false);
+    expect(next.dirty).toBe(true);
   });
 });

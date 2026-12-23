@@ -246,36 +246,4 @@ export async function rerunAnalyzers(
   return { analyzers: snapshot(), errors };
 }
 
-/** Ids of `rootId` and everything stacked on it — the set to re-run after `rootId` changes. */
-export function withDescendantIds(
-  analyzers: AnalyzerInstance[],
-  rootId: string
-): Set<string> {
-  return new Set([rootId, ...descendantsOf(analyzers, rootId).map((d) => d.analyzer.id)]);
-}
-
-/**
- * Merge freshly decoded results into the latest stack without clobbering edits made
- * while the decode was in flight: only run-derived fields are copied, and only for
- * analyzers that still exist.
- */
-export function mergeRunResults(
-  latest: AnalyzerInstance[],
-  results: AnalyzerInstance[],
-  ids?: ReadonlySet<string>
-): AnalyzerInstance[] {
-  const byId = new Map(results.map((a) => [a.id, a]));
-  return latest.map((a) => {
-    if (ids && !ids.has(a.id)) return a;
-    const r = byId.get(a.id);
-    if (!r) return a;
-    return {
-      ...a,
-      frames: r.frames,
-      elapsedMs: r.elapsedMs,
-      logs: r.logs,
-      diagnostic: r.diagnostic,
-      lastGoodFrames: r.lastGoodFrames,
-    };
-  });
-}
+export { mergeRunResults, withDescendantIds } from "./analyzerChain";

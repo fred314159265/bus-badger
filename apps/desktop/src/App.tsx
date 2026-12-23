@@ -75,12 +75,14 @@ import {
   withDescendantIds,
 } from "./state/analyzerRunner";
 import {
-  EMPTY_TABS_STATE,
   addAnalyzer,
   addMarker,
   analyzerTreeIds,
+  applyAnalyzerResults,
   applyCaptureProgress,
+  applyDemoCaptureResult,
   applyHardwareCaptureResult,
+  applyHardwareSettings,
   assignChannelToGroup,
   beginHardwareCapture,
   centerViewportOn,
@@ -90,6 +92,7 @@ import {
   cycleChannelColor,
   cycleChannelTrigger,
   deleteGroup,
+  EMPTY_TABS_STATE,
   emptyTriggerStage,
   hideIdleChannels,
   markSaved,
@@ -103,14 +106,16 @@ import {
   restoreAfterFailedCapture,
   setAnalyzerEnabled,
   setAnalyzerParent,
+  setGlitches,
   setTriggerConfig,
   setViewport,
   showAllChannels,
-  syncChannelsToTier,
+  switchDevice,
   tabsReducer,
   toggleChannelVisible,
   toggleCursors,
   toggleGroupCollapsed,
+  toggleSnap,
   toggleTriggerEnabled,
   zoomBack,
   zoomForward,
@@ -726,10 +731,7 @@ export function App() {
         freshData: false,
         only: ids,
       });
-      updateTab(tabSnapshot.id, (t) => ({
-        ...t,
-        analyzers: mergeRunResults(t.analyzers, results, ids),
-      }));
+      updateTab(tabSnapshot.id, (t) => applyAnalyzerResults(t, results, ids));
     },
     [updateTab]
   );
@@ -737,13 +739,7 @@ export function App() {
   const handleUpdateJsSource = useCallback(
     (analyzerId: string, source: string) => {
       if (!activeTab) return;
-      updateActiveTab((t) => ({
-        ...t,
-        dirty: true,
-        analyzers: t.analyzers.map((a) =>
-          a.id === analyzerId ? { ...a, source } : a
-        ),
-      }));
+      updateActiveTab((t) => patchAnalyzer(t, analyzerId, { source }));
       if (autoRunJs) {
         if (jsDebounceRef.current) window.clearTimeout(jsDebounceRef.current);
         jsDebounceRef.current = window.setTimeout(() => {
@@ -815,7 +811,7 @@ export function App() {
     if (chs.length === 0) return;
     void findGlitches(tab.id, chs, tab.glitchRule, tab.recordedSampleRate)
       .then((glitches) => {
-        updateTab(tab.id, (t) => ({ ...t, glitches }));
+        updateTab(tab.id, (t) => setGlitches(t, glitches));
       })
       .catch(() => {
         // Non-fatal: tab remains usable even if background glitch scan fails.
@@ -1551,17 +1547,12 @@ export function App() {
           dev,
           { hostMemoryBudgetBytes: effectiveBudgetForTab(t) }
         );
-        return {
-          ...t,
-          kind: isReal ? "live" : "demo",
-          title: isReal ? `${dev.model} — Live` : "Demo — Mixed Bus",
-          channels: isReal
-            ? syncChannelsToTier(t.channels, sanitizedHw.channelTier, switchingFromDemo)
-            : t.channels,
-          groups: switchingFromDemo ? [] : t.groups,
-          analyzers: switchingFromDemo ? [] : t.analyzers,
+        return switchDevice(t, {
           hardware: sanitizedHw,
-        };
+          isReal,
+          title: isReal ? `${dev.model} — Live` : "Demo — Mixed Bus",
+          switchingFromDemo,
+        });
       });
       notify(`Selected ${dev.model} (${dev.driver_id})`);
     },
@@ -1774,27 +1765,9 @@ export function App() {
         const { analyzers: decoded } = await rerunAnalyzers(targetTab.id, latestT.analyzers, {
           freshData: true,
         });
-        updateTab(targetTab.id, (t) => ({
-          ...fresh,
-          dirty: t.dirty,
-          analyzers: mergeRunResults(t.analyzers, decoded),
-          // Preserve user channel names/colors/visibility/grouping across re-capture
-          channels: fresh.channels.map((c) => {
-            const tc = t.channels.find((x) => x.index === c.index);
-            return tc
-              ? { ...c, name: tc.name, color: tc.color, visible: tc.visible, groupId: tc.groupId }
-              : c;
-          }),
-          groups: t.groups,
-          markers: [],
-          cursorsEnabled: t.cursorsEnabled,
-          snapEnabled: t.snapEnabled,
-          // Sync the depth pill to what was actually recorded (demo cap) so it
-          // does not stay stuck on a phantom "pending" requested depth
-          hardware: { ...t.hardware, sampleCount: fresh.recordedSampleCount },
-          recordedSampleRate: fresh.recordedSampleRate,
-          recordedSampleCount: fresh.recordedSampleCount,
-        }));
+        updateTab(targetTab.id, (t) =>
+          applyDemoCaptureResult(t, fresh, mergeRunResults(t.analyzers, decoded))
+        );
         const capNote =
           cappedSamples < requestedSamples
             ? ` (demo simulator caps at 300,000; requested ${requestedSamples.toLocaleString()})`
@@ -2011,12 +1984,7 @@ export function App() {
     if (!activeTab) return;
     const chs = selectGlitchChannels(activeTab.channels, scope);
     const list = await findGlitches(activeTab.id, chs, rule, activeTab.recordedSampleRate);
-    updateActiveTab((t) => ({
-      ...t,
-      glitchRule: rule,
-      glitchScope: scope,
-      glitches: list,
-    }));
+    updateActiveTab((t) => setGlitches(t, list, { rule, scope }));
     setActiveGlitchIndex(list.length > 0 ? 0 : -1);
     notify(`Glitch scan found ${list.length} pulse(s)`);
   };
@@ -2136,10 +2104,7 @@ export function App() {
       const outcome = await runAnalyzer(tabId, [...activeTab.analyzers, newAn], newAn, {
         freshData: false,
       });
-      updateTab(tabId, (t) => ({
-        ...t,
-        analyzers: mergeRunResults(t.analyzers, [outcome.analyzer], new Set([newId])),
-      }));
+      updateTab(tabId, (t) => applyAnalyzerResults(t, [outcome.analyzer], new Set([newId])));
       if (outcome.error) {
         notify(`${labelMap[kind]} decode error: ${outcome.error}`);
       } else {
@@ -2179,10 +2144,7 @@ export function App() {
         freshData: false,
         only: ids,
       });
-      updateTab(tabId, (t) => ({
-        ...t,
-        analyzers: mergeRunResults(t.analyzers, results, ids),
-      }));
+      updateTab(tabId, (t) => applyAnalyzerResults(t, results, ids));
       if (errors.length > 0) {
         notify(`Decoder config error: ${errors[0].message}`);
       }
@@ -2538,15 +2500,7 @@ export function App() {
                 patch.sampleRateHz !== undefined ? t.hardware.sampleRateHz : undefined,
               hostMemoryBudgetBytes: effectiveBudgetForTab(t),
             });
-            const nextChannels =
-              nextHw.channelTier !== t.hardware.channelTier
-                ? syncChannelsToTier(t.channels, nextHw.channelTier, false)
-                : t.channels;
-            return {
-              ...t,
-              hardware: nextHw,
-              channels: nextChannels,
-            };
+            return applyHardwareSettings(t, nextHw);
           })
         }
         onToggleTriggerEnabled={() => updateActiveTab(toggleTriggerEnabled)}
@@ -2605,7 +2559,7 @@ export function App() {
             }}
             onToggleCursors={() => updateActiveTab(toggleCursors)}
             onToggleSnap={() =>
-              updateActiveTab((t) => ({ ...t, snapEnabled: !t.snapEnabled }))
+              updateActiveTab(toggleSnap)
             }
             onStepGlitch={handleStepGlitch}
             onUpdateGlitchConfig={handleUpdateGlitchConfig}

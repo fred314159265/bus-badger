@@ -4,6 +4,8 @@ import type {
   BusGroup,
   CaptureTab,
   ChannelConfig,
+  GlitchPulse,
+  GlitchRule,
   HardwareAcquisitionSettings,
   RadixFormat,
   TimingMarker,
@@ -11,7 +13,7 @@ import type {
   TriggerPipelineConfig,
   TriggerStageConfig,
 } from "../types/studio";
-import { descendantsOf, eligibleParents } from "./analyzerChain";
+import { descendantsOf, eligibleParents, mergeRunResults } from "./analyzerChain";
 
 // ---------------------------------------------------------------------------
 // Tab list state + reducer
@@ -254,6 +256,27 @@ export function toggleCursors(tab: CaptureTab): CaptureTab {
   };
 }
 
+export function toggleSnap(tab: CaptureTab): CaptureTab {
+  return { ...tab, snapEnabled: !tab.snapEnabled };
+}
+
+// ---------------------------------------------------------------------------
+// Glitch scan results (derived from the capture; never dirty)
+// ---------------------------------------------------------------------------
+
+export function setGlitches(
+  tab: CaptureTab,
+  glitches: GlitchPulse[],
+  config?: { rule: GlitchRule; scope: CaptureTab["glitchScope"] }
+): CaptureTab {
+  return {
+    ...tab,
+    glitches,
+    glitchRule: config ? config.rule : tab.glitchRule,
+    glitchScope: config ? config.scope : tab.glitchScope,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Markers (dirty)
 // ---------------------------------------------------------------------------
@@ -477,6 +500,18 @@ export function patchAnalyzer(
   };
 }
 
+/**
+ * Fold decode results into the tab. Only run-derived fields are copied, so edits made
+ * while the decode was in flight survive; this never marks the tab dirty.
+ */
+export function applyAnalyzerResults(
+  tab: CaptureTab,
+  results: AnalyzerInstance[],
+  ids?: ReadonlySet<string>
+): CaptureTab {
+  return { ...tab, analyzers: mergeRunResults(tab.analyzers, results, ids) };
+}
+
 export function addAnalyzer(tab: CaptureTab, analyzer: AnalyzerInstance): CaptureTab {
   return { ...tab, dirty: true, analyzers: [...tab.analyzers, analyzer] };
 }
@@ -568,6 +603,52 @@ export function syncChannelsToTier(
     });
   }
   return out;
+}
+
+/**
+ * Apply already-sanitized acquisition settings, growing or hiding channel rows when
+ * the channel tier changes. Settings are not part of the saved session, so this does
+ * not mark the tab dirty.
+ */
+export function applyHardwareSettings(
+  tab: CaptureTab,
+  hardware: HardwareAcquisitionSettings
+): CaptureTab {
+  return {
+    ...tab,
+    hardware,
+    channels:
+      hardware.channelTier !== tab.hardware.channelTier
+        ? syncChannelsToTier(tab.channels, hardware.channelTier, false)
+        : tab.channels,
+  };
+}
+
+/**
+ * Point the tab at another capture device. Moving from the demo simulator to real
+ * hardware drops the simulator's channel names, groups and decoder stack — they
+ * described signals that only exist in the simulation.
+ */
+export function switchDevice(
+  tab: CaptureTab,
+  next: {
+    hardware: HardwareAcquisitionSettings;
+    isReal: boolean;
+    title: string;
+    switchingFromDemo: boolean;
+  }
+): CaptureTab {
+  return {
+    ...tab,
+    kind: next.isReal ? "live" : "demo",
+    title: next.title,
+    channels: next.isReal
+      ? syncChannelsToTier(tab.channels, next.hardware.channelTier, next.switchingFromDemo)
+      : tab.channels,
+    groups: next.switchingFromDemo ? [] : tab.groups,
+    analyzers: next.switchingFromDemo ? [] : tab.analyzers,
+    hardware: next.hardware,
+  };
 }
 
 /**
@@ -701,6 +782,46 @@ export function applyHardwareCaptureResult(
     viewport: { startSample: 0, endSample: Math.max(1, cap.sampleCount) },
     zoomHistory: [],
     zoomFuture: [],
+  };
+}
+
+/**
+ * A simulated (demo) capture finished: adopt the freshly generated data from `fresh`
+ * while keeping what the user set up on the tab — decoder stack, channel names,
+ * colours, visibility, groups and cursor/snap preferences. Markers of the previous
+ * run are dropped because they pointed at samples that no longer exist.
+ */
+export function applyDemoCaptureResult(
+  latest: CaptureTab,
+  fresh: CaptureTab,
+  analyzers: AnalyzerInstance[]
+): CaptureTab {
+  const prevByIdx = new Map(latest.channels.map((c) => [c.index, c]));
+  const groupIds = new Set(latest.groups.map((g) => g.id));
+  return {
+    ...fresh,
+    dirty: latest.dirty,
+    analyzers,
+    channels: fresh.channels.map((c) => {
+      const prev = prevByIdx.get(c.index);
+      if (!prev) return { ...c, groupId: null };
+      return {
+        ...c,
+        name: prev.name,
+        color: prev.color,
+        visible: prev.visible,
+        groupId: prev.groupId !== null && groupIds.has(prev.groupId) ? prev.groupId : null,
+      };
+    }),
+    groups: latest.groups,
+    markers: [],
+    cursorsEnabled: latest.cursorsEnabled,
+    snapEnabled: latest.snapEnabled,
+    glitchRule: latest.glitchRule,
+    glitchScope: latest.glitchScope,
+    // Show the depth that was actually recorded (the simulator caps it) instead of
+    // leaving the requested depth on screen.
+    hardware: { ...latest.hardware, sampleCount: fresh.recordedSampleCount },
   };
 }
 
