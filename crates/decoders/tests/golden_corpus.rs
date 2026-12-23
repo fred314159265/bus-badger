@@ -128,11 +128,23 @@ fn normalise_uart_expected(golden: &Golden) -> Vec<Event> {
             // start-bit sample point, sigrok annotates a "Frame error" and moves on. We treat
             // that as a noise spike and emit nothing, so the event has no counterpart.
             "false_start" => {}
-            "break" => out.push(
-                Event::new("break")
-                    .at("start", u(ev, "s"), UART_START_TOLERANCE)
-                    .at("end", u(ev, "e"), UART_START_TOLERANCE),
-            ),
+            "break" => {
+                // Deliberate difference: sigrok first reports the start of a break as a 0x00
+                // byte with a frame error and then, once the line is released, the break
+                // itself over the same span. We report the break only.
+                let covered = out.last().is_some_and(|prev: &Event| {
+                    prev.facts.starts_with("data v=0x00") && prev.facts.ends_with("framing_ok=false")
+                        && prev.positions[0].1 == u(ev, "s")
+                });
+                assert!(covered, "oracle break without its leading 0x00 frame error: {ev}");
+                out.pop();
+                // Both tools: from the falling edge to the edge where the line is released.
+                out.push(
+                    Event::new("break")
+                        .at("start", u(ev, "s"), UART_START_TOLERANCE)
+                        .at("end", u(ev, "e"), UART_START_TOLERANCE),
+                );
+            }
             other => panic!("unknown uart golden event kind '{other}'"),
         }
     }
@@ -890,10 +902,6 @@ fn check_case(name: &str) -> Result<(), String> {
 /// defect is fixed the test demands that the entry is removed, so this list cannot go stale
 /// and cannot be used to hide a regression.
 const KNOWN_DEFECTS: &[(&str, &str)] = &[
-    (
-        "uart_trekstor_ebr30_a_break_and_garbage",
-        "break condition is reported as a 0x00 framing error instead of a break",
-    ),
 ];
 
 fn check_cases(names: &[&str]) {

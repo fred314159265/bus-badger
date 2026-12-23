@@ -11,7 +11,7 @@ impl ProtocolDecoder for UartDecoder {
         DecoderMeta {
             id: "uart".into(),
             name: "UART / Async Serial".into(),
-            description: "Asynchronous serial decoder (configurable baud, data bits, parity, stop bits, polarity)".into(),
+            description: "Asynchronous serial decoder (configurable baud, data bits, parity, stop bits, polarity) reporting parity errors, framing errors and break conditions".into(),
             tier: "rust".into(),
             channels: vec![ChannelDecl {
                 id: "rx".into(),
@@ -94,6 +94,12 @@ impl ProtocolDecoder for UartDecoder {
             }
         };
         let stop_bits = request.option_u64("stop_bits", 1)?;
+        if !(1..=2).contains(&stop_bits) {
+            return Err(DecoderError::InvalidOption(
+                "stop_bits".into(),
+                "must be 1 or 2".into(),
+            ));
+        }
         let msb_first = match request.option_str("bit_order", "lsb")? {
             "lsb" => false,
             "msb" => true,
@@ -106,6 +112,18 @@ impl ProtocolDecoder for UartDecoder {
         };
         let invert = request.option_bool("invert", false)?;
 
+        let bit_samples = capture.sample_rate() as f64 / baud as f64;
+        if bit_samples < 2.0 {
+            return Err(DecoderError::InvalidOption(
+                "baud".into(),
+                format!(
+                    "sample rate {} Hz is too low for {} baud (need >= 2 samples per bit)",
+                    capture.sample_rate(),
+                    baud
+                ),
+            ));
+        }
+
         let start = request.start_sample.unwrap_or(0);
         let end = request
             .end_sample
@@ -115,7 +133,6 @@ impl ProtocolDecoder for UartDecoder {
             return Ok(Vec::new());
         }
 
-        let bit_samples = capture.sample_rate() as f64 / baud as f64;
         let start_edge_level = u8::from(invert); // Normal idle=1, start=0; inverted idle=0, start=1
 
         // Use fast bit-parallel edge scan to skip idle spans in O(words).
@@ -123,7 +140,7 @@ impl ProtocolDecoder for UartDecoder {
         let mut frames: Vec<DecodedFrame> = Vec::new();
         let mut min_next_sample = start;
 
-        for edge in edges {
+        for (edge_idx, edge) in edges.iter().enumerate() {
             if edge.sample < min_next_sample || edge.level != start_edge_level {
                 continue;
             }
@@ -167,11 +184,13 @@ impl ProtocolDecoder for UartDecoder {
 
             // Optional parity check
             let mut parity_ok = true;
+            let mut parity_bit_set = false;
             let mut cursor_bit = 1.0 + data_bits as f64;
             if has_parity {
                 let Some(pbit) = sample_at_bit(cursor_bit)? else {
                     break;
                 };
+                parity_bit_set = pbit != 0;
                 let total_ones = ones + u32::from(pbit != 0);
                 parity_ok = match parity {
                     "even" => total_ones.is_multiple_of(2),
@@ -181,16 +200,50 @@ impl ProtocolDecoder for UartDecoder {
                 cursor_bit += 1.0;
             }
 
-            // Stop bit check
-            let Some(stop_val) = sample_at_bit(cursor_bit)? else {
+            // Stop bit check: every configured stop bit must be at the idle level.
+            let mut framing_ok = true;
+            let mut stop_ones = 0u32;
+            let mut stop_truncated = false;
+            for i in 0..stop_bits {
+                let Some(stop_val) = sample_at_bit(cursor_bit + i as f64)? else {
+                    stop_truncated = true;
+                    break;
+                };
+                framing_ok &= stop_val == 1;
+                stop_ones += u32::from(stop_val);
+            }
+            if stop_truncated {
                 break;
-            };
-            let framing_ok = stop_val == 1;
+            }
 
             let total_bits = cursor_bit + stop_bits as f64;
             let frame_end = (frame_start as f64 + bit_samples * total_bits)
                 .round()
                 .min(end as f64) as u64;
+
+            // Break condition: the line is held at the start-bit level for at least a whole
+            // frame (start, data, parity and stop bits all "0"). That is a deliberate signal
+            // (LIN, DMX, "attention"), not a NUL byte with a bad stop bit.
+            if value == 0 && ones == 0 && stop_ones == 0 && (!has_parity || !parity_bit_set) {
+                // The next edge after the start edge is where the line is released.
+                let release = edges.get(edge_idx + 1).map_or(end, |e| e.sample);
+                let held_samples = release - frame_start;
+                if held_samples as f64 >= bit_samples * total_bits {
+                    let held_bits = held_samples as f64 / bit_samples;
+                    let frame = DecodedFrame::new(frame_start, release.max(frame_start + 1), "break", "BREAK")
+                        .with_severity(FrameSeverity::Warning)
+                        .with_field("duration_samples", json!(held_samples))
+                        .with_field("duration_bits", json!((held_bits * 10.0).round() / 10.0));
+                    if let Some(prev) = frames.last_mut() {
+                        if prev.end_sample > frame.start_sample {
+                            prev.end_sample = frame.start_sample;
+                        }
+                    }
+                    frames.push(frame);
+                    min_next_sample = release;
+                    continue;
+                }
+            }
 
             let ascii = if value <= 0x7F {
                 let ch_byte = value as u8;
@@ -239,9 +292,11 @@ impl ProtocolDecoder for UartDecoder {
             frames.push(frame);
 
             if framing_ok {
-                // Advance past center of first stop bit so next start edge can be caught even with slight baud drift.
-                min_next_sample =
-                    (frame_start as f64 + bit_samples * (cursor_bit + 0.5)).round() as u64;
+                // Advance past the center of the last stop bit so the next start edge can be
+                // caught even with slight baud drift.
+                min_next_sample = (frame_start as f64
+                    + bit_samples * (cursor_bit + (stop_bits - 1) as f64 + 0.5))
+                    .round() as u64;
             } else {
                 min_next_sample = frame_end;
             }

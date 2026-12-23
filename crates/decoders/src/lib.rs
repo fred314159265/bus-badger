@@ -373,6 +373,180 @@ mod tests {
         ));
     }
 
+    /// UART line from `(logical level, length in bit times)` runs at 10 samples per bit
+    /// (1 MHz, 100 kBd), idle before and after.
+    fn uart_capture_from_runs(runs: &[(bool, f64)], invert: bool) -> CaptureStore {
+        let mut store = CaptureStore::with_default_channels(1_000_000, 1).unwrap();
+        let total_bits: f64 = runs.iter().map(|(_, n)| n).sum();
+        let total = 40 + (total_bits * 10.0).round() as u64 + 400;
+        store.fill_range(0, 0, total, !invert).unwrap();
+        let mut pos = 40.0;
+        for &(level, bits) in runs {
+            let next = pos + bits * 10.0;
+            store
+                .fill_range(0, pos.round() as u64, next.round() as u64, level != invert)
+                .unwrap();
+            pos = next;
+        }
+        store
+    }
+
+    /// Runs for one 8-bit frame: start bit, data LSB first, `stop_bits` stop bits.
+    fn uart_frame_runs(byte: u8, stop_bits: usize) -> Vec<(bool, f64)> {
+        let mut runs = vec![(false, 1.0)];
+        runs.extend((0..8).map(|i| ((byte >> i) & 1 != 0, 1.0)));
+        runs.extend(std::iter::repeat_n((true, 1.0), stop_bits));
+        runs
+    }
+
+    fn decode_uart_100k(store: &CaptureStore, options: &[(&str, serde_json::Value)]) -> Vec<bus_badger_core::DecodedFrame> {
+        let mut request = DecodeRequest::new()
+            .with_channel("rx", 0)
+            .with_option("baud", json!(100_000));
+        for (key, value) in options {
+            request = request.with_option(*key, value.clone());
+        }
+        default_registry().decode("uart", store, &request).unwrap()
+    }
+
+    #[test]
+    fn uart_rejects_stop_bit_counts_other_than_one_or_two() {
+        let store = uart_capture_from_runs(&uart_frame_runs(0x55, 1), false);
+        for bad in [0, 3, 100] {
+            let result = default_registry().decode(
+                "uart",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("rx", 0)
+                    .with_option("baud", json!(100_000))
+                    .with_option("stop_bits", json!(bad)),
+            );
+            match result {
+                Err(DecoderError::InvalidOption(option, message)) => {
+                    assert_eq!(option, "stop_bits");
+                    assert_eq!(message, "must be 1 or 2");
+                }
+                other => panic!("stop_bits={bad}: expected InvalidOption, got {other:?}"),
+            }
+        }
+        for good in [1, 2] {
+            let frames = decode_uart_100k(&store, &[("stop_bits", json!(good))]);
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].frame_type, "data");
+        }
+    }
+
+    #[test]
+    fn uart_checks_the_second_stop_bit() {
+        // Two frames sent with one stop bit, back to back: where a second stop bit should
+        // be, the next start bit already pulls the line low.
+        let mut runs = uart_frame_runs(0x41, 1);
+        runs.extend(uart_frame_runs(0x42, 1));
+        runs.push((true, 5.0));
+        let store = uart_capture_from_runs(&runs, false);
+
+        let one = decode_uart_100k(&store, &[("stop_bits", json!(1))]);
+        assert_eq!(frame_types(&one), ["data", "data"]);
+
+        let two = decode_uart_100k(&store, &[("stop_bits", json!(2))]);
+        assert_eq!(two[0].frame_type, "framing_error", "{two:#?}");
+        assert_eq!(two[0].severity, FrameSeverity::Error);
+        assert_eq!(two[0].fields["value"], json!(0x41));
+        assert_eq!(two[0].fields["framing_ok"], json!(false));
+
+        // Sent with two stop bits: fine either way, and the frame spans both stop bits.
+        let mut runs = uart_frame_runs(0x41, 2);
+        runs.extend(uart_frame_runs(0x42, 2));
+        let store = uart_capture_from_runs(&runs, false);
+        let two = decode_uart_100k(&store, &[("stop_bits", json!(2))]);
+        assert_eq!(frame_types(&two), ["data", "data"]);
+        assert_eq!(two[0].end_sample - two[0].start_sample, 110);
+        assert_eq!(two[1].start_sample, two[0].end_sample);
+        assert_eq!(two[1].fields["value"], json!(0x42));
+    }
+
+    #[test]
+    fn uart_rejects_a_baud_rate_the_sample_rate_cannot_resolve() {
+        let store = uart_capture_from_runs(&uart_frame_runs(0x55, 1), false);
+        // 1 MHz capture: 500 kBd is two samples per bit (accepted), above that is not.
+        for (baud, ok) in [(100_000u64, true), (500_000, true), (500_001, false), (4_000_000, false)] {
+            let result = default_registry().decode(
+                "uart",
+                &store,
+                &DecodeRequest::new()
+                    .with_channel("rx", 0)
+                    .with_option("baud", json!(baud)),
+            );
+            match result {
+                Ok(_) => assert!(ok, "{baud} baud should have been rejected"),
+                Err(DecoderError::InvalidOption(option, message)) => {
+                    assert!(!ok, "{baud} baud should have been accepted: {message}");
+                    assert_eq!(option, "baud");
+                    assert!(
+                        message.contains("sample rate 1000000 Hz is too low")
+                            && message.contains(&baud.to_string()),
+                        "{message}"
+                    );
+                }
+                Err(other) => panic!("{baud} baud: unexpected error {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn uart_reports_a_break_condition_as_a_break() {
+        for invert in [false, true] {
+            // 'A', then the line held low for 25 bit times, then 'B'.
+            let mut runs = uart_frame_runs(0x41, 1);
+            runs.push((true, 3.0));
+            runs.push((false, 25.0));
+            runs.push((true, 3.0));
+            runs.extend(uart_frame_runs(0x42, 1));
+            let store = uart_capture_from_runs(&runs, invert);
+            let frames = decode_uart_100k(&store, &[("invert", json!(invert))]);
+
+            assert_eq!(frame_types(&frames), ["data", "break", "data"], "invert={invert}: {frames:#?}");
+            let brk = &frames[1];
+            assert_eq!(brk.label, "BREAK");
+            assert_eq!(brk.severity, FrameSeverity::Warning);
+            // From the falling edge to the edge where the line is released.
+            assert_eq!(brk.start_sample, 40 + 130);
+            assert_eq!(brk.end_sample, 40 + 130 + 250);
+            assert_eq!(brk.fields["duration_samples"], json!(250));
+            assert_eq!(brk.fields["duration_bits"], json!(25.0));
+            assert!(!brk.fields.contains_key("value"), "a break carries no data byte");
+            assert_eq!(frames[2].fields["value"], json!(0x42));
+        }
+
+        // Exactly one frame time (10 bits for 8N1) is the shortest break.
+        let store = uart_capture_from_runs(&[(false, 10.0), (true, 5.0)], false);
+        assert_eq!(frame_types(&decode_uart_100k(&store, &[])), ["break"]);
+
+        // Shorter than a frame: a NUL byte whose stop bit is low is a framing error, as before.
+        let store = uart_capture_from_runs(&[(false, 9.7), (true, 5.0)], false);
+        let frames = decode_uart_100k(&store, &[]);
+        assert_eq!(frame_types(&frames), ["framing_error"]);
+        assert_eq!(frames[0].fields["value"], json!(0));
+
+        // With parity and two stop bits a frame is 12 bits long, so 11 low bits are not yet
+        // a break.
+        let options = [("parity", json!("even")), ("stop_bits", json!(2))];
+        let store = uart_capture_from_runs(&[(false, 11.6), (true, 5.0)], false);
+        assert_eq!(frame_types(&decode_uart_100k(&store, &options)), ["framing_error"]);
+        let store = uart_capture_from_runs(&[(false, 12.0), (true, 5.0)], false);
+        assert_eq!(frame_types(&decode_uart_100k(&store, &options)), ["break"]);
+
+        // A break that lasts until the end of the capture.
+        let store = uart_capture_from_runs(&[(false, 100.0)], false);
+        let mut request = DecodeRequest::new()
+            .with_channel("rx", 0)
+            .with_option("baud", json!(100_000));
+        request.end_sample = Some(40 + 600);
+        let frames = default_registry().decode("uart", &store, &request).unwrap();
+        assert_eq!(frame_types(&frames), ["break"]);
+        assert_eq!((frames[0].start_sample, frames[0].end_sample), (40, 640));
+    }
+
     // -------------------------------------------------------------------------
     // SPI tests
     // -------------------------------------------------------------------------
