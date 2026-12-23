@@ -990,8 +990,10 @@ impl ScriptDecoder {
                         ))
                         .into());
                 }
-                let masked =
-                    cap_mask.with(|cap| Ok(cap.sample_mask_at(sample) & JS_SAFE_MASK_53))?;
+                let masked = cap_mask.with(|cap| {
+                    cap.try_sample_mask_at(sample)
+                        .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+                })? & JS_SAFE_MASK_53;
                 let val = i32::try_from(masked)
                     .map(JsValue::from)
                     .unwrap_or_else(|_| JsValue::from(masked as f64));

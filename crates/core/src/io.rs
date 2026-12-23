@@ -1,15 +1,60 @@
-use crate::capture::CaptureStore;
+use crate::block_reader::BlockReader;
+use crate::capture::{transpose_8x8, CaptureStore};
 use crate::error::{CoreError, Result};
 use crate::types::ChannelInfo;
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const SR_CHUNK_SAMPLES: usize = 65_536;
 const BUS_BADGER_SESSION_MEMBER: &str = "bus-badger-session.json";
+/// Text exports flush to the file whenever their buffer reaches this size.
+const TEXT_FLUSH_BYTES: usize = 256 * 1024;
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Write `path` through a temporary sibling that replaces it only on success, so a failed save or
+/// export neither leaves a truncated file behind nor destroys an existing one.
+fn write_replacing(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    let existing = fs::metadata(path).ok();
+    // Follow symlinks to the real file so the link itself survives the rename.
+    let target = match &existing {
+        Some(meta) if !meta.is_file() => return write(&mut File::create(path)?),
+        Some(_) => fs::canonicalize(path)?,
+        None => path.to_path_buf(),
+    };
+    let Some(name) = target.file_name() else {
+        return write(&mut File::create(path)?);
+    };
+    let mut tmp_name = OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = target.with_file_name(tmp_name);
+    let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&tmp) else {
+        // E.g. a writable file in a read-only directory: fall back to writing in place.
+        return write(&mut File::create(path)?);
+    };
+    let result = write(&mut file).and_then(|()| {
+        if let Some(meta) = existing {
+            file.set_permissions(meta.permissions())?;
+        }
+        drop(file);
+        Ok(fs::rename(&tmp, &target)?)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
 
 /// Save a `CaptureStore` as a sigrok `.sr` ZIP v2 archive compatible with PulseView and `sigrok-cli`.
 pub fn save_sr(store: &CaptureStore, path: impl AsRef<Path>) -> Result<()> {
@@ -23,8 +68,9 @@ pub fn save_sr_with_session(
     path: impl AsRef<Path>,
     session_json: Option<&str>,
 ) -> Result<()> {
-    let file = File::create(path)?;
-    save_sr_with_session_to_writer(store, file, session_json)
+    write_replacing(path.as_ref(), |file| {
+        save_sr_with_session_to_writer(store, file, session_json)
+    })
 }
 
 /// Save a sigrok `.sr` ZIP v2 archive (with optional Bus Badger session sidecar) to any
@@ -34,6 +80,12 @@ pub fn save_sr_with_session_to_writer<W: Write + std::io::Seek>(
     writer: W,
     session_json: Option<&str>,
 ) -> Result<()> {
+    if store.num_channels() > 64 {
+        return Err(CoreError::InvalidConfig(format!(
+            "cannot save {} channels to .sr (maximum 64)",
+            store.num_channels()
+        )));
+    }
     let mut zip = ZipWriter::new(writer);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
@@ -52,7 +104,7 @@ pub fn save_sr_with_session_to_writer<W: Write + std::io::Seek>(
     meta.push_str(&format!("samplerate={}\n", format_sr_samplerate(store.sample_rate())));
     meta.push_str(&format!("unitsize={unitsize}\n"));
     for ch in store.channels() {
-        meta.push_str(&format!("probe{}={}\n", ch.index + 1, ch.name));
+        meta.push_str(&format!("probe{}={}\n", ch.index + 1, ini_value(&ch.name)));
     }
     zip.start_file("metadata", opts)?;
     zip.write_all(meta.as_bytes())?;
@@ -62,14 +114,15 @@ pub fn save_sr_with_session_to_writer<W: Write + std::io::Seek>(
     let mut chunk_idx = 1usize;
     let mut offset = 0usize;
     let mut buf = Vec::with_capacity(SR_CHUNK_SAMPLES * unitsize);
+    let mut reader = BlockReader::new(store.planes());
+    let mut words = vec![0u64; store.num_channels()];
 
     while offset < total {
         let count = (total - offset).min(SR_CHUNK_SAMPLES);
         buf.clear();
-        for i in 0..count {
-            let mask = store.sample_mask_at((offset + i) as u64);
-            let bytes = mask.to_le_bytes();
-            buf.extend_from_slice(&bytes[..unitsize]);
+        for start in (0..count).step_by(64) {
+            reader.read((offset + start) / 64, &mut words)?;
+            push_interleaved_block(&words, unitsize, (count - start).min(64), &mut buf);
         }
         zip.start_file(format!("logic-1-{chunk_idx}"), opts)?;
         zip.write_all(&buf)?;
@@ -90,6 +143,32 @@ pub fn save_sr_with_session_to_writer<W: Write + std::io::Seek>(
 
     zip.finish()?;
     Ok(())
+}
+
+/// Make a string safe as a single-line INI value.
+fn ini_value(s: &str) -> String {
+    s.replace(|c: char| c.is_control(), " ")
+}
+
+/// Append `count` (`<= 64`) samples of one planar block as interleaved sigrok sample units.
+#[inline]
+fn push_interleaved_block(words: &[u64], unitsize: usize, count: usize, out: &mut Vec<u8>) {
+    let mut block = [0u8; 64 * 8];
+    for (byte_idx, group) in words.chunks(8).enumerate() {
+        if group.iter().all(|&w| w == 0) {
+            continue;
+        }
+        for g in 0..8 {
+            let mut bits = 0u64;
+            for (ch, &w) in group.iter().enumerate() {
+                bits |= ((w >> (g * 8)) & 0xFF) << (ch * 8);
+            }
+            for (i, byte) in transpose_8x8(bits).to_le_bytes().into_iter().enumerate() {
+                block[(g * 8 + i) * unitsize + byte_idx] = byte;
+            }
+        }
+    }
+    out.extend_from_slice(&block[..count * unitsize]);
 }
 
 /// Save a sigrok `.sr` ZIP v2 archive (with optional Bus Badger session sidecar) to memory.
@@ -325,26 +404,155 @@ fn load_sr_with_session_from_reader_progress<R: Read + std::io::Seek, F: FnMut(S
     Ok((store, session_json))
 }
 
+/// Text output buffer with allocation-free integer formatting.
+struct TextWriter<W: Write> {
+    out: W,
+    buf: Vec<u8>,
+}
+
+impl<W: Write> TextWriter<W> {
+    fn new(out: W) -> Self {
+        Self {
+            out,
+            buf: Vec::with_capacity(TEXT_FLUSH_BYTES + 4096),
+        }
+    }
+
+    #[inline]
+    fn push_u64(&mut self, mut v: u64) {
+        let mut digits = [0u8; 20];
+        let mut i = digits.len();
+        loop {
+            i -= 1;
+            digits[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        self.buf.extend_from_slice(&digits[i..]);
+    }
+
+    /// Append `x` exactly as `format!("{x:.9}")` would.
+    #[inline]
+    fn push_fixed9(&mut self, x: f64) {
+        let Some(nanos) = round_to_nanos(x) else {
+            self.buf.extend_from_slice(format!("{x:.9}").as_bytes());
+            return;
+        };
+        self.push_u64(nanos / 1_000_000_000);
+        self.buf.push(b'.');
+        let mut frac = nanos % 1_000_000_000;
+        let mut digits = [0u8; 9];
+        for d in digits.iter_mut().rev() {
+            *d = b'0' + (frac % 10) as u8;
+            frac /= 10;
+        }
+        self.buf.extend_from_slice(&digits);
+    }
+
+    #[inline]
+    fn flush_if_full(&mut self) -> Result<()> {
+        if self.buf.len() >= TEXT_FLUSH_BYTES {
+            self.out.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.out.write_all(&self.buf)?;
+        Ok(self.out.flush()?)
+    }
+}
+
+/// `x * 1e9` rounded to the nearest integer (ties to even) in exact arithmetic, or `None` when `x`
+/// is outside the range this fast path handles.
+#[inline]
+fn round_to_nanos(x: f64) -> Option<u64> {
+    if x == 0.0 && x.is_sign_positive() {
+        return Some(0);
+    }
+    if !(1e-15..1e9).contains(&x) {
+        return None;
+    }
+    // x = mantissa * 2^-shift, with 0 < shift < 128 for the range above.
+    let bits = x.to_bits();
+    let mantissa = (bits & ((1 << 52) - 1)) | (1 << 52);
+    let shift = 1075 - (bits >> 52) as u32;
+    let scaled = mantissa as u128 * 1_000_000_000;
+    let quotient = (scaled >> shift) as u64;
+    let remainder = scaled & ((1u128 << shift) - 1);
+    let half = 1u128 << (shift - 1);
+    let round_up = remainder > half || (remainder == half && quotient & 1 == 1);
+    Some(quotient + u64::from(round_up))
+}
+
+/// VCD time base: the header text and the timestamp of a sample as `sample * num / den` ticks.
+struct VcdTimescale {
+    text: String,
+    num: u128,
+    den: u128,
+}
+
+impl VcdTimescale {
+    /// Pick the coarsest IEEE 1364 timescale (1, 10 or 100 of a unit) that represents the sample
+    /// period exactly. Periods that are not a whole number of femtoseconds use 1 ps, rounding each
+    /// timestamp on its own so the error never accumulates.
+    fn for_rate(rate: u64) -> Self {
+        const FS_PER_SECOND: u128 = 1_000_000_000_000_000;
+        let rate = rate as u128;
+        if FS_PER_SECOND.is_multiple_of(rate) {
+            let period_fs = FS_PER_SECOND / rate;
+            let mut tick_fs = FS_PER_SECOND;
+            for unit in ["s", "ms", "us", "ns", "ps", "fs"] {
+                for count in [100, 10, 1] {
+                    // `tick_fs` is 1 of `unit`; 100 s and 10 s are valid but never needed.
+                    if period_fs.is_multiple_of(tick_fs * count) {
+                        return Self {
+                            text: format!("{count}{unit}"),
+                            num: period_fs / (tick_fs * count),
+                            den: 1,
+                        };
+                    }
+                }
+                tick_fs /= 1_000;
+            }
+        }
+        // Above 1 THz neighbouring samples would share a picosecond.
+        let (text, ticks_per_second) = if rate <= FS_PER_SECOND / 1_000 {
+            ("1ps", FS_PER_SECOND / 1_000)
+        } else {
+            ("1fs", FS_PER_SECOND)
+        };
+        Self {
+            text: text.into(),
+            num: ticks_per_second,
+            den: rate,
+        }
+    }
+
+    #[inline]
+    fn ticks(&self, sample: u64) -> u64 {
+        if self.den == 1 {
+            return sample * self.num as u64;
+        }
+        ((sample as u128 * self.num + self.den / 2) / self.den) as u64
+    }
+}
+
 /// Export a `CaptureStore` to standard IEEE 1364 VCD (Value Change Dump) format.
 pub fn export_vcd(store: &CaptureStore, path: impl AsRef<Path>) -> Result<()> {
-    let file = File::create(path)?;
-    let mut w = BufWriter::new(file);
+    write_replacing(path.as_ref(), |file| write_vcd(store, file))
+}
 
-    // Compute integer timescale in picoseconds or nanoseconds.
-    let (ts_num, ts_unit, step_ticks) = if 1_000_000_000 % store.sample_rate() == 0 {
-        (1_000_000_000 / store.sample_rate(), "ns", 1u64)
-    } else if 1_000_000_000_000 % store.sample_rate() == 0 {
-        (1_000_000_000_000 / store.sample_rate(), "ps", 1u64)
-    } else {
-        let ps = (1_000_000_000_000.0 / store.sample_rate() as f64)
-            .round()
-            .max(1.0) as u64;
-        (1, "ps", ps)
-    };
+fn write_vcd(store: &CaptureStore, out: impl Write) -> Result<()> {
+    let mut w = TextWriter::new(out);
+    let timescale = VcdTimescale::for_rate(store.sample_rate());
 
-    writeln!(w, "$version Bus Badger $end")?;
-    writeln!(w, "$timescale {ts_num}{ts_unit} $end")?;
-    writeln!(w, "$scope module logic $end")?;
+    writeln!(w.buf, "$version Bus Badger $end")?;
+    writeln!(w.buf, "$timescale {} $end", timescale.text)?;
+    writeln!(w.buf, "$scope module logic $end")?;
     let ids: Vec<String> = (0..store.num_channels()).map(vcd_id).collect();
     for (i, ch) in store.channels().iter().enumerate() {
         let safe_name: String = ch
@@ -352,70 +560,113 @@ pub fn export_vcd(store: &CaptureStore, path: impl AsRef<Path>) -> Result<()> {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
             .collect();
-        writeln!(w, "$var wire 1 {} {} $end", ids[i], safe_name)?;
+        writeln!(w.buf, "$var wire 1 {} {} $end", ids[i], safe_name)?;
     }
-    writeln!(w, "$upscope $end")?;
-    writeln!(w, "$enddefinitions $end")?;
+    writeln!(w.buf, "$upscope $end")?;
+    writeln!(w.buf, "$enddefinitions $end")?;
 
-    if store.sample_count() == 0 {
-        w.flush()?;
-        return Ok(());
+    let total = store.sample_count();
+    if total == 0 {
+        return w.finish();
     }
 
-    writeln!(w, "#0")?;
-    writeln!(w, "$dumpvars")?;
-    let mut prev_mask = store.sample_mask_at(0);
-    for (i, id) in ids.iter().enumerate() {
-        let bit = (prev_mask >> i) & 1;
-        writeln!(w, "{bit}{id}")?;
+    let mut reader = BlockReader::new(store.planes());
+    let mut words = vec![0u64; ids.len()];
+    let mut diffs = vec![0u64; ids.len()];
+    reader.read(0, &mut words)?;
+    let mut prev_bits: Vec<u64> = words.iter().map(|w| w & 1).collect();
+    writeln!(w.buf, "#0")?;
+    writeln!(w.buf, "$dumpvars")?;
+    for (bit, id) in prev_bits.iter().zip(&ids) {
+        writeln!(w.buf, "{bit}{id}")?;
     }
-    writeln!(w, "$end")?;
+    writeln!(w.buf, "$end")?;
 
-    for s in 1..store.sample_count() {
-        let mask = store.sample_mask_at(s);
-        let diff = mask ^ prev_mask;
-        if diff != 0 {
-            writeln!(w, "#{}", s * step_ticks)?;
-            let mut d = diff;
-            while d != 0 {
-                let ch = d.trailing_zeros() as usize;
-                if ch < ids.len() {
-                    let bit = (mask >> ch) & 1;
-                    writeln!(w, "{bit}{}", ids[ch])?;
-                }
-                d &= d - 1;
-            }
-            prev_mask = mask;
+    for word_idx in 0..total.div_ceil(64) {
+        reader.read(word_idx as usize, &mut words)?;
+        let base = word_idx * 64;
+        let valid = u64::MAX >> (64 - (total - base).min(64));
+        let mut changed = 0u64;
+        for ((diff, prev), &word) in diffs.iter_mut().zip(&mut prev_bits).zip(&words) {
+            *diff = (word ^ ((word << 1) | *prev)) & valid;
+            *prev = word >> 63;
+            changed |= *diff;
         }
+        while changed != 0 {
+            let bit = changed.trailing_zeros();
+            w.buf.push(b'#');
+            w.push_u64(timescale.ticks(base + bit as u64));
+            w.buf.push(b'\n');
+            for ((diff, word), id) in diffs.iter().zip(&words).zip(&ids) {
+                if (diff >> bit) & 1 != 0 {
+                    w.buf.push(b'0' + ((word >> bit) & 1) as u8);
+                    w.buf.extend_from_slice(id.as_bytes());
+                    w.buf.push(b'\n');
+                }
+            }
+            changed &= changed - 1;
+        }
+        w.flush_if_full()?;
     }
-
-    w.flush()?;
-    Ok(())
+    w.finish()
 }
 
 /// Export a `CaptureStore` to CSV with sample index, time in seconds, and per-channel columns.
 pub fn export_csv(store: &CaptureStore, path: impl AsRef<Path>) -> Result<()> {
-    let file = File::create(path)?;
-    let mut w = BufWriter::new(file);
+    export_csv_range(store, path, 0, u64::MAX)
+}
 
-    write!(w, "sample,time_s")?;
+/// Export only samples `[start_sample, end_sample)` (clamped to the capture) to CSV. Sample
+/// indices and times stay relative to the start of the whole capture.
+pub fn export_csv_range(
+    store: &CaptureStore,
+    path: impl AsRef<Path>,
+    start_sample: u64,
+    end_sample: u64,
+) -> Result<()> {
+    write_replacing(path.as_ref(), |file| {
+        write_csv(store, file, start_sample, end_sample)
+    })
+}
+
+/// Quote a CSV field if RFC 4180 requires it.
+fn csv_field(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\"")).into()
+    } else {
+        s.into()
+    }
+}
+
+fn write_csv(store: &CaptureStore, out: impl Write, start: u64, end: u64) -> Result<()> {
+    let mut w = TextWriter::new(out);
+    write!(w.buf, "sample,time_s")?;
     for ch in store.channels() {
-        write!(w, ",{}", ch.name)?;
+        write!(w.buf, ",{}", csv_field(&ch.name))?;
     }
-    writeln!(w)?;
+    writeln!(w.buf)?;
 
+    let end = end.min(store.sample_count());
     let dt = 1.0 / store.sample_rate() as f64;
-    let n_ch = store.num_channels();
-    for s in 0..store.sample_count() {
-        let mask = store.sample_mask_at(s);
-        write!(w, "{s},{:.9}", s as f64 * dt)?;
-        for ch in 0..n_ch {
-            write!(w, ",{}", (mask >> ch) & 1)?;
+    let mut reader = BlockReader::new(store.planes());
+    let mut words = vec![0u64; store.num_channels()];
+    let mut sample = start;
+    while sample < end {
+        reader.read((sample / 64) as usize, &mut words)?;
+        let block_end = ((sample / 64 + 1) * 64).min(end);
+        for s in sample..block_end {
+            w.push_u64(s);
+            w.buf.push(b',');
+            w.push_fixed9(s as f64 * dt);
+            for word in &words {
+                w.buf.extend_from_slice(&[b',', b'0' + ((word >> (s % 64)) & 1) as u8]);
+            }
+            w.buf.push(b'\n');
         }
-        writeln!(w)?;
+        w.flush_if_full()?;
+        sample = block_end;
     }
-    w.flush()?;
-    Ok(())
+    w.finish()
 }
 
 fn vcd_id(mut idx: usize) -> String {
@@ -463,5 +714,60 @@ pub fn parse_sr_samplerate(raw: &str) -> Option<u64> {
         Some(hz as u64)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixed9(x: f64) -> String {
+        let mut w = TextWriter::new(Vec::new());
+        w.push_fixed9(x);
+        String::from_utf8(w.buf).unwrap()
+    }
+
+    #[test]
+    fn fast_time_formatting_matches_std() {
+        // 1024 Hz and friends put many values exactly halfway between two nanoseconds.
+        for rate in [1u64, 3, 7, 1000, 1024, 4096, 32_768, 1 << 20, 1 << 30, 24_000_000, 999_999_937] {
+            let dt = 1.0 / rate as f64;
+            for s in (0..3000).chain((0..40).map(|p| (1u64 << p) + 1)) {
+                let x = s as f64 * dt;
+                assert_eq!(fixed9(x), format!("{x:.9}"), "sample {s} at {rate} Hz");
+            }
+        }
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..100_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Random mantissa with an exponent between 2^-60 and 2^40.
+            let x = f64::from_bits((state >> 12) | ((1023 - 60 + state % 100) << 52));
+            assert_eq!(fixed9(x), format!("{x:.9}"));
+        }
+        for x in [0.0, 1e-300, 5e-10, 1e-15, 999_999_999.999_999_9, 1e9, 1e18] {
+            assert_eq!(fixed9(x), format!("{x:.9}"));
+        }
+    }
+
+    #[test]
+    fn vcd_timescales_are_legal_and_exact() {
+        for (rate, text, ticks_of_sample_3) in [
+            (1, "1s", 3),
+            (10, "100ms", 3),
+            (1_000_000, "1us", 3),
+            (4_000_000, "10ns", 75),
+            (8_000_000, "1ns", 375),
+            (24_000_000, "1ps", 125_000),
+            (100_000_000, "10ns", 3),
+            (500_000_000, "1ns", 6),
+            (400_000_000, "100ps", 75),
+            // 333333.33 ps per sample: each timestamp is rounded on its own.
+            (3_000_000, "1ps", 1_000_000),
+        ] {
+            let ts = VcdTimescale::for_rate(rate);
+            assert_eq!((ts.text.as_str(), ts.ticks(3)), (text, ticks_of_sample_3), "{rate} Hz");
+        }
     }
 }
