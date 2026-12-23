@@ -1027,3 +1027,259 @@ async fn sim_streaming_with_compression_and_disk_spool_preserves_data_and_report
         .expect("finalizing progress event expected");
     assert!(final_ev.compression_ratio > 10.0);
 }
+
+// ── Partial captures survive a late transport failure ─────────────────────────
+
+/// Run an 8-channel 4000-sample capture whose Bulk IN script is `good_packets` 1000-byte
+/// packets of a counting pattern followed by `tail`.
+async fn run_fx2_capture_with_tail(
+    good_packets: usize,
+    tail: Vec<Fx2BulkEvent>,
+) -> (
+    Result<bus_badger_core::CaptureStore>,
+    SimFx2Transport,
+    Vec<String>,
+) {
+    let profile = lookup_profile(0x0925, 0x3881).unwrap();
+    let plan = Fx2CapturePlan::build(
+        profile,
+        &CaptureConfig {
+            sample_rate: 1_000_000,
+            sample_count: 4000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut script = VecDeque::new();
+    for p in 0..good_packets {
+        let packet: Vec<u8> = (0..1000usize).map(|i| ((p * 1000 + i) & 0xFF) as u8).collect();
+        script.push_back(Fx2BulkEvent::Data(packet));
+    }
+    script.extend(tail);
+    let transport = SimFx2Transport::new(SimFx2State {
+        bulk_in_script: script,
+        ..Default::default()
+    });
+    let mut ctrl = Fx2Controller::new(profile, transport.clone());
+    let res = ctrl.run_capture(&plan).await;
+    let warnings = ctrl.take_capture_warnings();
+    (res, transport, warnings)
+}
+
+fn assert_fx2_partial_capture(
+    res: Result<bus_badger_core::CaptureStore>,
+    transport: &SimFx2Transport,
+    expected_stop: &str,
+    expected_samples: u64,
+) {
+    let store = res.unwrap_or_else(|e| {
+        panic!("a late failure must not discard acquired samples, got error: {e}")
+    });
+    assert_eq!(store.stop_reason(), Some(expected_stop));
+    assert_eq!(store.sample_count(), expected_samples);
+    // Samples acquired before the failure are intact: channel `c` is bit `c` of the counter.
+    for idx in [0u64, 1, 2, 255, 256, 999, expected_samples - 1] {
+        for ch in 0..8usize {
+            assert_eq!(
+                store.sample_at(ch, idx).unwrap(),
+                (((idx & 0xFF) >> ch) & 1) as u8,
+                "sample {idx} channel {ch}"
+            );
+        }
+    }
+    // Pending Bulk IN transfers are still cancelled so the next capture starts clean.
+    let st = transport.state.lock().unwrap();
+    assert!(st.cancelled);
+    assert!(st.pending_lens.is_empty());
+}
+
+#[tokio::test]
+async fn sim_mid_data_bulk_in_error_returns_partial_capture_with_usb_error_stop_reason() {
+    let (res, transport, warnings) =
+        run_fx2_capture_with_tail(2, vec![Fx2BulkEvent::Error("EP 0x82 STALL".into())]).await;
+    assert_fx2_partial_capture(res, &transport, "usb_error", 2000);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("EP 0x82 STALL"), "{warnings:?}");
+    assert!(warnings[0].contains("2000/4000"), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn sim_mid_data_timeout_returns_partial_capture_with_usb_timeout_stop_reason() {
+    let (res, transport, warnings) =
+        run_fx2_capture_with_tail(1, vec![Fx2BulkEvent::Timeout]).await;
+    assert_fx2_partial_capture(res, &transport, "usb_timeout", 1000);
+    assert!(warnings[0].contains("timed out after 1000/4000"), "{warnings:?}");
+}
+
+/// `fx2lafw` exposes no overflow status: when the EP2 FIFO overruns, the firmware stops
+/// GPIF and the host simply stops receiving data. Model exactly that (the script runs dry
+/// mid-stream) and check the samples survive and the note names the likely overrun.
+#[tokio::test]
+async fn sim_stream_overflow_stall_returns_partial_capture_and_names_fifo_overrun() {
+    let (res, transport, warnings) = run_fx2_capture_with_tail(3, vec![]).await;
+    assert_fx2_partial_capture(res, &transport, "usb_timeout", 3000);
+    assert!(warnings[0].contains("FIFO overrun"), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn sim_mid_data_unplug_returns_partial_capture_with_disconnected_stop_reason() {
+    let (res, transport, warnings) = run_fx2_capture_with_tail(
+        1,
+        vec![Fx2BulkEvent::Disconnected("device disconnected".into())],
+    )
+    .await;
+    assert_fx2_partial_capture(res, &transport, "device_disconnected", 1000);
+    assert!(warnings[0].contains("disconnected"), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn sim_failure_before_any_sample_is_still_an_error() {
+    for tail in [
+        Fx2BulkEvent::Error("EP 0x82 STALL".into()),
+        Fx2BulkEvent::Disconnected("device disconnected".into()),
+        Fx2BulkEvent::Timeout,
+    ] {
+        let (res, transport, warnings) = run_fx2_capture_with_tail(0, vec![tail.clone()]).await;
+        let err = res.err().unwrap_or_else(|| panic!("{tail:?} with no samples must be an error"));
+        assert!(matches!(err, DriverError::Hardware(_)), "{err}");
+        assert!(warnings.is_empty());
+        assert!(transport.state.lock().unwrap().cancelled);
+    }
+}
+
+#[tokio::test]
+async fn sim_failure_while_still_waiting_for_software_trigger_is_an_error() {
+    use bus_badger_core::{TriggerCondition, TriggerSpec, TriggerStage};
+
+    // Data arrives, but the trigger never fires, so nothing has been stored yet: there is
+    // no partial capture to return and the failure must stay an error.
+    let profile = lookup_profile(0x0925, 0x3881).unwrap();
+    let mut conds = BTreeMap::new();
+    conds.insert(0usize, TriggerCondition::Rising);
+    let plan = Fx2CapturePlan::build(
+        profile,
+        &CaptureConfig {
+            sample_rate: 1_000_000,
+            sample_count: 200,
+            trigger: Some(TriggerSpec {
+                stages: vec![TriggerStage {
+                    conditions: conds,
+                    repeat_count: 1,
+                }],
+                pre_trigger_ratio: 0.25,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut script = VecDeque::new();
+    script.push_back(Fx2BulkEvent::Data(vec![0u8; 512]));
+    script.push_back(Fx2BulkEvent::Error("EP 0x82 STALL".into()));
+    let transport = SimFx2Transport::new(SimFx2State {
+        bulk_in_script: script,
+        ..Default::default()
+    });
+    let mut ctrl = Fx2Controller::new(profile, transport);
+    assert!(ctrl.run_capture(&plan).await.is_err());
+}
+
+#[test]
+fn pre_trigger_cap_is_reported_as_a_warning_not_applied_silently() {
+    use crate::fx2lafw::protocol::{soft_pre_trigger_samples, MAX_SOFT_PRE_TRIGGER_SAMPLES};
+    use bus_badger_core::{TriggerCondition, TriggerSpec, TriggerStage};
+
+    let profile = lookup_profile(0x0925, 0x3881).unwrap();
+    let mut conds = BTreeMap::new();
+    conds.insert(0usize, TriggerCondition::Rising);
+    let spec = |ratio: f32| TriggerSpec {
+        stages: vec![TriggerStage {
+            conditions: conds.clone(),
+            repeat_count: 1,
+        }],
+        pre_trigger_ratio: ratio,
+    };
+
+    // 50% of 24M samples = 12M requested, capped to 8M: the plan must say so.
+    let capped = Fx2CapturePlan::build(
+        profile,
+        &CaptureConfig {
+            sample_rate: 24_000_000,
+            sample_count: 24_000_000,
+            trigger: Some(spec(0.5)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        soft_pre_trigger_samples(&spec(0.5), Some(24_000_000), 24_000_000),
+        (12_000_000, MAX_SOFT_PRE_TRIGGER_SAMPLES)
+    );
+    assert_eq!(capped.warnings.len(), 1, "{:?}", capped.warnings);
+    assert!(capped.warnings[0].contains("capped at 8000000 samples"));
+    assert!(capped.warnings[0].contains("12000000 were requested"));
+
+    // 50% of 1M samples fits: no warning.
+    let fits = Fx2CapturePlan::build(
+        profile,
+        &CaptureConfig {
+            sample_rate: 1_000_000,
+            sample_count: 1_000_000,
+            trigger: Some(spec(0.5)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(fits.warnings.is_empty());
+
+    // No trigger: no warning regardless of size.
+    let untriggered = Fx2CapturePlan::build(
+        profile,
+        &CaptureConfig {
+            sample_rate: 24_000_000,
+            sample_count: 24_000_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(untriggered.warnings.is_empty());
+}
+
+#[tokio::test]
+async fn sim_plan_warnings_are_surfaced_by_the_controller_after_a_capture() {
+    use bus_badger_core::{TriggerCondition, TriggerSpec, TriggerStage};
+
+    let profile = lookup_profile(0x0925, 0x3881).unwrap();
+    let mut conds = BTreeMap::new();
+    conds.insert(0usize, TriggerCondition::High);
+    let mut plan = Fx2CapturePlan::build(
+        profile,
+        &CaptureConfig {
+            sample_rate: 1_000_000,
+            sample_count: 100,
+            trigger: Some(TriggerSpec {
+                stages: vec![TriggerStage {
+                    conditions: conds,
+                    repeat_count: 1,
+                }],
+                pre_trigger_ratio: 0.0,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    plan.warnings.push("planner note".into());
+    let mut script = VecDeque::new();
+    script.push_back(Fx2BulkEvent::Data(vec![0x01u8; 512]));
+    let mut ctrl = Fx2Controller::new(
+        profile,
+        SimFx2Transport::new(SimFx2State {
+            bulk_in_script: script,
+            ..Default::default()
+        }),
+    );
+    let store = ctrl.run_capture(&plan).await.unwrap();
+    assert_eq!(store.sample_count(), 100);
+    assert_eq!(ctrl.take_capture_warnings(), vec!["planner note".to_string()]);
+    // Draining is one-shot.
+    assert!(ctrl.take_capture_warnings().is_empty());
+}

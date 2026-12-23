@@ -35,6 +35,58 @@ pub enum DriverError {
 
 pub type Result<T> = std::result::Result<T, DriverError>;
 
+/// Stable machine-readable codes stored in `CaptureStore::stop_reason()`.
+///
+/// A capture that returns `Ok(store)` with `stop_reason() == None` ran to completion.
+/// Any other value means the returned samples are a *partial* capture; the code says why
+/// it ended. Codes are additive: consumers must treat an unknown code as "ended early
+/// for a reason this build does not know about" rather than as an error.
+pub mod stop_reason {
+    /// The temporary disk spool reached its byte cap.
+    pub const DISK_LIMIT: &str = "disk_limit";
+    /// The host RAM guard stopped the capture.
+    pub const MEMORY_LIMIT: &str = "memory_limit";
+    /// The user (or a client cancellation request) stopped the capture.
+    pub const USER_STOPPED: &str = "user_stopped";
+    /// A continuous capture reached the device's own sample-counter limit.
+    pub const HARDWARE_LIMIT: &str = "hardware_limit";
+    /// A USB transfer failed after samples had already been received.
+    pub const USB_ERROR: &str = "usb_error";
+    /// The device stopped sending data after samples had already been received.
+    pub const USB_TIMEOUT: &str = "usb_timeout";
+    /// The device reported that its stream FIFO overflowed (host could not keep up).
+    pub const STREAM_OVERFLOW: &str = "stream_overflow";
+    /// The device was unplugged after samples had already been received.
+    pub const DEVICE_DISCONNECTED: &str = "device_disconnected";
+
+    /// `true` when `code` means the capture was cut short by a transport or device fault
+    /// (as opposed to a limit or a deliberate stop), so the data before the stop is valid
+    /// but the requested sample count was not reached.
+    pub fn is_fault(code: &str) -> bool {
+        matches!(
+            code,
+            USB_ERROR | USB_TIMEOUT | STREAM_OVERFLOW | DEVICE_DISCONNECTED
+        )
+    }
+
+    /// One-sentence human-readable description of a stop code, or `None` for an unknown code.
+    pub fn describe(code: &str) -> Option<&'static str> {
+        Some(match code {
+            DISK_LIMIT => "the disk spool limit was reached",
+            MEMORY_LIMIT => "the host memory limit was reached",
+            USER_STOPPED => "the capture was stopped on request",
+            HARDWARE_LIMIT => "the device reached its maximum sample count",
+            USB_ERROR => "a USB transfer failed part-way through the capture",
+            USB_TIMEOUT => "the device stopped sending data part-way through the capture",
+            STREAM_OVERFLOW => {
+                "the device stream buffer overflowed because the host could not keep up"
+            }
+            DEVICE_DISCONNECTED => "the device was disconnected part-way through the capture",
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureMode {
@@ -71,9 +123,22 @@ pub struct VoltageThresholdSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TriggerCapabilities {
+    /// The device evaluates the trigger itself (e.g. DSLogic FPGA trigger stages).
     pub hardware_triggers: bool,
     pub max_stages: usize,
     pub supports_pre_trigger_ratio: bool,
+    /// The driver evaluates the trigger on the host while streaming (e.g. `fx2lafw`).
+    /// A `CaptureConfig::trigger` is honoured when either this or `hardware_triggers` is set.
+    #[serde(default)]
+    pub software_triggers: bool,
+}
+
+impl TriggerCapabilities {
+    /// `true` when a `CaptureConfig::trigger` will be applied (in hardware or in software)
+    /// rather than ignored.
+    pub fn supports_triggers(&self) -> bool {
+        self.hardware_triggers || self.software_triggers
+    }
 }
 
 /// Full self-describing capability sheet advertised by every hardware driver.
@@ -128,6 +193,24 @@ pub struct CaptureConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_spool_limit_bytes: Option<u64>,
     /// Optional explicit channel list (defaults to all available channels for the preset).
+    ///
+    /// # Channel-index semantics
+    ///
+    /// Entries are **device channel numbers** (the 0-based `D<n>` probe labels), never
+    /// positions in the returned store.
+    ///
+    /// How the returned `CaptureStore` is laid out is driver-specific, and every store
+    /// channel is named after the device channel it holds:
+    /// - `dslogic` captures only the enabled set and compacts it: store channel `i` holds
+    ///   the `i`-th entry of the sorted enabled set, so with `enabled_channels = [0, 3]`
+    ///   device channel 3 is store channel 1 (named `"D3"`).
+    /// - `fx2lafw` always samples a whole 8- or 16-bit port, so store channel `n` is device
+    ///   channel `n`; the list only selects between the 8- and 16-channel modes.
+    ///
+    /// `TriggerSpec` stage `channel` keys are likewise **device channel numbers**, and must
+    /// name a channel that is being captured. Drivers reject a trigger on a channel outside
+    /// the captured set with [`DriverError::InvalidConfig`] instead of silently arming a
+    /// trigger on a signal that will not appear in the capture.
     #[serde(default)]
     pub enabled_channels: Vec<usize>,
     /// Optional logic threshold voltage in volts (for hardware with adjustable VTH like DSLogic).
@@ -217,6 +300,14 @@ pub trait LogicDevice: Send + Sync {
         _on_progress: Option<CaptureProgressCallback>,
     ) -> Result<CaptureStore> {
         self.capture(config).await
+    }
+
+    /// Drain human-readable, non-fatal notes about the most recent `capture` /
+    /// `capture_streaming` call on this handle (for example "pre-trigger was capped" or
+    /// the detailed USB error behind a [`stop_reason`] fault code). Returns an empty list
+    /// when there is nothing to report; the default implementation never reports anything.
+    fn take_capture_warnings(&mut self) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -378,6 +469,7 @@ mod tests {
                     hardware_triggers: false,
                     max_stages: 0,
                     supports_pre_trigger_ratio: false,
+                    software_triggers: false,
                 },
             },
         }

@@ -82,6 +82,10 @@ impl LogicDevice for DsLogicDevice {
             .run_capture_with_control(&plan, live_store, Some(cancel), on_progress)
             .await
     }
+
+    fn take_capture_warnings(&mut self) -> Vec<String> {
+        self.handle.get_mut().take_capture_warnings()
+    }
 }
 
 #[cfg(test)]

@@ -23,9 +23,9 @@ use bus_badger_core::{
     CoreError, BITPLANE_CHUNK_WORDS,
 };
 use bus_badger_driver_api::{
-    CaptureProgress, CaptureProgressCallback, DeviceInfo, DriverError, Result,
+    stop_reason, CaptureProgress, CaptureProgressCallback, DeviceInfo, DriverError, Result,
 };
-use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Recipient};
+use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Recipient, TransferError};
 use nusb::{Endpoint, Interface, Speed};
 use std::io::Read;
 use std::path::Path;
@@ -121,7 +121,10 @@ pub async fn scan_fx2lafw_devices() -> Result<Vec<DeviceInfo>> {
 pub enum Fx2BulkEvent {
     Data(Vec<u8>),
     Timeout,
+    /// The transfer failed for a reason other than the device going away.
     Error(String),
+    /// The device was unplugged (or reset off the bus) while the transfer was pending.
+    Disconnected(String),
 }
 
 /// Low-level USB transport abstraction implemented by [`NusbFx2Transport`] (production)
@@ -239,6 +242,9 @@ impl Fx2Transport for NusbFx2Transport {
         match tokio::time::timeout(timeout, ep_in.next_complete()).await {
             Ok(completion) => match completion.into_result() {
                 Ok(buf) => Fx2BulkEvent::Data(buf.into_vec()),
+                Err(TransferError::Disconnected) => {
+                    Fx2BulkEvent::Disconnected(TransferError::Disconnected.to_string())
+                }
                 Err(e) => Fx2BulkEvent::Error(e.to_string()),
             },
             Err(_) => Fx2BulkEvent::Timeout,
@@ -262,6 +268,8 @@ pub struct Fx2Controller<T: Fx2Transport> {
     transport: T,
     fw_version: Option<(u8, u8)>,
     revid_version: Option<u8>,
+    /// Non-fatal notes about the most recent capture (see `take_capture_warnings`).
+    capture_warnings: Vec<String>,
 }
 
 /// Concrete production USB handle backed by `nusb`.
@@ -463,7 +471,13 @@ impl<T: Fx2Transport> Fx2Controller<T> {
             transport,
             fw_version: None,
             revid_version: None,
+            capture_warnings: Vec::new(),
         }
+    }
+
+    /// Drain the non-fatal notes recorded by the most recent capture on this handle.
+    pub fn take_capture_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.capture_warnings)
     }
 
     pub fn profile(&self) -> &'static Fx2LafwProfile {
@@ -659,6 +673,8 @@ impl<T: Fx2Transport> Fx2Controller<T> {
         cancel: Option<Arc<AtomicBool>>,
         on_progress: Option<CaptureProgressCallback>,
     ) -> Result<CaptureStore> {
+        self.capture_warnings.clear();
+        self.capture_warnings.extend(plan.warnings.iter().cloned());
         let is_cancelled = || {
             cancel
                 .as_ref()
@@ -774,6 +790,11 @@ impl<T: Fx2Transport> Fx2Controller<T> {
         let mut stopped_early = false;
         let mut stopped_by_memory_limit = false;
         let mut stopped_by_disk_limit = false;
+        // Set when the transport fails after samples have already been stored: the partial
+        // capture is returned with this stop code instead of being thrown away.
+        let mut fault: Option<(&'static str, String)> = None;
+        let samples_stored =
+            |store: &Arc<RwLock<CaptureStore>>| store.read().map(|g| g.sample_count()).unwrap_or(0);
 
         let target_label = || {
             plan.sample_count
@@ -817,26 +838,50 @@ impl<T: Fx2Transport> Fx2Controller<T> {
                     if cancel.is_some() && idle_start.elapsed() < data_timeout {
                         continue;
                     }
-                    self.finish_and_drain(plan).await;
-                    let ingested = unpacker.samples_ingested();
-                    if ingested > 0 {
+                    let stored = samples_stored(&shared_store);
+                    if stored == 0 {
+                        self.finish_and_drain(plan).await;
                         return Err(DriverError::Hardware(format!(
-                            "FX2LAFW Bulk IN timed out after {ingested}/{} samples (possible USB/FX2 FIFO overrun; lower sample rate if persistent)",
+                            "FX2LAFW Bulk IN timed out after 0/{} samples",
                             target_label()
                         )));
                     }
-                    return Err(DriverError::Hardware(format!(
-                        "FX2LAFW Bulk IN timed out after 0/{} samples",
-                        target_label()
-                    )));
+                    // `fx2lafw` has no overflow status to read back: when its EP2 FIFO
+                    // overruns the firmware just stops, which the host sees as this stall.
+                    fault = Some((
+                        stop_reason::USB_TIMEOUT,
+                        format!(
+                            "FX2LAFW Bulk IN timed out after {stored}/{} samples (possible USB/FX2 FIFO overrun; lower sample rate if persistent)",
+                            target_label()
+                        ),
+                    ));
+                    break;
                 }
                 Fx2BulkEvent::Error(e) => {
-                    self.finish_and_drain(plan).await;
-                    return Err(DriverError::Hardware(format!(
-                        "FX2LAFW Bulk IN USB error after {}/{} samples: {e}",
-                        unpacker.samples_ingested(),
+                    let stored = samples_stored(&shared_store);
+                    let detail = format!(
+                        "FX2LAFW Bulk IN USB error after {stored}/{} samples: {e}",
                         target_label()
-                    )));
+                    );
+                    if stored == 0 {
+                        self.finish_and_drain(plan).await;
+                        return Err(DriverError::Hardware(detail));
+                    }
+                    fault = Some((stop_reason::USB_ERROR, detail));
+                    break;
+                }
+                Fx2BulkEvent::Disconnected(e) => {
+                    let stored = samples_stored(&shared_store);
+                    let detail = format!(
+                        "FX2LAFW device was disconnected after {stored}/{} samples: {e}",
+                        target_label()
+                    );
+                    if stored == 0 {
+                        self.finish_and_drain(plan).await;
+                        return Err(DriverError::Hardware(detail));
+                    }
+                    fault = Some((stop_reason::DEVICE_DISCONNECTED, detail));
+                    break;
                 }
             };
 
@@ -976,16 +1021,25 @@ impl<T: Fx2Transport> Fx2Controller<T> {
             return Err(DriverError::Hardware("Capture cancelled by user".into()));
         }
 
-        let stop_reason = if stopped_by_disk_limit {
-            Some("disk_limit")
+        let stop_code = if let Some((code, detail)) = fault {
+            warn!(
+                stop_reason = code,
+                samples = final_store.sample_count(),
+                "{detail}; returning the partial capture"
+            );
+            self.capture_warnings
+                .push(format!("Capture ended early: {detail}."));
+            Some(code)
+        } else if stopped_by_disk_limit {
+            Some(stop_reason::DISK_LIMIT)
         } else if stopped_by_memory_limit {
-            Some("memory_limit")
+            Some(stop_reason::MEMORY_LIMIT)
         } else if stopped_early {
-            Some("user_stopped")
+            Some(stop_reason::USER_STOPPED)
         } else {
             None
         };
-        final_store.set_stop_reason(stop_reason);
+        final_store.set_stop_reason(stop_code);
 
         emit_progress(
             "finalizing",
@@ -1002,7 +1056,7 @@ impl<T: Fx2Transport> Fx2Controller<T> {
         while self.transport.pending_bulk_in() > 0 {
             match self.transport.next_bulk_in(Duration::from_millis(250)).await {
                 Fx2BulkEvent::Timeout => break,
-                Fx2BulkEvent::Data(_) | Fx2BulkEvent::Error(_) => {}
+                Fx2BulkEvent::Data(_) | Fx2BulkEvent::Error(_) | Fx2BulkEvent::Disconnected(_) => {}
             }
         }
         // `fx2lafw` has no CMD_STOP command: GPIF halts automatically once the 2 KiB EP2
