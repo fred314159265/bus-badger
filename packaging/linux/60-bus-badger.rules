@@ -1,0 +1,43 @@
+# Bus Badger - USB access for supported logic analyzers.
+#
+# GENERATED FILE: produced by `bus-badger-cli doctor --print-udev-rules` from the
+# drivers' VID/PID tables. Do not edit by hand; regenerate it instead.
+#
+# Install:
+#   bus-badger-cli doctor --print-udev-rules | sudo tee /etc/udev/rules.d/60-bus-badger.rules >/dev/null && sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=usb
+# then unplug and replug the analyzer.
+#
+# TAG+="uaccess" grants access to the user logged in at the local seat (via
+# systemd-logind) instead of making the device world-writable. It must be applied
+# before 73-seat-late.rules, so keep the 60- file name prefix. On a system without
+# logind, or for SSH/headless use, add GROUP="plugdev", MODE="0660" to each rule
+# in a local override file instead.
+
+# Cypress FX2LP CY7C68013A (fx2lafw)
+SUBSYSTEM=="usb", ATTR{idVendor}=="04b4", ATTR{idProduct}=="8613", TAG+="uaccess"
+# CWAV USBee SX (fx2lafw)
+SUBSYSTEM=="usb", ATTR{idVendor}=="08a9", ATTR{idProduct}=="0009", TAG+="uaccess"
+# CWAV USBee AX (fx2lafw)
+SUBSYSTEM=="usb", ATTR{idVendor}=="08a9", ATTR{idProduct}=="0014", TAG+="uaccess"
+# CWAV USBee DX (fx2lafw)
+SUBSYSTEM=="usb", ATTR{idVendor}=="08a9", ATTR{idProduct}=="0015", TAG+="uaccess"
+# Saleae / Generic FX2LP Logic 8ch (fx2lafw)
+SUBSYSTEM=="usb", ATTR{idVendor}=="0925", ATTR{idProduct}=="3881", TAG+="uaccess"
+# Saleae / Generic FX2LP Logic 16ch (fx2lafw)
+SUBSYSTEM=="usb", ATTR{idVendor}=="0925", ATTR{idProduct}=="3882", TAG+="uaccess"
+# sigrok fx2lafw 8ch
+SUBSYSTEM=="usb", ATTR{idVendor}=="1d50", ATTR{idProduct}=="608c", TAG+="uaccess"
+# sigrok fx2lafw 16ch
+SUBSYSTEM=="usb", ATTR{idVendor}=="1d50", ATTR{idProduct}=="608d", TAG+="uaccess"
+# DreamSourceLab DSLogic Plus (Rev 1 (Spartan-6))
+SUBSYSTEM=="usb", ATTR{idVendor}=="2a0e", ATTR{idProduct}=="0020", TAG+="uaccess"
+# DreamSourceLab DSLogic U2Basic (Rev 1 (Spartan-6))
+SUBSYSTEM=="usb", ATTR{idVendor}=="2a0e", ATTR{idProduct}=="0029", TAG+="uaccess"
+# DreamSourceLab DSLogic Plus (Rev 2 (PGL12))
+SUBSYSTEM=="usb", ATTR{idVendor}=="2a0e", ATTR{idProduct}=="0030", TAG+="uaccess"
+# DreamSourceLab DSLogic U2Basic (Rev 2 (PGL12))
+SUBSYSTEM=="usb", ATTR{idVendor}=="2a0e", ATTR{idProduct}=="0031", TAG+="uaccess"
+# DreamSourceLab DSLogic Plus (Rev 3 (PGL12-2))
+SUBSYSTEM=="usb", ATTR{idVendor}=="2a0e", ATTR{idProduct}=="0034", TAG+="uaccess"
+# DreamSourceLab DSLogic U2Basic (Rev 3 (PGL12-2))
+SUBSYSTEM=="usb", ATTR{idVendor}=="2a0e", ATTR{idProduct}=="0035", TAG+="uaccess"

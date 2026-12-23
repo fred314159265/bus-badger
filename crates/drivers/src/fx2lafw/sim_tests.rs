@@ -27,6 +27,12 @@ struct SimFx2State {
     pending_lens: VecDeque<usize>,
     bulk_in_script: VecDeque<Fx2BulkEvent>,
     cancelled: bool,
+    /// Model real FX2 behaviour: once uploaded firmware starts, the device drops off the
+    /// bus and re-enumerates, so this handle goes stale (default `false` keeps the simple
+    /// "same handle keeps working" model the older tests rely on).
+    reenumerates_on_firmware_start: bool,
+    /// Set once the device behind this handle has gone away.
+    stale: bool,
 }
 
 impl Default for SimFx2State {
@@ -43,6 +49,8 @@ impl Default for SimFx2State {
             pending_lens: VecDeque::new(),
             bulk_in_script: VecDeque::new(),
             cancelled: false,
+            reenumerates_on_firmware_start: false,
+            stale: false,
         }
     }
 }
@@ -64,6 +72,11 @@ impl SimFx2Transport {
 impl Fx2Transport for SimFx2Transport {
     async fn control_out(&self, request: u8, value: u16, _index: u16, data: &[u8]) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        if st.stale {
+            return Err(DriverError::Hardware(
+                "control OUT failed: device disconnected".into(),
+            ));
+        }
         match request {
             CMD_FIRMWARE_UPLOAD => {
                 if value == FX2_CPUCS_ADDR && data.len() == 1 {
@@ -71,7 +84,11 @@ impl Fx2Transport for SimFx2Transport {
                     if data[0] == 0x01 {
                         st.firmware_running = false;
                     } else if data[0] == 0x00 && !st.ram_writes.is_empty() {
-                        st.firmware_running = true;
+                        if st.reenumerates_on_firmware_start {
+                            st.stale = true;
+                        } else {
+                            st.firmware_running = true;
+                        }
                     }
                 } else {
                     if st.fail_ram_write_at_addr == Some(value) {
@@ -114,6 +131,11 @@ impl Fx2Transport for SimFx2Transport {
         _length: u16,
     ) -> Result<Vec<u8>> {
         let st = self.state.lock().unwrap();
+        if st.stale {
+            return Err(DriverError::Hardware(
+                "control IN failed: device disconnected".into(),
+            ));
+        }
         if !st.firmware_running {
             return Err(DriverError::Hardware(
                 "FX2LP STALL: device has unprogrammed RAM".into(),
@@ -1282,4 +1304,232 @@ async fn sim_plan_warnings_are_surfaced_by_the_controller_after_a_capture() {
     assert_eq!(ctrl.take_capture_warnings(), vec!["planner note".to_string()]);
     // Draining is one-shot.
     assert!(ctrl.take_capture_warnings().is_empty());
+}
+
+// ── Firmware reload and re-enumeration ────────────────────────────────────────
+
+fn write_temp_firmware(tag: &str) -> std::path::PathBuf {
+    let hex = format!(
+        "{}\n{}\n",
+        make_ihex_record(0x0000, 0x00, &[0x02, 0x01, 0x00, 0x22]),
+        ":00000001FF"
+    );
+    let path = std::env::temp_dir().join(format!(
+        "bus_badger_fx2_reload_{}_{tag}.ihx",
+        std::process::id()
+    ));
+    std::fs::write(&path, hex).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn sim_firmware_reload_replaces_the_stale_handle_instead_of_reusing_it() {
+    use crate::fx2lafw::usb::reload_firmware;
+
+    let profile = lookup_profile(0x0925, 0x3881).unwrap();
+    let fw_path = write_temp_firmware("reload");
+
+    // Confirm the finding: on a device that re-enumerates when its firmware starts, the
+    // old "upload, then verify on the same handle" sequence fails on the verify.
+    let old_handle = SimFx2Transport::new(SimFx2State {
+        reenumerates_on_firmware_start: true,
+        ..Default::default()
+    });
+    let mut ctrl = Fx2Controller::new(profile, old_handle.clone());
+    ctrl.upload_firmware_file(&fw_path).await.unwrap();
+    assert!(old_handle.state.lock().unwrap().stale);
+    let err = ctrl.verify_firmware().await.unwrap_err();
+    assert!(err.to_string().contains("disconnected"), "{err}");
+
+    // The fix: after the upload the controller is swapped for a fresh handle to the
+    // re-enumerated device, and that is the one verified and captured on.
+    let first = SimFx2Transport::new(SimFx2State {
+        reenumerates_on_firmware_start: true,
+        ..Default::default()
+    });
+    let mut script = VecDeque::new();
+    script.push_back(Fx2BulkEvent::Data(vec![0xA5u8; 512]));
+    let second = SimFx2Transport::new(SimFx2State {
+        fw_version: (1, 4),
+        bulk_in_script: script,
+        ..Default::default()
+    });
+    let mut ctrl = Fx2Controller::new(profile, first.clone());
+    ctrl.verify_firmware().await.unwrap();
+    assert_eq!(ctrl.firmware_version(), Some((0, 2)));
+
+    let second_for_reconnect = second.clone();
+    reload_firmware(&mut ctrl, &fw_path, move || async move {
+        Ok(Fx2Controller::new(profile, second_for_reconnect))
+    })
+    .await
+    .unwrap();
+
+    // The upload went to the first handle, which is now stale and untouched since.
+    {
+        let st = first.state.lock().unwrap();
+        assert_eq!(st.cpucs_history, vec![0x01, 0x00]);
+        assert_eq!(st.ram_writes.len(), 1);
+        assert!(st.stale);
+        assert!(st.start_cmd.is_none());
+    }
+    // The controller now talks to the re-enumerated device and reports *its* firmware.
+    assert_eq!(ctrl.firmware_version(), Some((1, 4)));
+    let plan = Fx2CapturePlan::build(
+        profile,
+        &CaptureConfig {
+            sample_rate: 1_000_000,
+            sample_count: 256,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let store = ctrl.run_capture(&plan).await.unwrap();
+    assert_eq!(store.sample_count(), 256);
+    assert!(second.state.lock().unwrap().start_cmd.is_some());
+
+    // A reconnect that fails leaves the error visible instead of capturing on a dead handle.
+    let third = SimFx2Transport::new(SimFx2State {
+        reenumerates_on_firmware_start: true,
+        ..Default::default()
+    });
+    let mut ctrl = Fx2Controller::new(profile, third);
+    let err = reload_firmware(&mut ctrl, &fw_path, || async {
+        Err(DriverError::Hardware("device did not re-enumerate".into()))
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("did not re-enumerate"), "{err}");
+
+    let _ = std::fs::remove_file(&fw_path);
+}
+
+#[test]
+fn reenumeration_matching_follows_the_usb_port_not_just_vid_pid() {
+    use crate::fx2lafw::usb::{
+        pick_reenumerated, ReenumCandidate, ReenumOrigin, ReenumPick, UsbLocation,
+    };
+
+    let loc = |bus: &str, chain: &[u8]| UsbLocation {
+        bus_id: bus.to_string(),
+        port_chain: chain.to_vec(),
+    };
+    let cand = |id: &str, vid: u16, pid: u16, location: UsbLocation| ReenumCandidate {
+        id: id.to_string(),
+        vid,
+        pid,
+        location,
+    };
+    let origin = ReenumOrigin {
+        device_id: "fx2lafw:0925:3881:1-addr5".into(),
+        vid: 0x0925,
+        pid: 0x3881,
+        location: loc("1", &[2, 3]),
+    };
+
+    // Two identical analyzers: ours came back on port 1-2.3 with a new address, the other
+    // one sits on 1-4 and is listed *last* (the old code kept the last VID/PID match).
+    let two = vec![
+        cand("fx2lafw:0925:3881:1-addr9", 0x0925, 0x3881, loc("1", &[2, 3])),
+        cand("fx2lafw:0925:3881:1-addr6", 0x0925, 0x3881, loc("1", &[4])),
+    ];
+    assert_eq!(pick_reenumerated(&origin, &two), ReenumPick::Found(0));
+    let reversed: Vec<_> = two.iter().cloned().rev().collect();
+    assert_eq!(pick_reenumerated(&origin, &reversed), ReenumPick::Found(1));
+
+    // Ours has not reappeared yet: the look-alike on another port is NOT a match.
+    assert_eq!(pick_reenumerated(&origin, &two[1..]), ReenumPick::NotYet);
+    // Same port number on a different bus is a different socket.
+    let other_bus = vec![cand("fx2lafw:0925:3881:2-addr3", 0x0925, 0x3881, loc("2", &[2, 3]))];
+    assert_eq!(pick_reenumerated(&origin, &other_bus), ReenumPick::NotYet);
+
+    // Firmware with sigrok ids changes VID/PID; the port still identifies it.
+    let sigrok = vec![
+        cand("fx2lafw:1d50:608c:1-addr7", 0x1D50, 0x608C, loc("1", &[4])),
+        cand("fx2lafw:1d50:608c:1-addr9", 0x1D50, 0x608C, loc("1", &[2, 3])),
+    ];
+    assert_eq!(pick_reenumerated(&origin, &sigrok), ReenumPick::Found(1));
+
+    // No port path from the OS backend: fall back to VID/PID, but only when unambiguous.
+    let blind = ReenumOrigin {
+        location: loc("1", &[]),
+        ..origin.clone()
+    };
+    let one = vec![
+        cand("fx2lafw:0925:3881:1-addr9", 0x0925, 0x3881, loc("1", &[])),
+        cand("fx2lafw:08a9:0014:1-addr2", 0x08A9, 0x0014, loc("1", &[])),
+    ];
+    assert_eq!(pick_reenumerated(&blind, &one), ReenumPick::Found(0));
+    let ambiguous = vec![
+        cand("fx2lafw:0925:3881:1-addr9", 0x0925, 0x3881, loc("1", &[])),
+        cand("fx2lafw:0925:3881:1-addr6", 0x0925, 0x3881, loc("1", &[])),
+    ];
+    assert_eq!(pick_reenumerated(&blind, &ambiguous), ReenumPick::Ambiguous(2));
+    assert_eq!(pick_reenumerated(&blind, &[]), ReenumPick::NotYet);
+}
+
+#[test]
+fn firmware_probe_outcomes_map_to_doctor_verdicts() {
+    use crate::fx2lafw::usb::{classify_fx2_firmware, FwProbeOutcome};
+    use bus_badger_driver_api::AccessStatus;
+
+    let profile = lookup_profile(0x0925, 0x3881).unwrap();
+
+    let (st, detail) =
+        classify_fx2_firmware(profile, true, FwProbeOutcome::Running { major: 0, minor: 2 });
+    assert_eq!(st, AccessStatus::Ok);
+    assert!(detail.contains("0.2 is running"), "{detail}");
+
+    // Running firmware is usable even when the image file is absent, but the note says so.
+    let (st, detail) =
+        classify_fx2_firmware(profile, false, FwProbeOutcome::Running { major: 0, minor: 2 });
+    assert_eq!(st, AccessStatus::Ok);
+    assert!(detail.contains("not installed on this host"), "{detail}");
+
+    // Blank RAM + image installed: fine, it will be uploaded on open.
+    let (st, _) = classify_fx2_firmware(profile, true, FwProbeOutcome::NoAnswer);
+    assert_eq!(st, AccessStatus::Ok);
+
+    // Blank RAM + no image: this is the firmware-missing class.
+    let (st, detail) = classify_fx2_firmware(profile, false, FwProbeOutcome::NoAnswer);
+    assert_eq!(st, AccessStatus::FirmwareMissing);
+    assert!(detail.contains(profile.firmware_filename), "{detail}");
+
+    let (st, detail) =
+        classify_fx2_firmware(profile, true, FwProbeOutcome::Incompatible { major: 0, minor: 1 });
+    assert_eq!(st, AccessStatus::Other);
+    assert!(detail.contains("0.1"), "{detail}");
+}
+
+#[tokio::test]
+async fn sim_incompatible_firmware_is_a_structured_probe_result() {
+    use crate::fx2lafw::usb::FwProbeError;
+
+    let profile = lookup_profile(0x0925, 0x3881).unwrap();
+    let mut old = Fx2Controller::new(
+        profile,
+        SimFx2Transport::new(SimFx2State {
+            fw_version: (0, 1),
+            ..Default::default()
+        }),
+    );
+    assert!(matches!(
+        old.probe_firmware().await,
+        Err(FwProbeError::Incompatible { major: 0, minor: 1 })
+    ));
+    // The public error text is unchanged.
+    let msg = old.verify_firmware().await.unwrap_err().to_string();
+    assert!(msg.contains("incompatible fx2lafw firmware version 0.1"), "{msg}");
+
+    let mut blank = Fx2Controller::new(
+        profile,
+        SimFx2Transport::new(SimFx2State {
+            firmware_running: false,
+            ..Default::default()
+        }),
+    );
+    assert!(matches!(
+        blank.probe_firmware().await,
+        Err(FwProbeError::Transport(_))
+    ));
 }

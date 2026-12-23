@@ -13,13 +13,14 @@ mod sim_tests;
 use async_trait::async_trait;
 use bus_badger_core::CaptureStore;
 use bus_badger_driver_api::{
-    CaptureConfig, CaptureProgressCallback, DeviceInfo, LogicDevice, LogicDriver, Result,
+    CaptureConfig, CaptureProgressCallback, DeviceDiagnostic, DeviceInfo, DiagnosticCheck,
+    LogicDevice, LogicDriver, Result, UsbId,
 };
 use protocol::DsLogicCapturePlan;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
-use usb::{scan_dslogic_devices, DsLogicUsbHandle};
+use usb::{bitstream_fix, probe_dslogic_access, scan_dslogic_devices, DsLogicUsbHandle};
 
 /// Hardware driver factory for DreamSourceLab DSLogic U2Basic (Rev 1/2/3) & DSLogic Plus (Rev 1/2/3).
 pub struct DsLogicDriver;
@@ -48,6 +49,51 @@ impl LogicDriver for DsLogicDriver {
             info,
             handle: Mutex::new(handle),
         }))
+    }
+
+    async fn probe_access(&self, device: &DeviceInfo) -> DeviceDiagnostic {
+        probe_dslogic_access(device).await
+    }
+
+    /// Every supported revision needs its FPGA bitstream on the host, attached or not.
+    fn host_checks(&self) -> Vec<DiagnosticCheck> {
+        profiles::DSLOGIC_PROFILES
+            .iter()
+            .map(|p| match profiles::load_bitstream(p.fpga_bitstream) {
+                Ok(bytes) => DiagnosticCheck {
+                    id: format!("bitstream:{:04x}:{:04x}", p.vid, p.pid),
+                    ok: true,
+                    detail: format!(
+                        "{} ({}): FPGA bitstream `{}` available ({} bytes)",
+                        p.model,
+                        p.revision,
+                        p.fpga_bitstream,
+                        bytes.len()
+                    ),
+                    fix: None,
+                },
+                Err(e) => DiagnosticCheck {
+                    id: format!("bitstream:{:04x}:{:04x}", p.vid, p.pid),
+                    ok: false,
+                    detail: format!(
+                        "{} ({}): FPGA bitstream `{}` is missing: {e}",
+                        p.model, p.revision, p.fpga_bitstream
+                    ),
+                    fix: Some(bitstream_fix(p.fpga_bitstream)),
+                },
+            })
+            .collect()
+    }
+
+    fn usb_ids(&self) -> Vec<UsbId> {
+        profiles::DSLOGIC_PROFILES
+            .iter()
+            .map(|p| UsbId {
+                vid: p.vid,
+                pid: p.pid,
+                label: format!("{} {} ({})", p.vendor, p.model, p.revision),
+            })
+            .collect()
     }
 }
 
@@ -473,5 +519,49 @@ mod tests {
         }
         assert_eq!(decoded, 0x55);
         assert_eq!(store.sample_at(0, 19).unwrap(), 1);
+    }
+
+    #[test]
+    fn trigger_on_a_channel_outside_the_enabled_set_is_rejected() {
+        use bus_badger_driver_api::DriverError;
+        let profile = lookup_profile(DS_VENDOR_ID, 0x0029).unwrap();
+        let trigger_on = |ch: usize| {
+            let mut conditions = BTreeMap::new();
+            conditions.insert(ch, TriggerCondition::Rising);
+            Some(TriggerSpec {
+                stages: vec![TriggerStage {
+                    conditions,
+                    repeat_count: 1,
+                }],
+                pre_trigger_ratio: 0.1,
+            })
+        };
+        let cfg = |enabled: Vec<usize>, ch: usize| CaptureConfig {
+            sample_rate: 10_000_000,
+            sample_count: 2048,
+            mode: CaptureMode::Stream,
+            enabled_channels: enabled,
+            trigger: trigger_on(ch),
+            ..CaptureConfig::default()
+        };
+
+        // D3 is a valid device channel, but it is not captured here: reject with a clear error
+        // rather than arming a trigger on a signal the capture will not contain.
+        let err = DsLogicCapturePlan::build(profile, &cfg(vec![0, 1], 3)).unwrap_err();
+        assert!(matches!(err, DriverError::InvalidConfig(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("D3") && msg.contains("not in the enabled channel set"), "{msg}");
+
+        // Trigger channels are device channel numbers, not compacted store indices: with
+        // D0 and D3 enabled, D3 (store channel 1) is addressed as 3 and uses hardware bit 3.
+        let plan = DsLogicCapturePlan::build(profile, &cfg(vec![0, 3], 3)).unwrap();
+        assert_eq!(plan.enabled_channels, vec![0, 3]);
+        assert_ne!(plan.setting.mode & (1 << TRIG_EN_BIT), 0);
+        // ...and store index 1 is *not* an alias for it.
+        assert!(DsLogicCapturePlan::build(profile, &cfg(vec![0, 3], 1)).is_err());
+
+        // With no explicit channel list every channel of the mode is captured, so any
+        // in-range channel is a valid trigger source.
+        assert!(DsLogicCapturePlan::build(profile, &cfg(vec![], 3)).is_ok());
     }
 }

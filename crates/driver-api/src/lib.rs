@@ -29,8 +29,168 @@ pub enum DriverError {
         hint: String,
     },
 
+    /// The device was found but could not be opened or claimed, with the cause already
+    /// classified. `message` says what failed; `fix` is the one action that resolves it.
+    #[error("{message} {fix}")]
+    DeviceAccess {
+        status: AccessStatus,
+        message: String,
+        fix: String,
+    },
+
     #[error("core error: {0}")]
     Core(#[from] bus_badger_core::CoreError),
+}
+
+/// Why a detected device can or cannot be used, as classified by a driver's
+/// [`LogicDriver::probe_access`] hook or carried by [`DriverError::DeviceAccess`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessStatus {
+    /// The device opened and its interface was claimed.
+    Ok,
+    /// The OS refused access for this user (e.g. missing udev rule on Linux).
+    PermissionDenied,
+    /// Another process, handle or kernel driver has the device or its interface claimed.
+    Busy,
+    /// The OS has a driver bound that this backend cannot talk through
+    /// (Windows: anything other than WinUSB).
+    WrongOsDriver,
+    /// The firmware or FPGA bitstream this device needs is not available on this host.
+    FirmwareMissing,
+    /// Anything else; `detail` carries the underlying error.
+    Other,
+}
+
+impl AccessStatus {
+    /// The serialized snake_case name (`"permission_denied"`, ...).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::PermissionDenied => "permission_denied",
+            Self::Busy => "busy",
+            Self::WrongOsDriver => "wrong_os_driver",
+            Self::FirmwareMissing => "firmware_missing",
+            Self::Other => "other",
+        }
+    }
+
+    /// Short human-readable label for text output.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::PermissionDenied => "permission denied",
+            Self::Busy => "busy (in use by another program)",
+            Self::WrongOsDriver => "wrong OS driver bound",
+            Self::FirmwareMissing => "firmware/bitstream missing",
+            Self::Other => "error",
+        }
+    }
+}
+
+/// Result of a non-destructive access probe of one detected device.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceDiagnostic {
+    pub device_id: String,
+    pub driver_id: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_vid_pid: Option<String>,
+    pub status: AccessStatus,
+    /// What was observed (for `Ok`, what was checked).
+    pub detail: String,
+    /// The single specific action that resolves a non-`Ok` status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+impl DeviceDiagnostic {
+    /// A passing diagnostic for `device`.
+    pub fn ok(device: &DeviceInfo, detail: impl Into<String>) -> Self {
+        Self {
+            device_id: device.id.clone(),
+            driver_id: device.driver_id.clone(),
+            model: device.model.clone(),
+            usb_vid_pid: device.usb_vid_pid.clone(),
+            status: AccessStatus::Ok,
+            detail: detail.into(),
+            fix: None,
+        }
+    }
+
+    /// A failing diagnostic for `device`.
+    pub fn failed(
+        device: &DeviceInfo,
+        status: AccessStatus,
+        detail: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
+        Self {
+            device_id: device.id.clone(),
+            driver_id: device.driver_id.clone(),
+            model: device.model.clone(),
+            usb_vid_pid: device.usb_vid_pid.clone(),
+            status,
+            detail: detail.into(),
+            fix: Some(fix.into()),
+        }
+    }
+}
+
+/// A host-side prerequisite a driver needs regardless of which devices are attached
+/// (for example a bundled FPGA bitstream being present).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticCheck {
+    /// Stable identifier, unique within the driver (e.g. `"bitstream:DSLogicPlus.bin"`).
+    pub id: String,
+    pub ok: bool,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+/// One USB vendor/product pair a driver claims (used to generate OS access rules).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UsbId {
+    pub vid: u16,
+    pub pid: u16,
+    pub label: String,
+}
+
+/// Everything one driver could find out about its own health.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DriverDiagnostics {
+    pub driver_id: String,
+    pub driver_name: String,
+    /// Set when the driver could not enumerate devices at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_error: Option<String>,
+    pub checks: Vec<DiagnosticCheck>,
+    pub devices: Vec<DeviceDiagnostic>,
+}
+
+impl DriverDiagnostics {
+    /// `true` when the scan worked, every host-side check passed and every detected
+    /// device is accessible.
+    pub fn is_ok(&self) -> bool {
+        self.scan_error.is_none()
+            && self.checks.iter().all(|c| c.ok)
+            && self.devices.iter().all(|d| d.status == AccessStatus::Ok)
+    }
+}
+
+/// A driver whose device enumeration failed during [`DriverRegistry::scan_all_detailed`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScanFailure {
+    pub driver_id: String,
+    pub error: String,
+}
+
+/// Devices found by a registry-wide scan together with the scans that failed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ScanReport {
+    pub devices: Vec<DeviceInfo>,
+    pub errors: Vec<ScanFailure>,
 }
 
 pub type Result<T> = std::result::Result<T, DriverError>;
@@ -323,6 +483,26 @@ pub trait LogicDriver: Send + Sync {
 
     /// Open a specific device by its `DeviceInfo::id`.
     async fn open(&self, device_id: &str) -> Result<Box<dyn LogicDevice>>;
+
+    /// Check, without disturbing the device, whether `device` (as returned by `scan`)
+    /// could be opened right now, and classify the failure if not.
+    ///
+    /// Implementations must not upload firmware, start a capture, or leave the device
+    /// open: open, claim the interface, release. The default reports `Ok` for drivers
+    /// that have nothing to check (synthetic devices).
+    async fn probe_access(&self, device: &DeviceInfo) -> DeviceDiagnostic {
+        DeviceDiagnostic::ok(device, "no hardware access needed")
+    }
+
+    /// Host-side prerequisites that must hold whether or not a device is attached.
+    fn host_checks(&self) -> Vec<DiagnosticCheck> {
+        Vec::new()
+    }
+
+    /// Every USB vendor/product pair this driver can open. Empty for non-USB drivers.
+    fn usb_ids(&self) -> Vec<UsbId> {
+        Vec::new()
+    }
 }
 
 /// Metadata summary for a registered driver.
@@ -366,30 +546,95 @@ impl DriverRegistry {
     }
 
     /// Scan all registered drivers and aggregate every discovered device.
+    ///
+    /// A driver whose scan fails contributes no devices and its error is dropped; use
+    /// [`scan_all_detailed`](Self::scan_all_detailed) when the caller can report it.
     pub async fn scan_all(&self) -> Vec<DeviceInfo> {
-        let mut all = Vec::new();
-        for driver in &self.drivers {
-            if let Ok(mut found) = driver.scan().await {
-                all.append(&mut found);
-            }
-        }
-        all
+        self.scan_all_detailed().await.devices
     }
 
-    /// Open a device by full `device_id` (e.g. `"demo:default"`) OR shorthand driver id (e.g. `"demo"`).
-    pub async fn open_device(&self, selector: &str) -> Result<Box<dyn LogicDevice>> {
-        // Exact match against scanned devices first.
+    /// Scan all registered drivers, returning the devices found *and* the error from
+    /// every driver whose enumeration failed (a failing driver never hides the others).
+    pub async fn scan_all_detailed(&self) -> ScanReport {
+        let mut report = ScanReport::default();
         for driver in &self.drivers {
-            if let Ok(devices) = driver.scan().await {
-                if let Some(dev) = devices
-                    .iter()
-                    .find(|d| d.id == selector || d.driver_id == selector)
-                {
-                    return driver.open(&dev.id).await;
+            match driver.scan().await {
+                Ok(mut found) => report.devices.append(&mut found),
+                Err(err) => report.errors.push(ScanFailure {
+                    driver_id: driver.id().to_string(),
+                    error: err.to_string(),
+                }),
+            }
+        }
+        report
+    }
+
+    /// Ask every registered driver to check its host prerequisites and probe each device
+    /// it detects (see [`LogicDriver::probe_access`]). Never opens a capture.
+    pub async fn diagnose_all(&self) -> Vec<DriverDiagnostics> {
+        let mut out = Vec::with_capacity(self.drivers.len());
+        for driver in &self.drivers {
+            let mut diag = DriverDiagnostics {
+                driver_id: driver.id().to_string(),
+                driver_name: driver.name().to_string(),
+                scan_error: None,
+                checks: driver.host_checks(),
+                devices: Vec::new(),
+            };
+            match driver.scan().await {
+                Ok(found) => {
+                    for device in &found {
+                        diag.devices.push(driver.probe_access(device).await);
+                    }
+                }
+                Err(err) => diag.scan_error = Some(err.to_string()),
+            }
+            out.push(diag);
+        }
+        out
+    }
+
+    /// Every USB id claimed by any registered driver, sorted and de-duplicated by
+    /// vendor/product (the first driver's label wins).
+    pub fn usb_ids(&self) -> Vec<UsbId> {
+        let mut ids: Vec<UsbId> = Vec::new();
+        for driver in &self.drivers {
+            for id in driver.usb_ids() {
+                if !ids.iter().any(|e| e.vid == id.vid && e.pid == id.pid) {
+                    ids.push(id);
                 }
             }
         }
-        Err(DriverError::DeviceNotFound(selector.to_string()))
+        ids.sort_by_key(|id| (id.vid, id.pid));
+        ids
+    }
+
+    /// Open a device by full `device_id` (e.g. `"demo:default"`) OR shorthand driver id (e.g. `"demo"`).
+    ///
+    /// If no device matches and the driver the selector names could not enumerate at all,
+    /// that scan error is returned instead of a misleading `DeviceNotFound`.
+    pub async fn open_device(&self, selector: &str) -> Result<Box<dyn LogicDevice>> {
+        let selector_driver = selector.split(':').next().unwrap_or(selector);
+        let mut scan_failure: Option<DriverError> = None;
+        // Exact match against scanned devices first.
+        for driver in &self.drivers {
+            match driver.scan().await {
+                Ok(devices) => {
+                    if let Some(dev) = devices
+                        .iter()
+                        .find(|d| d.id == selector || d.driver_id == selector)
+                    {
+                        return driver.open(&dev.id).await;
+                    }
+                }
+                Err(err) => {
+                    if driver.id() == selector_driver && scan_failure.is_none() {
+                        scan_failure = Some(err);
+                    }
+                }
+            }
+        }
+        Err(scan_failure.unwrap_or_else(|| DriverError::DeviceNotFound(selector.to_string())))
     }
 }
 
@@ -520,6 +765,153 @@ mod tests {
             reg.open_device("nope").await,
             Err(DriverError::DeviceNotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn scan_errors_are_reported_instead_of_swallowed() {
+        let mut reg = DriverRegistry::new();
+        reg.register(StubDriver {
+            id: "broken",
+            devices: vec![],
+            fail_scan: true,
+        });
+        reg.register(StubDriver {
+            id: "alpha",
+            devices: vec![stub_info("alpha", "alpha:unit1")],
+            fail_scan: false,
+        });
+
+        // The detailed scan keeps the healthy driver's devices and names the failing one.
+        let report = reg.scan_all_detailed().await;
+        assert_eq!(report.devices.len(), 1);
+        assert_eq!(
+            report.errors,
+            vec![ScanFailure {
+                driver_id: "broken".into(),
+                error: "hardware I/O error: USB bus error".into(),
+            }]
+        );
+        // `scan_all` keeps its lenient contract.
+        assert_eq!(reg.scan_all().await.len(), 1);
+
+        // Asking for a device of the driver that could not scan reports *why*, not
+        // "device not found".
+        for selector in ["broken", "broken:unit9"] {
+            match reg.open_device(selector).await {
+                Err(DriverError::Hardware(msg)) => assert_eq!(msg, "USB bus error"),
+                Err(other) => panic!("expected the scan error for {selector}, got {other}"),
+                Ok(_) => panic!("{selector} must not open"),
+            }
+        }
+        // A different driver's scan failure does not mask a plain miss.
+        assert!(matches!(
+            reg.open_device("alpha:missing").await,
+            Err(DriverError::DeviceNotFound(_))
+        ));
+    }
+
+    struct ProbingDriver;
+
+    #[async_trait]
+    impl LogicDriver for ProbingDriver {
+        fn id(&self) -> &'static str {
+            "probe"
+        }
+        fn name(&self) -> &'static str {
+            "Probing"
+        }
+        fn description(&self) -> &'static str {
+            "stub driver with diagnostics"
+        }
+        async fn scan(&self) -> Result<Vec<DeviceInfo>> {
+            Ok(vec![stub_info("probe", "probe:a"), stub_info("probe", "probe:b")])
+        }
+        async fn open(&self, device_id: &str) -> Result<Box<dyn LogicDevice>> {
+            Err(DriverError::DeviceNotFound(device_id.to_string()))
+        }
+        async fn probe_access(&self, device: &DeviceInfo) -> DeviceDiagnostic {
+            if device.id == "probe:b" {
+                DeviceDiagnostic::failed(device, AccessStatus::Busy, "claimed elsewhere", "close it")
+            } else {
+                DeviceDiagnostic::ok(device, "claimed")
+            }
+        }
+        fn host_checks(&self) -> Vec<DiagnosticCheck> {
+            vec![DiagnosticCheck {
+                id: "blob".into(),
+                ok: true,
+                detail: "present".into(),
+                fix: None,
+            }]
+        }
+        fn usb_ids(&self) -> Vec<UsbId> {
+            vec![
+                UsbId { vid: 0x2222, pid: 0x0002, label: "B".into() },
+                UsbId { vid: 0x1111, pid: 0x0001, label: "A".into() },
+            ]
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnose_all_runs_each_drivers_own_hooks() {
+        let mut reg = DriverRegistry::new();
+        reg.register(ProbingDriver);
+        reg.register(StubDriver {
+            id: "broken",
+            devices: vec![],
+            fail_scan: true,
+        });
+        reg.register(StubDriver {
+            id: "plain",
+            devices: vec![stub_info("plain", "plain:x")],
+            fail_scan: false,
+        });
+
+        let diags = reg.diagnose_all().await;
+        assert_eq!(diags.len(), 3);
+
+        // Driver with its own probe: per-device classification, and not ok overall.
+        assert_eq!(diags[0].driver_id, "probe");
+        assert_eq!(diags[0].devices[0].status, AccessStatus::Ok);
+        assert_eq!(diags[0].devices[1].status, AccessStatus::Busy);
+        assert_eq!(diags[0].devices[1].fix.as_deref(), Some("close it"));
+        assert_eq!(diags[0].checks.len(), 1);
+        assert!(!diags[0].is_ok());
+
+        // Driver that cannot scan: the error is carried, not dropped.
+        assert_eq!(
+            diags[1].scan_error.as_deref(),
+            Some("hardware I/O error: USB bus error")
+        );
+        assert!(!diags[1].is_ok());
+
+        // Driver without hooks: default probe passes.
+        assert_eq!(diags[2].devices.len(), 1);
+        assert_eq!(diags[2].devices[0].status, AccessStatus::Ok);
+        assert!(diags[2].is_ok());
+
+        // Registry-wide USB id table is sorted by vendor/product.
+        let ids = reg.usb_ids();
+        assert_eq!(
+            ids.iter().map(|i| (i.vid, i.pid)).collect::<Vec<_>>(),
+            vec![(0x1111, 0x0001), (0x2222, 0x0002)]
+        );
+
+        // Status names are the stable JSON spelling.
+        assert_eq!(
+            serde_json::to_value(AccessStatus::WrongOsDriver).unwrap(),
+            serde_json::json!("wrong_os_driver")
+        );
+        for st in [
+            AccessStatus::Ok,
+            AccessStatus::PermissionDenied,
+            AccessStatus::Busy,
+            AccessStatus::WrongOsDriver,
+            AccessStatus::FirmwareMissing,
+            AccessStatus::Other,
+        ] {
+            assert_eq!(serde_json::to_value(st).unwrap(), serde_json::json!(st.as_str()));
+        }
     }
 
     #[test]

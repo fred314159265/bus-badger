@@ -1,6 +1,7 @@
 pub mod demo;
 pub mod dslogic;
 pub mod fx2lafw;
+pub mod udev;
 pub(crate) mod usb_common;
 
 use bus_badger_driver_api::DriverRegistry;
