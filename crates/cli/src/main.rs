@@ -1,11 +1,18 @@
 use anyhow::{anyhow, bail, Context, Result};
 use bus_badger_core::format_sr_samplerate;
 use bus_badger_driver_api::{CaptureConfig, CaptureMode};
-use bus_badger_mcp::{run_stdio_server, SessionEngine, SessionError};
+use bus_badger_decoders::DecodeProgress;
+use bus_badger_mcp::{
+    run_stdio_server, DecodeQuery, DecodeRunControl, SessionEngine, SessionError,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
@@ -22,6 +29,16 @@ struct Cli {
 enum ModeArg {
     Stream,
     Buffer,
+}
+
+/// When `decode` reports its progress on stderr.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ProgressArg {
+    /// When stderr is a terminal and the decode has been running for over a second
+    Auto,
+    /// From the start; one line per update when stderr is not a terminal
+    Always,
+    Never,
 }
 
 #[derive(Subcommand)]
@@ -230,6 +247,15 @@ enum Commands {
         #[arg(short, long, default_value_t = 200)]
         limit: usize,
 
+        /// Stop the decoder after this many frames (counted before `--frame-type` and
+        /// `--limit` apply). The output then covers only the start of the capture, and says so
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        max_frames: Option<u64>,
+
+        /// Report decode progress on stderr
+        #[arg(long, value_enum, default_value_t = ProgressArg::Auto)]
+        progress: ProgressArg,
+
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -367,6 +393,145 @@ fn print_json_error(kind: &str, causes: Vec<String>) {
     );
 }
 
+/// Exit status of a command stopped with Ctrl+C (128 + SIGINT, as shells report it).
+const EXIT_INTERRUPTED: u8 = 130;
+
+/// The error of a command that was stopped with Ctrl+C after it printed what it had and a
+/// note on stderr. `main` prints nothing more for it (in particular no second JSON
+/// document) and exits with [`EXIT_INTERRUPTED`].
+#[derive(Debug)]
+struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("interrupted")
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+/// Ctrl+C handling for a long-running command that can stop cleanly.
+///
+/// The first Ctrl+C sets the cancel flag: the command finishes what it is doing, prints
+/// what it has and exits with [`EXIT_INTERRUPTED`]. A second one ends the process at once,
+/// for work that does not look at the flag (a script decoder, loading a huge file), unless
+/// the result is already being printed.
+struct InterruptWatch {
+    cancel: Arc<AtomicBool>,
+    printing: Arc<AtomicBool>,
+}
+
+impl InterruptWatch {
+    async fn install(json: bool) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let printing = Arc::new(AtomicBool::new(false));
+        let mut first = Box::pin(tokio::signal::ctrl_c());
+        // Poll once now: that installs the handler before any slow work starts, rather
+        // than whenever the task below first gets to run.
+        let already = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(first.as_mut(), cx).is_ready())
+        })
+        .await;
+        let (cancel_flag, printing_flag) = (Arc::clone(&cancel), Arc::clone(&printing));
+        tokio::spawn(async move {
+            if !already && first.await.is_err() {
+                return;
+            }
+            cancel_flag.store(true, Ordering::SeqCst);
+            eprintln!("\nInterrupted: stopping (press Ctrl+C again to quit at once)...");
+            if tokio::signal::ctrl_c().await.is_ok() && !printing_flag.load(Ordering::SeqCst) {
+                if json {
+                    print_json_error(
+                        "interrupted",
+                        vec!["interrupted before any result was available".to_string()],
+                    );
+                }
+                std::process::exit(i32::from(EXIT_INTERRUPTED));
+            }
+        });
+        Self { cancel, printing }
+    }
+
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    fn requested(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// The result is about to be printed: from here on Ctrl+C no longer cuts the output
+    /// off (which would leave half a JSON document on stdout).
+    fn output_starts(&self) {
+        self.printing.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Decode progress on stderr: a line rewritten in place on a terminal, plain lines
+/// otherwise.
+struct ProgressLine {
+    mode: ProgressArg,
+    terminal: bool,
+    started: Instant,
+    last: Option<Instant>,
+    /// Whether anything was written (so the terminal line needs clearing at the end).
+    shown: Arc<AtomicBool>,
+}
+
+impl ProgressLine {
+    /// `auto` waits this long before showing anything: short decodes stay quiet.
+    const AUTO_DELAY: Duration = Duration::from_secs(1);
+
+    fn new(mode: ProgressArg) -> Self {
+        Self {
+            mode,
+            terminal: std::io::stderr().is_terminal(),
+            started: Instant::now(),
+            last: None,
+            shown: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn update(&mut self, progress: DecodeProgress) {
+        let now = Instant::now();
+        let wanted = match self.mode {
+            ProgressArg::Never => false,
+            ProgressArg::Always => true,
+            ProgressArg::Auto => {
+                self.terminal && now.duration_since(self.started) >= Self::AUTO_DELAY
+            }
+        };
+        let interval = Duration::from_millis(if self.terminal { 100 } else { 1000 });
+        if !wanted || self.last.is_some_and(|last| now.duration_since(last) < interval) {
+            return;
+        }
+        self.last = Some(now);
+        self.shown.store(true, Ordering::SeqCst);
+        let text = format!(
+            "Decoding: {:.0}% (sample {} of {}, {} frames)",
+            progress.fraction() * 100.0,
+            progress.position,
+            progress.end_sample,
+            progress.frames_emitted
+        );
+        let mut stderr = std::io::stderr().lock();
+        // Progress is a courtesy: a closed stderr must not fail the decode.
+        let _ = if self.terminal {
+            write!(stderr, "\r{text}\x1b[K")
+        } else {
+            writeln!(stderr, "{text}")
+        };
+        let _ = stderr.flush();
+    }
+
+    /// Remove the in-place line once decoding is over.
+    fn clear(terminal: bool, shown: &AtomicBool) {
+        if terminal && shown.load(Ordering::SeqCst) {
+            eprint!("\r\x1b[K");
+        }
+    }
+}
+
 /// Whether `--json` was passed, judged from the raw arguments (used only when argument
 /// parsing itself failed, so there is no parsed command to ask).
 fn raw_args_want_json(args: &[std::ffi::OsString]) -> bool {
@@ -404,6 +569,8 @@ async fn main() -> std::process::ExitCode {
     let json_errors = cli.command.wants_json();
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
+        // The command has already printed its (partial) result and said why it stopped.
+        Err(err) if err.is::<Interrupted>() => ExitCode::from(EXIT_INTERRUPTED),
         Err(err) => {
             if json_errors {
                 print_json_error("error", err.chain().map(ToString::to_string).collect());
@@ -626,8 +793,11 @@ async fn run(cli: Cli) -> Result<()> {
             input_options,
             frame_type,
             limit,
+            max_frames,
+            progress,
             json,
         } => {
+            let interrupt = InterruptWatch::install(json).await;
             let summary = load_capture_file(&mut engine, &file, false)?;
 
             let decoder_id = if let Some(script_path) = script {
@@ -654,17 +824,30 @@ async fn run(cli: Cli) -> Result<()> {
                 Some(parse_kv_options(&input_options)?)
             };
 
-            let res = engine.run_decoder(
-                &decoder_id,
-                ch_map,
-                opt_map,
-                stack.as_deref(),
-                in_ch_map,
-                in_opt_map,
-                frame_type.as_deref(),
-                0,
+            let job = engine.prepare_decode(&DecodeQuery {
+                decoder_id,
+                channels: ch_map,
+                options: opt_map,
+                input_decoder: stack,
+                input_channels: in_ch_map,
+                input_options: in_opt_map,
+                frame_type,
                 limit,
-            )?;
+                ..DecodeQuery::default()
+            })?;
+
+            // Decode on a blocking thread, so that Ctrl+C is seen while it runs.
+            let mut line = ProgressLine::new(progress);
+            let (terminal, shown) = (line.terminal, Arc::clone(&line.shown));
+            let control = DecodeRunControl {
+                cancel: Some(interrupt.cancel_flag()),
+                max_frames: max_frames.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+                progress: Some(Box::new(move |p| line.update(p))),
+            };
+            let outcome = tokio::task::spawn_blocking(move || job.run(control)).await;
+            ProgressLine::clear(terminal, &shown);
+            let res = outcome.context("the decode stopped unexpectedly")??;
+            interrupt.output_starts();
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
@@ -694,6 +877,29 @@ async fn run(cli: Cli) -> Result<()> {
                         f.label
                     );
                 }
+            }
+
+            // A decode that stopped early has printed what it got; say on stderr that it
+            // is not everything (stdout stays exactly one result, valid JSON with --json).
+            if let Some(truncation) = &res.truncation {
+                let reached = format!(
+                    "sample {} of {} ({} frame(s) decoded)",
+                    truncation.decoded_until_sample,
+                    truncation.range_end_sample,
+                    truncation.decoded_frames
+                );
+                if truncation.is_cancelled() {
+                    eprintln!("Interrupted: decoding stopped at {reached}. The output is incomplete.");
+                    return Err(Interrupted.into());
+                }
+                eprintln!(
+                    "Note: decoding stopped at --max-frames {}, at {reached}. The output is incomplete.",
+                    truncation.max_frames.unwrap_or(truncation.decoded_frames)
+                );
+            } else if interrupt.requested() {
+                // Ctrl+C came too late to stop anything (or during a script decoder,
+                // which runs to its end).
+                eprintln!("Note: the decode finished despite the interrupt. The output is complete.");
             }
         }
 
