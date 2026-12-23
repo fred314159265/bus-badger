@@ -1669,6 +1669,9 @@ export function App() {
 
       void (async () => {
         let shouldRepeat = false;
+        // True once the backend has replaced the capture; from then on the previous
+        // capture is gone and must not be "restored" on a later error.
+        let committed = false;
         try {
           const enabledChannels = Array.from({ length: hw.channelTier }, (_, idx) => idx);
           const triggerSpec = toBackendTriggerSpec(
@@ -1690,24 +1693,29 @@ export function App() {
             enabledChannels,
             trigger: triggerSpec,
           });
+          committed = true;
+          // Adopt the new samples right away, with the old capture's decoded frames
+          // cleared, so the tab never shows old annotations over new data — even if
+          // decoding below is slow or goes wrong.
+          const withoutStaleFrames = (t: CaptureTab) =>
+            applyHardwareCaptureResult(
+              t,
+              cap,
+              hw,
+              t.analyzers.map((an) => (an.frames.length > 0 ? { ...an, frames: [] } : an))
+            );
+          const latest = tabsRef.current.find((t) => t.id === targetTab.id);
+          updateTab(targetTab.id, withoutStaleFrames);
 
           // Re-run the user's decoder stack (including edits made while capturing) on
-          // the freshly captured data.
-          const latest = tabsRef.current.find((t) => t.id === targetTab.id);
+          // the freshly captured data, then fold the results in without touching the
+          // view the user may already have moved.
           if (latest) {
+            const nextTab = withoutStaleFrames(latest);
             const { analyzers: decoded } = await rerunAnalyzers(targetTab.id, latest.analyzers, {
               freshData: true,
             });
-            const base = tabsRef.current.find((t) => t.id === targetTab.id) ?? latest;
-            const nextTab = applyHardwareCaptureResult(
-              base,
-              cap,
-              hw,
-              mergeRunResults(base.analyzers, decoded)
-            );
-            updateTab(targetTab.id, (t) =>
-              applyHardwareCaptureResult(t, cap, hw, mergeRunResults(t.analyzers, decoded))
-            );
+            updateTab(targetTab.id, (t) => applyAnalyzerResults(t, decoded));
             scheduleBackgroundGlitchScan(nextTab);
             shouldRepeat = repeatActiveRef.current;
             const totalEdges = nextTab.channels.reduce((acc, c) => acc + c.edgeCount, 0);
@@ -1729,8 +1737,10 @@ export function App() {
           const msg = String(err);
           repeatActiveRef.current = false;
           const tabStillOpen = tabsRef.current.some((t) => t.id === targetTab.id);
-          // No new data was committed: show the previous capture again, markers included.
-          updateTab(targetTab.id, (t) => restoreAfterFailedCapture(t, preCaptureSnapshot));
+          if (!committed) {
+            // No new data was committed: show the previous capture again, markers included.
+            updateTab(targetTab.id, (t) => restoreAfterFailedCapture(t, preCaptureSnapshot));
+          }
           if (!tabStillOpen) {
             // The tab was closed mid-capture; its session is already released.
           } else if (fwReq) {
@@ -1741,8 +1751,15 @@ export function App() {
             }
           } else {
             const kept =
-              preCaptureSnapshot.recordedSampleCount > 0 ? " — previous capture kept" : "";
-            notify(`Hardware capture failed: ${msg}${kept}`, { reportTelemetry: false });
+              !committed && preCaptureSnapshot.recordedSampleCount > 0
+                ? " — previous capture kept"
+                : "";
+            notify(
+              committed
+                ? `Captured, but decoding failed: ${msg}`
+                : `Hardware capture failed: ${msg}${kept}`,
+              { reportTelemetry: false }
+            );
           }
         } finally {
           const doForceRestart = forceRestartRef.current;

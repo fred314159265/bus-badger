@@ -491,6 +491,11 @@ export function cycleChannelTrigger(tab: CaptureTab, channelIndex: number): Capt
   });
 }
 
+/** Next {@link CaptureTab.dataRevision}: the samples behind the tab changed. */
+function nextDataRevision(tab: CaptureTab): number {
+  return (tab.dataRevision ?? 0) + 1;
+}
+
 // ---------------------------------------------------------------------------
 // Analyzer stack (dirty)
 // ---------------------------------------------------------------------------
@@ -671,6 +676,7 @@ export function beginHardwareCapture(
   return {
     ...tab,
     hardware,
+    dataRevision: nextDataRevision(tab),
     channels: syncChannelsToTier(tab.channels, hardware.channelTier),
     glitches: [],
     markers: [],
@@ -714,6 +720,7 @@ export function restoreAfterFailedCapture(current: CaptureTab, snapshot: Capture
     ...current,
     kind: snapshot.kind,
     dirty: snapshot.dirty || current.dirty,
+    dataRevision: nextDataRevision(current),
     recordedSampleRate: snapshot.recordedSampleRate,
     recordedSampleCount: snapshot.recordedSampleCount,
     triggerSample: snapshot.triggerSample,
@@ -777,6 +784,7 @@ export function applyHardwareCaptureResult(
     hardware,
     kind: "live",
     dirty: true,
+    dataRevision: nextDataRevision(latest),
     recordedSampleRate: cap.sampleRate,
     recordedSampleCount: cap.sampleCount,
     triggerSample: cap.triggerSample,
@@ -809,6 +817,7 @@ export function applyDemoCaptureResult(
   return {
     ...fresh,
     dirty: latest.dirty,
+    dataRevision: nextDataRevision(latest),
     analyzers,
     channels: fresh.channels.map((c) => {
       const prev = prevByIdx.get(c.index);

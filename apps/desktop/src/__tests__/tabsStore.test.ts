@@ -190,6 +190,16 @@ describe("failed hardware capture keeps the previous capture (regression)", () =
     expect(restored.dirty).toBe(true);
   });
 
+  it("bumps the data revision at every step so view caches never mix acquisitions", () => {
+    const begun = beginHardwareCapture(previous, hw);
+    const restored = restoreAfterFailedCapture(begun, previous);
+    const revisions = [previous.dataRevision ?? 0, begun.dataRevision, restored.dataRevision];
+    expect(new Set(revisions).size).toBe(3);
+    // Same length and edge totals as before the failed capture, but a different revision.
+    expect(restored.recordedSampleCount).toBe(previous.recordedSampleCount);
+    expect(restored.dataRevision).not.toBe(previous.dataRevision ?? 0);
+  });
+
   it("is harmless when the tab had no capture before (first capture failed)", () => {
     const fresh = makeTab({
       kind: "live",
@@ -228,6 +238,7 @@ describe("failed hardware capture keeps the previous capture (regression)", () =
     const next = applyHardwareCaptureResult(grouped, cap, hw, grouped.analyzers);
     expect(next.kind).toBe("live");
     expect(next.dirty).toBe(true);
+    expect(next.dataRevision).toBe((grouped.dataRevision ?? 0) + 1);
     expect(next.recordedSampleCount).toBe(9_000);
     expect(next.triggerSample).toBe(900);
     expect(next.markers).toEqual([]);

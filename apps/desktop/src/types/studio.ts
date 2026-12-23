@@ -139,6 +139,12 @@ export interface CaptureTab {
   dirty: boolean;
   recordedSampleRate: number;
   recordedSampleCount: number;
+  /**
+   * Bumped whenever the samples behind this tab are replaced (capture started,
+   * finished, or rolled back). View-side caches include it in their keys so they
+   * can never show data from a different acquisition. Not saved in sessions.
+   */
+  dataRevision?: number;
   triggerSample: number | null;
   memoryBytes: number;
   diskBytes?: number;
