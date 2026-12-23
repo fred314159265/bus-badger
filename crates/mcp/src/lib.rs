@@ -8,10 +8,12 @@ pub use activity::{
     is_live_hardware_capture_allowed, write_live_hardware_capture_policy, McpActivityEvent,
     McpPolicy,
 };
-pub use server::{handle_raw_line, run_stdio_server};
+pub use server::{handle_raw_line, run_server, run_stdio_server, McpConnection};
 pub use session::{
-    AllDecodersInfo, CaptureSummary, DecodeQuery, DecodeRunResult, SessionEngine, SessionError,
-    SessionMarker,
+    AllDecodersInfo, CaptureSummary, DecodeCacheStats, DecodeJob, DecodeQuery, DecodeRunControl,
+    DecodeRunResult, DecodeTruncation, DoctorDiagnosis, DoctorIssue, ExportJob, SessionEngine,
+    SessionError, SessionMarker, DEFAULT_MAX_CAPTURE_SLOTS, TRUNCATION_CANCELLED,
+    TRUNCATION_FRAME_LIMIT,
 };
 
 #[cfg(test)]
@@ -185,7 +187,8 @@ mod tests {
         .unwrap();
         assert_eq!(unknown_method["error"]["code"], json!(-32601));
 
-        // Unknown tool -> isError: true
+        // Unknown tool -> JSON-RPC protocol error -32602 (not a tool result with `isError`),
+        // as the MCP tools specification requires.
         let unknown_tool = handle_raw_line(
             &mut engine,
             &json!({
@@ -198,7 +201,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(unknown_tool["result"]["isError"], json!(true));
+        assert_eq!(unknown_tool["error"]["code"], json!(-32602));
+        assert_eq!(
+            unknown_tool["error"]["message"],
+            json!("Unknown tool: does_not_exist")
+        );
+        assert!(unknown_tool.get("result").is_none());
     }
 
     #[tokio::test]
@@ -249,6 +257,8 @@ mod tests {
 
         // save_capture (.sr) and load_capture roundtrip
         let tmp_sr = std::env::temp_dir().join("bus_badger_mcp_roundtrip.sr");
+        // `save_capture` refuses to replace an existing file; clear leftovers of an aborted run.
+        let _ = std::fs::remove_file(&tmp_sr);
         let saved = call_tool(
             &mut engine,
             "save_capture",

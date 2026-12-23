@@ -1,0 +1,24 @@
+{
+  "name": "can_mcp2515_125k_std_id222_5bytes",
+  "decoder": "can",
+  "capture": "can/mcp2515dm-bm-125kbits_msg_222_5bytes.sr",
+  "channels": {
+    "rx": 2
+  },
+  "options": {
+    "bitrate": 125000
+  },
+  "oracle": {
+    "implementation": "libsigrokdecode (sigrok protocol decoders)",
+    "capture_source": "sigrok-dumps@0ad13477abc9:can/microchip_mcp2515dm-bm/mcp2515dm-bm-125kbits_msg_222_5bytes.sr",
+    "expected_output_source": "sigrok-test@fc52cda196a4:decoder/test/can/mcp2515dm-bm-125kbits_msg_222_5bytes.output",
+    "decoder_stack": "can:can_rx=2:nominal_bitrate=125000",
+    "equivalent_sigrok_cli": "sigrok-cli -i can/microchip_mcp2515dm-bm/mcp2515dm-bm-125kbits_msg_222_5bytes.sr -P can:can_rx=2:nominal_bitrate=125000 --protocol-decoder-samplenum -A can",
+    "generated_by": "tools/regen_goldens.py (re-shapes the oracle dump; see README.md)"
+  },
+  "events": [
+    {"k":"frame","s":2377803,"ext":false,"fd":false,"rtr":false,"data":[0,17,34,51,68],"id":546,"dlc":5,"crc":26330,"ack":true,"e":2380586},
+    {"k":"frame","s":5899382,"ext":false,"fd":false,"rtr":false,"data":[0,17,34,51,68],"id":546,"dlc":5,"crc":26330,"ack":true,"e":5902165},
+    {"k":"frame","s":8332496,"ext":false,"fd":false,"rtr":false,"data":[0,17,34,51,68],"id":546,"dlc":5,"crc":26330,"ack":true,"e":8335280}
+  ]
+}

@@ -103,11 +103,13 @@ export function TopTabBar({
                     onSelectTab(tab.id);
                   }
                 }}
-                title={
+                title={`${tab.title} — ${
                   tab.kind === "file"
-                    ? `${tab.title}${tab.dirty ? " (unsaved annotations)" : ""} — middle-click to close`
-                    : `${tab.title} — Live hardware session — middle-click to close`
-                }
+                    ? "Capture file"
+                    : tab.kind === "live"
+                      ? "Live hardware session"
+                      : "Demo capture (simulated signals)"
+                }${tab.dirty ? " (unsaved changes)" : ""} — middle-click to close`}
               >
                 <span className={`tab-source-icon${tab.kind === "live" ? " live" : ""}`}>
                   <SourceIcon size={13} strokeWidth={2} />
@@ -116,8 +118,6 @@ export function TopTabBar({
                 <button
                   type="button"
                   className="tab-close-slot"
-                  disabled={tabs.length <= 1}
-                  title={tabs.length <= 1 ? "Last tab cannot be closed" : undefined}
                   aria-label={`Close ${tab.title}`}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -194,7 +194,7 @@ export function TopTabBar({
                 }}
               >
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-                  <Activity size={13} /> New Demo Mixed-Bus Capture
+                  <Activity size={13} /> Open Demo Capture
                 </span>
                 <span className="kbd-hint">8ch</span>
               </button>

@@ -60,11 +60,14 @@ jobs:
         working-directory: apps/desktop
         run: npm ci && npm test && npm run build
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Keep `toolchain` in sync with rust-toolchain.toml.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
 
       - name: Rust workspace unit tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
   create-release:
     name: Prepare GitHub Release
@@ -156,8 +159,9 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           targets: ${{ matrix.targets }}
 
       - uses: Swatinem/rust-cache@v2
@@ -261,8 +265,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           targets: ${{ matrix.targets }}
 
       - uses: Swatinem/rust-cache@v2
@@ -278,7 +283,7 @@ jobs:
             $parts = $spec -split ':', 2
             $target = $parts[0]
             $archive = $parts[1]
-            cargo build --release --package bus-badger-cli --target $target
+            cargo build --release --locked --package bus-badger-cli --target $target
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if (Test-Path dist-cli) { Remove-Item -Recurse -Force dist-cli }
             New-Item -ItemType Directory -Force -Path dist-cli | Out-Null
@@ -296,7 +301,7 @@ jobs:
           for spec in ${{ matrix.archive_specs }}; do
             target="${spec%%:*}"
             archive="${spec#*:}"
-            cargo build --release --package bus-badger-cli --target "$target"
+            cargo build --release --locked --package bus-badger-cli --target "$target"
             rm -rf dist-cli
             mkdir -p dist-cli
             cp "target/${target}/release/${{ matrix.bin_name }}" dist-cli/

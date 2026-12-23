@@ -66,6 +66,8 @@ import {
 } from "../utils/activityNav";
 import {
   formatAnalyzerChannelSummary,
+  getDefaultDecoderOptions,
+  getNativeRowLabels,
   pickDefaultDecoderChannels,
 } from "../utils/decoderConfig";
 import { compileFrameFilter } from "../utils/frameFilter";
@@ -372,10 +374,12 @@ describe("browser fallback waveform, glitch detection, and decoders", () => {
 });
 
 describe("session sidecar serialization and LLM prompt builder", () => {
-  it("serializes PulseView-compatible bus-badger-session/v1 JSON with filePath & markers", () => {
+  it("serializes PulseView-compatible bus-badger-session/v2 JSON with filePath & markers", () => {
     const tab = makeMinimalTab();
     const parsed = JSON.parse(serializeSessionJson(tab)) as Record<string, unknown>;
-    expect(parsed.schema).toBe("bus-badger-session/v1");
+    // The sidecar was bumped to v2 (groups, viewport, trigger); every v1 key is unchanged.
+    expect(parsed.schema).toBe("bus-badger-session/v2");
+    expect(parsed.version).toBe(2);
     expect(parsed.sampleRate).toBe(1_000_000);
     expect(parsed.triggerSample).toBe(4_000);
     expect(parsed.cursors).toEqual({ a: 4000, b: 4500 });
@@ -1286,7 +1290,7 @@ describe("hardwareLimits — DSLogic operating envelope constraints", () => {
     trigger: {
       enabled: false,
       preTriggerPercent: 10,
-      stages: [{ id: "S1", logic: "AND", repeatCount: 1, conditions: {} }],
+      stages: [{ id: "S1", repeatCount: 1, conditions: {} }],
     },
   };
 
@@ -1950,6 +1954,165 @@ describe("diagnostics utils — persisted settings, GitHub URLs, env markdown, c
     } finally {
       mock.restore();
     }
+  });
+});
+
+describe("I2S, SWD, CAN FD, and I2C filter decoder schemas and radix formatting", () => {
+  it("provides default channels, options, and row labels for new decoders and options", () => {
+    const channels: ChannelConfig[] = [
+      {
+        index: 0,
+        name: "I2S_BCLK",
+        color: "#fff",
+        visible: true,
+        groupId: null,
+        initialLevel: 0,
+        finalLevel: 0,
+        edgeCount: 100,
+        stuckLevel: null,
+      },
+      {
+        index: 1,
+        name: "LRCLK",
+        color: "#fff",
+        visible: true,
+        groupId: null,
+        initialLevel: 0,
+        finalLevel: 0,
+        edgeCount: 10,
+        stuckLevel: null,
+      },
+      {
+        index: 2,
+        name: "SDIN",
+        color: "#fff",
+        visible: true,
+        groupId: null,
+        initialLevel: 0,
+        finalLevel: 0,
+        edgeCount: 50,
+        stuckLevel: null,
+      },
+      {
+        index: 3,
+        name: "SWCLK",
+        color: "#fff",
+        visible: true,
+        groupId: null,
+        initialLevel: 0,
+        finalLevel: 0,
+        edgeCount: 80,
+        stuckLevel: null,
+      },
+      {
+        index: 4,
+        name: "SWDIO",
+        color: "#fff",
+        visible: true,
+        groupId: null,
+        initialLevel: 0,
+        finalLevel: 0,
+        edgeCount: 40,
+        stuckLevel: null,
+      },
+    ];
+
+    expect(pickDefaultDecoderChannels("i2s", channels)).toEqual({ sck: 0, ws: 1, sd: 2 });
+    expect(pickDefaultDecoderChannels("swd", channels)).toEqual({ swclk: 3, swdio: 4 });
+    expect(getDefaultDecoderOptions("i2s")).toEqual({
+      format: "i2s",
+      word_size: 0,
+      bit_order: "msb",
+      ws_left: "low",
+      sample_edge: "rising",
+    });
+    expect(getDefaultDecoderOptions("swd")).toEqual({
+      turnaround: 1,
+      overrun_detection: "auto",
+      strict_start: false,
+    });
+    expect(getDefaultDecoderOptions("can")).toEqual({
+      bitrate: 500_000,
+      sample_point: 75.0,
+      data_bitrate: 2_000_000,
+      data_sample_point: 75.0,
+      invert: false,
+    });
+    expect(getDefaultDecoderOptions("i2c")).toEqual({ glitch_filter_ns: 0 });
+    expect(getNativeRowLabels("i2s", "I2S")).toEqual(["I2S Left", "I2S Right"]);
+    expect(getNativeRowLabels("swd", "SWD")).toEqual(["SWD Phases", "SWD Transactions"]);
+
+    // Browser preview returns empty frames cleanly for I2S and SWD.
+    createDemoCapture("vitest-new-decoders", 8, 1_000_000, 10_000);
+    expect(
+      runSyntheticNativeDecoder("vitest-new-decoders", "an-i2s", "i2s", { sck: 0, ws: 1, sd: 2 }, {})
+        .frames
+    ).toEqual([]);
+    expect(
+      runSyntheticNativeDecoder("vitest-new-decoders", "an-swd", "swd", { swclk: 3, swdio: 4 }, {})
+        .frames
+    ).toEqual([]);
+  });
+
+  it("formats SWD 32-bit data and I2S audio words across radices without losing status suffixes", () => {
+    const swdOk: DecodedFrame = {
+      id: "swd-1",
+      analyzerId: "an-swd",
+      protocol: "SWD",
+      layer: "ll",
+      startSample: 10,
+      endSample: 50,
+      frameType: "data",
+      label: "0x00001234",
+      row: 0,
+      severity: "normal",
+      fields: { value: 0x1234, parity_ok: true, ignored: false },
+    };
+    expect(formatFrameByRadix(swdOk, "hex")).toBe("0x00001234");
+    expect(formatFrameByRadix(swdOk, "dec")).toBe("4660");
+    expect(formatFrameByRadix(swdOk, "bin")).toBe((0x1234).toString(2).padStart(32, "0"));
+
+    const swdErr: DecodedFrame = {
+      ...swdOk,
+      label: "0x00001234 (PARITY ERR)",
+      severity: "error",
+      fields: { value: 0x1234, parity_ok: false, ignored: false },
+    };
+    expect(formatFrameByRadix(swdErr, "hex")).toBe("0x00001234 (PARITY ERR)");
+    expect(formatFrameByRadix(swdErr, "dec")).toBe("4660 (PARITY ERR)");
+
+    const swdIgnored: DecodedFrame = {
+      ...swdOk,
+      label: "0x00001234 (ignored)",
+      fields: { value: 0x1234, parity_ok: true, ignored: true },
+    };
+    expect(formatFrameByRadix(swdIgnored, "hex")).toBe("0x00001234 (ignored)");
+
+    const i2sLeft: DecodedFrame = {
+      id: "i2s-1",
+      analyzerId: "an-i2s",
+      protocol: "I2S",
+      layer: "ll",
+      startSample: 0,
+      endSample: 100,
+      frameType: "left",
+      label: "L: 0xFB2E",
+      row: 0,
+      severity: "normal",
+      fields: { value: 0xfb2e, signed: -1234, bits: 16 },
+    };
+    expect(formatFrameByRadix(i2sLeft, "hex")).toBe("L: 0xFB2E");
+    expect(formatFrameByRadix(i2sLeft, "dec")).toBe("L: -1234");
+    expect(formatFrameByRadix(i2sLeft, "bin")).toBe(`L: ${(0xfb2e).toString(2).padStart(16, "0")}`);
+
+    const i2s64: DecodedFrame = {
+      ...i2sLeft,
+      frameType: "right",
+      label: "R: 0x0123456789ABCDEF",
+      row: 1,
+      fields: { value: 0x0123456789abcde0, signed: 0, bits: 64 },
+    };
+    expect(formatFrameByRadix(i2s64, "hex")).toBe("R: 0x0123456789ABCDEF");
   });
 });
 

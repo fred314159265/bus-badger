@@ -1,7 +1,8 @@
 use crate::bitplane::{BitChunk, SpillPayload};
 use crate::capture::CaptureStore;
-use crate::pyramid::{summarize_sealed_chunk, ChunkPyramidL0};
-use crate::spool::{compress_words_lz4, words_to_le_bytes};
+use crate::error::Result;
+use crate::pyramid::{summarize_sealed_chunk, ChunkL0Summary, ChunkPyramidL0};
+use crate::spool::{compress_words_lz4, words_to_le_bytes, ChunkSpool};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
@@ -165,6 +166,93 @@ impl Drop for CaptureCompactor {
     }
 }
 
+/// Summarize one sealed chunk and pick its cheaper storage form (`None` keeps it raw).
+fn compact_chunk(words: &[u64], enable_compression: bool) -> (ChunkL0Summary, Option<BitChunk>) {
+    let summary = summarize_sealed_chunk(words);
+    let replacement = match &summary.l0 {
+        ChunkPyramidL0::AllZero { .. } => Some(BitChunk::ConstLow(words.len())),
+        ChunkPyramidL0::AllOne { .. } => Some(BitChunk::ConstHigh(words.len())),
+        ChunkPyramidL0::Dense(_) if enable_compression => {
+            compress_words_lz4(words).map(|compressed| BitChunk::Lz4 {
+                words: words.len(),
+                compressed,
+            })
+        }
+        ChunkPyramidL0::Dense(_) => None,
+    };
+    (summary, replacement)
+}
+
+fn write_spill_payload(spool: &ChunkSpool, payload: &SpillPayload) -> Result<(u64, u32)> {
+    match payload {
+        SpillPayload::Lz4 { compressed, .. } => spool.append_chunk(compressed),
+        SpillPayload::Raw { data, .. } => spool.append_chunk(&words_to_le_bytes(data)),
+    }
+}
+
+/// Compact every sealed chunk of an exclusively owned store, then spill to disk if it is still
+/// above the configured watermark.
+///
+/// This is the file-loading counterpart of [`CaptureCompactor`]: a loader owns the store and has
+/// no USB deadline, so it can do the work inline (in parallel across chunks).
+pub(crate) fn compact_and_spill_now(
+    store: &mut CaptureStore,
+    cfg: &CompactorConfig,
+    disk_limit_hit: &mut bool,
+) {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    loop {
+        let batch: Vec<_> = std::iter::from_fn(|| store.seal_next_raw_chunk())
+            .take(workers)
+            .collect();
+        if batch.is_empty() {
+            break;
+        }
+        let compacted: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|(_, _, words)| s.spawn(|| compact_chunk(words, cfg.enable_compression)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("chunk compaction thread panicked"))
+                .collect()
+        });
+        for ((ch, chunk_idx, words), (summary, replacement)) in batch.into_iter().zip(compacted) {
+            store.install_precomputed_l0(ch, chunk_idx, summary);
+            if let Some(chunk) = replacement {
+                store.apply_compacted_chunk(ch, chunk_idx, words.len(), chunk);
+            }
+        }
+    }
+
+    if !cfg.allow_disk_spool || store.ram_bytes() <= cfg.spool_trigger_ram_bytes {
+        return;
+    }
+    while !*disk_limit_hit && store.ram_bytes() > cfg.spool_target_ram_bytes {
+        let Some((ch, chunk_idx, payload)) = store.oldest_spill_candidate(cfg.keep_recent_chunks)
+        else {
+            return;
+        };
+        let written = store
+            .ensure_spool_in(cfg.spool_dir.as_deref(), cfg.max_disk_spool_bytes)
+            .and_then(|spool| write_spill_payload(&spool, &payload));
+        match written {
+            Ok((offset, byte_len)) => {
+                store.apply_spilled_chunk(
+                    ch,
+                    chunk_idx,
+                    payload.words(),
+                    offset,
+                    byte_len,
+                    payload.is_compressed(),
+                );
+            }
+            Err(_) => *disk_limit_hit = true,
+        }
+    }
+}
+
 fn step_compact_one(store: &Arc<RwLock<CaptureStore>>, enable_compression: bool) -> bool {
     let candidate = {
         let Ok(mut guard) = store.write() else {
@@ -179,18 +267,7 @@ fn step_compact_one(store: &Arc<RwLock<CaptureStore>>, enable_compression: bool)
 
     // Heavy work (L0 summary + constant check + LZ4 compression) runs with ZERO locks held.
     let expected_words = words_arc.len();
-    let l0_summary = summarize_sealed_chunk(&words_arc);
-    let replacement = match &l0_summary.l0 {
-        ChunkPyramidL0::AllZero { .. } => Some(BitChunk::ConstLow(expected_words)),
-        ChunkPyramidL0::AllOne { .. } => Some(BitChunk::ConstHigh(expected_words)),
-        ChunkPyramidL0::Dense(_) if enable_compression => {
-            compress_words_lz4(&words_arc).map(|compressed| BitChunk::Lz4 {
-                words: expected_words,
-                compressed,
-            })
-        }
-        ChunkPyramidL0::Dense(_) => None,
-    };
+    let (l0_summary, replacement) = compact_chunk(&words_arc, enable_compression);
 
     if let Ok(mut guard) = store.write() {
         guard.install_precomputed_l0(ch, chunk_idx, l0_summary);
@@ -255,13 +332,7 @@ fn step_spill_if_needed(
         // Disk write runs with ZERO store locks held.
         let expected_words = payload.words();
         let compressed = payload.is_compressed();
-        let write_res = match &payload {
-            SpillPayload::Lz4 { compressed, .. } => spool.append_chunk(compressed),
-            SpillPayload::Raw { data, .. } => {
-                let raw_bytes = words_to_le_bytes(data);
-                spool.append_chunk(&raw_bytes)
-            }
-        };
+        let write_res = write_spill_payload(&spool, &payload);
 
         match write_res {
             Ok((offset, byte_len)) => {

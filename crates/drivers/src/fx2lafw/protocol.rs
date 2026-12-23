@@ -45,7 +45,41 @@ pub const FX2_EP_BULK_IN: u8 = 0x82;
 pub const FX2_NUM_SIMUL_TRANSFERS: usize = 32;
 
 /// Maximum pre-trigger software ring buffer size in samples (8M samples = 8-16 MB RAM).
-const MAX_SOFT_PRE_TRIGGER_SAMPLES: usize = 8_000_000;
+pub const MAX_SOFT_PRE_TRIGGER_SAMPLES: usize = 8_000_000;
+
+/// Largest `pre_trigger_ratio` the software trigger honours (it needs post-trigger room).
+const MAX_SOFT_PRE_TRIGGER_RATIO: f64 = 0.9;
+
+/// Pre-trigger depth the software trigger will keep for `spec`, as
+/// `(requested_samples, actual_samples)`. `actual < requested` means the request was
+/// capped at [`MAX_SOFT_PRE_TRIGGER_SAMPLES`].
+pub fn soft_pre_trigger_samples(
+    spec: &TriggerSpec,
+    target_samples: Option<u64>,
+    sample_rate: u64,
+) -> (u64, usize) {
+    let ratio = (spec.pre_trigger_ratio as f64).clamp(0.0, MAX_SOFT_PRE_TRIGGER_RATIO);
+    match target_samples {
+        Some(t) => {
+            let requested = ((t as f64 * ratio).round() as u64).min(t);
+            (
+                requested,
+                requested.min(MAX_SOFT_PRE_TRIGGER_SAMPLES as u64) as usize,
+            )
+        }
+        None => {
+            if ratio <= 0.0 {
+                (0, 0)
+            } else {
+                let requested = ((sample_rate as f64 * ratio).round() as u64).max(1024);
+                (
+                    requested,
+                    requested.min(MAX_SOFT_PRE_TRIGGER_SAMPLES as u64) as usize,
+                )
+            }
+        }
+    }
+}
 
 /// 3-byte `CMD_START` control payload sent to `fx2lafw` firmware.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +179,9 @@ pub struct Fx2CapturePlan {
     pub timeout_ms: u64,
     pub trigger: Option<TriggerSpec>,
     pub trigger_timeout_ms: u64,
+    /// Non-fatal notes about how the request was adjusted (e.g. a capped pre-trigger
+    /// window); surfaced through `LogicDevice::take_capture_warnings`.
+    pub warnings: Vec<String>,
 }
 
 impl Fx2CapturePlan {
@@ -261,6 +298,20 @@ impl Fx2CapturePlan {
             .clone()
             .filter(|t| !t.stages.is_empty() && t.stages.iter().any(|s| !s.conditions.is_empty()));
 
+        let mut warnings = Vec::new();
+        if let Some(ref spec) = trigger {
+            let target = (!config.continuous).then_some(config.sample_count);
+            let (requested, actual) = soft_pre_trigger_samples(spec, target, config.sample_rate);
+            if (actual as u64) < requested {
+                warnings.push(format!(
+                    "Pre-trigger was capped at {actual} samples ({requested} were requested): \
+                     the fx2lafw software trigger keeps at most {MAX_SOFT_PRE_TRIGGER_SAMPLES} \
+                     pre-trigger samples in host memory. Lower pre_trigger_ratio or the sample \
+                     count to get the full pre-trigger window."
+                ));
+            }
+        }
+
         Ok(Self {
             sample_rate: config.sample_rate,
             sample_count: if config.continuous {
@@ -281,6 +332,7 @@ impl Fx2CapturePlan {
             timeout_ms,
             trigger,
             trigger_timeout_ms,
+            warnings,
         })
     }
 
@@ -625,20 +677,7 @@ impl Fx2SoftTrigger {
             })
             .collect();
 
-        let ratio = spec.pre_trigger_ratio.clamp(0.0, 0.9) as f64;
-        let pre_samples = match target_samples {
-            Some(t) => ((t as f64 * ratio).round() as usize)
-                .min(t.min(usize::MAX as u64) as usize)
-                .min(MAX_SOFT_PRE_TRIGGER_SAMPLES),
-            None => {
-                if ratio <= 0.0 {
-                    0
-                } else {
-                    ((sample_rate as f64 * ratio).round() as usize)
-                        .clamp(1024, MAX_SOFT_PRE_TRIGGER_SAMPLES)
-                }
-            }
-        };
+        let (_, pre_samples) = soft_pre_trigger_samples(spec, target_samples, sample_rate);
         let pre_cap_bytes = pre_samples * unit_bytes;
         let triggered = stages.is_empty();
 

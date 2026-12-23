@@ -79,7 +79,7 @@ function summarizeTrigger(tab: CaptureTab): string {
         const ch = tab.channels[Number(chIdx)];
         return `${ch ? ch.name : `D${chIdx}`}${glyph[cond] ?? cond}`;
       })
-      .join(st.logic === "AND" ? "&" : "|");
+      .join("&");
     parts.push(tab.hardware.trigger.stages.length > 1 ? `${st.id}:${expr}` : expr);
   }
   if (parts.length === 0) return "Trigger: Free";
@@ -636,7 +636,7 @@ export function ContextualBar({
             type="button"
             className={`btn-chip${triggerDrawerOpen || hw.trigger.enabled ? " active" : ""}`}
             onClick={onToggleTriggerDrawer}
-            title="Expand 16-stage hardware trigger matrix"
+            title="Expand the hardware trigger matrix"
           >
             <Zap size={12} />
             <span>{triggerText}</span>

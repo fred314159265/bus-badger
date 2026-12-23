@@ -1,0 +1,213 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { App } from "../App";
+import { installDomStubs } from "./helpers/domStubs";
+import { DEMO_DEVICE, fakeBackend, fakeChannels, setTauriRuntime } from "./helpers/fakeTauri";
+
+vi.mock("@tauri-apps/api/core", async () => (await import("./helpers/fakeTauri")).coreModule);
+vi.mock("@tauri-apps/api/event", async () => (await import("./helpers/fakeTauri")).eventModule);
+vi.mock(
+  "@tauri-apps/api/webview",
+  async () => (await import("./helpers/fakeTauri")).webviewModule
+);
+
+const HARDWARE = {
+  id: "dslogic:1",
+  driver_id: "dslogic",
+  vendor: "DreamSourceLab",
+  model: "DSLogic Plus",
+  capabilities: {
+    max_channels: 16,
+    presets: [
+      {
+        mode: "stream",
+        max_channels: 16,
+        max_sample_rate: 100_000_000,
+        supported_rates: [1_000_000, 10_000_000, 100_000_000],
+      },
+    ],
+    supports_rle: false,
+    supports_external_clock: false,
+    supports_glitch_filter: false,
+    triggers: { hardware_triggers: true, max_stages: 16, supports_pre_trigger_ratio: true },
+  },
+};
+
+interface PendingCapture {
+  request: Record<string, any>;
+  succeed: (sampleCount: number, extra?: Record<string, unknown>) => void;
+  fail: (message: string) => void;
+}
+
+/** `run_capture` stays pending until the test decides how the acquisition ends. */
+function installManualCapture(): { pending: PendingCapture[] } {
+  const pending: PendingCapture[] = [];
+  fakeBackend.on("list_devices", () => [DEMO_DEVICE, HARDWARE]);
+  fakeBackend.on("pick_save_path", () => "/caps/live.sr");
+  fakeBackend.on("save_sr_file", () => null);
+  fakeBackend.on(
+    "run_capture",
+    (args) =>
+      new Promise((resolve, reject) => {
+        const request = args.request as Record<string, any>;
+        pending.push({
+          request,
+          succeed: (sampleCount, extra = {}) =>
+            resolve({
+              session_id: request.session_id,
+              sample_rate: request.sample_rate,
+              sample_count: sampleCount,
+              trigger_sample: null,
+              stop_reason: null,
+              memory_bytes: sampleCount * 2,
+              channels: fakeChannels(request.enabled_channels.length, 40),
+              ...extra,
+            }),
+          fail: (message) => reject(new Error(message)),
+        });
+      })
+  );
+  return { pending };
+}
+
+function startCapture(): void {
+  fireEvent.keyDown(document.body, { key: " ", code: "Space" });
+}
+
+async function saveAndReadSession(expectedSaves: number): Promise<any> {
+  fireEvent.keyDown(document.body, { key: "s", ctrlKey: true });
+  await waitFor(() => expect(fakeBackend.callsTo("save_sr_file")).toHaveLength(expectedSaves));
+  return JSON.parse(fakeBackend.lastCall("save_sr_file")?.args.sessionJson as string);
+}
+
+beforeEach(() => {
+  installDomStubs();
+  window.localStorage.clear();
+  fakeBackend.reset();
+  setTauriRuntime(true);
+});
+
+afterEach(() => {
+  cleanup();
+  setTauriRuntime(false);
+});
+
+describe("hardware capture", () => {
+  it("keeps the previous capture, its markers and view when a new capture fails", async () => {
+    const { pending } = installManualCapture();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "New Live Hardware Capture" }));
+    await screen.findByRole("tab", { name: /DSLogic Plus/ });
+
+    // First capture succeeds.
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    expect(pending[0].request.device).toBe("dslogic:1");
+    await act(async () => pending[0].succeed(20_000));
+    await screen.findByText(/Captured 20,000 Sa/);
+
+    // The user annotates it.
+    fireEvent.keyDown(document.body, { key: "m" });
+    const good = await saveAndReadSession(1);
+    expect(good.sampleCount).toBe(20_000);
+    expect(good.markers).toHaveLength(1);
+
+    // Second capture streams some live samples, then the device fails.
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(2));
+    act(() =>
+      fakeBackend.emit("capture-progress", {
+        session_id: pending[1].request.session_id,
+        phase: "acquiring",
+        sample_rate: pending[1].request.sample_rate,
+        samples_captured: 512,
+        target_samples: pending[1].request.sample_count,
+        percent: 1,
+      })
+    );
+    await act(async () => pending[1].fail("USB transfer stalled"));
+
+    const toast = await screen.findByText(/Hardware capture failed/);
+    expect(toast.textContent).toContain("USB transfer stalled");
+    expect(toast.textContent).toContain("previous capture kept");
+
+    const restored = await saveAndReadSession(2);
+    expect(restored.sampleCount).toBe(20_000);
+    expect(restored.markers).toEqual(good.markers);
+    expect(restored.viewport).toEqual(good.viewport);
+    expect(restored.cursors).toEqual(good.cursors);
+    // The session was never closed or replaced along the way.
+    expect(fakeBackend.callsTo("close_session")).toHaveLength(0);
+  });
+
+  it("replaces the capture and drops its markers only when the new capture succeeds", async () => {
+    const { pending } = installManualCapture();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "New Live Hardware Capture" }));
+    await screen.findByRole("tab", { name: /DSLogic Plus/ });
+
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => pending[0].succeed(20_000));
+    await screen.findByText(/Captured 20,000 Sa/);
+    fireEvent.keyDown(document.body, { key: "m" });
+
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(2));
+    await act(async () => pending[1].succeed(8_000));
+    await screen.findByText(/Captured 8,000 Sa/);
+
+    const next = await saveAndReadSession(1);
+    expect(next.sampleCount).toBe(8_000);
+    expect(next.markers).toEqual([]);
+    expect(next.viewport).toEqual({ startSample: 0, endSample: 8_000 });
+  });
+
+  it("says when a USB fault cut the capture short, shows the driver's warning, and keeps the data", async () => {
+    const { pending } = installManualCapture();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "New Live Hardware Capture" }));
+    await screen.findByRole("tab", { name: /DSLogic Plus/ });
+
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () =>
+      pending[0].succeed(5_000, {
+        stop_reason: "device_disconnected",
+        warnings: ["DSLogic Bulk IN data transfer failed after 5000 samples: device gone"],
+      })
+    );
+    const toast = await screen.findByText(/Device disconnected mid-capture — kept 5,000 Sa/);
+    expect(toast.textContent).toContain("Warning: DSLogic Bulk IN data transfer failed");
+    expect(toast.textContent).not.toMatch(/^Captured/);
+
+    // The partial capture is what the tab now holds.
+    const saved = await saveAndReadSession(1);
+    expect(saved.sampleCount).toBe(5_000);
+  });
+
+  it("ignores live progress that belongs to another tab's session", async () => {
+    const { pending } = installManualCapture();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "New Live Hardware Capture" }));
+    await screen.findByRole("tab", { name: /DSLogic Plus/ });
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => pending[0].succeed(20_000));
+    await screen.findByText(/Captured 20,000 Sa/);
+
+    act(() =>
+      fakeBackend.emit("capture-progress", {
+        session_id: "some-other-session",
+        phase: "acquiring",
+        sample_rate: 1_000_000,
+        samples_captured: 77,
+        target_samples: 1000,
+        percent: 7,
+      })
+    );
+    const session = await saveAndReadSession(1);
+    expect(session.sampleCount).toBe(20_000);
+  });
+});

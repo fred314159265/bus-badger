@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
   ChannelActivityBounds,
   ChannelStatsSummary,
@@ -15,6 +14,7 @@ import type {
 import { isAllowedGitHubIssueUrl } from "../utils/diagnostics";
 import {
   computeSyntheticStats,
+  closeSyntheticSession,
   createDemoCapture,
   findSyntheticGlitches,
   inspectSyntheticPulseAt,
@@ -39,6 +39,8 @@ export interface CaptureSummaryResult {
   sampleCount: number;
   triggerSample: number | null;
   stopReason?: string | null;
+  /** Non-fatal problems to show the user (file-load or driver warnings). */
+  warnings?: string[];
   memoryBytes: number;
   diskBytes?: number;
   compressionRatio?: number;
@@ -138,6 +140,8 @@ export interface BackendDeviceInfo {
       hardware_triggers: boolean;
       max_stages: number;
       supports_pre_trigger_ratio: boolean;
+      /** The driver evaluates the trigger on the host while streaming (e.g. fx2lafw). */
+      software_triggers?: boolean;
     };
   };
 }
@@ -174,10 +178,11 @@ export async function listDevices(): Promise<BackendDeviceInfo[]> {
         supports_rle: true,
         supports_external_clock: false,
         supports_glitch_filter: true,
+        // Mirrors the real demo driver: the simulator has no trigger engine.
         triggers: {
-          hardware_triggers: true,
-          max_stages: 16,
-          supports_pre_trigger_ratio: true,
+          hardware_triggers: false,
+          max_stages: 0,
+          supports_pre_trigger_ratio: false,
         },
       },
     },
@@ -220,6 +225,7 @@ export async function runBackendCapture(params: {
       memory_bytes: number;
       disk_bytes?: number;
       compression_ratio?: number;
+      warnings?: string[];
       channels: {
         index: number;
         name: string;
@@ -251,6 +257,7 @@ export async function runBackendCapture(params: {
       sampleCount: info.sample_count,
       triggerSample: info.trigger_sample ?? null,
       stopReason: info.stop_reason ?? null,
+      warnings: info.warnings ?? [],
       memoryBytes: info.memory_bytes,
       diskBytes: info.disk_bytes ?? 0,
       compressionRatio: info.compression_ratio ?? 1.0,
@@ -309,6 +316,7 @@ export async function loadSrFile(
     memory_bytes: number;
     disk_bytes?: number;
     compression_ratio?: number;
+    warnings?: string[];
     session_json: string | null;
     channels: {
       index: number;
@@ -327,6 +335,7 @@ export async function loadSrFile(
     memoryBytes: info.memory_bytes,
     diskBytes: info.disk_bytes ?? 0,
     compressionRatio: info.compression_ratio ?? 1.0,
+    warnings: info.warnings ?? [],
     sessionJson: info.session_json,
     channels: info.channels.map((c) => ({
       index: c.index,
@@ -393,6 +402,7 @@ export async function loadSrBytes(
       memory_bytes: number;
       disk_bytes?: number;
       compression_ratio?: number;
+      warnings?: string[];
       session_json: string | null;
       channels: {
         index: number;
@@ -411,6 +421,7 @@ export async function loadSrBytes(
       memoryBytes: info.memory_bytes,
       diskBytes: info.disk_bytes ?? 0,
       compressionRatio: info.compression_ratio ?? 1.0,
+      warnings: info.warnings ?? [],
       sessionJson: info.session_json,
       channels: info.channels.map((c) => ({
         index: c.index,
@@ -465,6 +476,18 @@ export async function renameChannelBackend(
     return;
   }
   renameSyntheticChannel(sessionId, channel, name);
+}
+
+/**
+ * Release everything a closed tab held in the backend: its capture buffers, cached
+ * decoder output, any in-flight capture and its JS file watchers.
+ */
+export async function closeSession(sessionId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke<boolean>("close_session", { sessionId });
+    return;
+  }
+  closeSyntheticSession(sessionId);
 }
 
 export async function onNativeFileDrop(
@@ -799,7 +822,13 @@ export async function runNativeDecoder(
   decoderId: string,
   channels: Record<string, number>,
   options: Record<string, unknown>
-): Promise<{ frames: DecodedFrame[]; elapsedMs: number }> {
+): Promise<{
+  frames: DecodedFrame[];
+  elapsedMs: number;
+  truncated: boolean;
+  stopReason: string | null;
+  cancelled: boolean;
+}> {
   if (isTauriRuntime()) {
     const res = await invoke<{
       frames: {
@@ -812,9 +841,15 @@ export async function runNativeDecoder(
         severity: "normal" | "info" | "warning" | "error";
       }[];
       elapsed_ms: number;
-    }>("run_native_decoder", { sessionId, decoderId, channels, options });
+      truncated?: boolean;
+      stop_reason?: string | null;
+      cancelled?: boolean;
+    }>("run_native_decoder", { sessionId, analyzerId, decoderId, channels, options });
     return {
       elapsedMs: Number(res.elapsed_ms.toFixed(2)),
+      truncated: Boolean(res.truncated),
+      stopReason: res.stop_reason ?? null,
+      cancelled: Boolean(res.cancelled),
       frames: res.frames.map((f, idx) => ({
         id: `${analyzerId}-${idx}`,
         analyzerId,
@@ -830,7 +865,57 @@ export async function runNativeDecoder(
       })),
     };
   }
-  return runSyntheticNativeDecoder(sessionId, analyzerId, decoderId, channels, options);
+  const fallback = runSyntheticNativeDecoder(sessionId, analyzerId, decoderId, channels, options);
+  return { ...fallback, truncated: false, stopReason: null, cancelled: false };
+}
+
+export async function cancelDecode(sessionId: string, analyzerId?: string): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>("cancel_decode", {
+      sessionId,
+      analyzerId: analyzerId ?? null,
+    });
+  }
+  return 0;
+}
+
+/**
+ * One analyzer in the parent chain of a stacked script, exactly as configured in the UI.
+ * The desktop backend executes this chain itself (reusing frames it already decoded)
+ * instead of receiving the parent's frames over IPC.
+ */
+export interface UpstreamAnalyzerSpec {
+  analyzerId: string;
+  kind: "native" | "script";
+  /** Native decoder id (`kind: "native"`). */
+  decoderId?: string;
+  /** Script source (`kind: "script"`). */
+  source?: string;
+  channels: Record<string, number>;
+  options: Record<string, unknown>;
+  parent?: UpstreamAnalyzerSpec | null;
+}
+
+interface BackendUpstreamNode {
+  analyzer_id: string;
+  kind: "native" | "script";
+  decoder_id: string | null;
+  source: string | null;
+  channels: Record<string, number>;
+  options: Record<string, unknown>;
+  parent: BackendUpstreamNode | null;
+}
+
+function toBackendUpstreamNode(spec: UpstreamAnalyzerSpec): BackendUpstreamNode {
+  return {
+    analyzer_id: spec.analyzerId,
+    kind: spec.kind,
+    decoder_id: spec.kind === "native" ? (spec.decoderId ?? null) : null,
+    source: spec.kind === "script" ? (spec.source ?? "") : null,
+    channels: spec.channels,
+    options: spec.options,
+    parent: spec.parent ? toBackendUpstreamNode(spec.parent) : null,
+  };
 }
 
 export async function runScriptDecoder(params: {
@@ -839,8 +924,9 @@ export async function runScriptDecoder(params: {
   source: string;
   channels: Record<string, number>;
   options: Record<string, unknown>;
-  inputChannels: Record<string, number>;
-  inputOptions: Record<string, unknown>;
+  /** Parent chain chosen in the UI; `null` runs the script with no upstream frames. */
+  parent: UpstreamAnalyzerSpec | null;
+  /** The parent's already-decoded frames (used by the browser-only preview runtime). */
   upstreamFrames: DecodedFrame[];
 }): Promise<{
   ok: boolean;
@@ -867,11 +953,11 @@ export async function runScriptDecoder(params: {
     }>("run_script_decoder", {
       request: {
         session_id: params.sessionId,
+        analyzer_id: params.analyzerId,
         source: params.source,
         channels: params.channels,
         options: params.options,
-        input_channels: params.inputChannels,
-        input_options: params.inputOptions,
+        parent: params.parent ? toBackendUpstreamNode(params.parent) : null,
       },
     });
     return {
@@ -897,59 +983,45 @@ export async function runScriptDecoder(params: {
   return runSyntheticScriptDecoder(params);
 }
 
-export async function pickOpenSrPath(): Promise<string | null> {
+// Native file dialogs are opened by the backend so it can record which paths the user
+// actually picked; the file commands below refuse every other path.
+
+export type OpenFileKind = "sr" | "js" | "firmware";
+export type SaveFileKind = "sr" | "vcd" | "csv" | "js" | "json" | "png" | "zip";
+
+async function pickOpenPath(kind: OpenFileKind): Promise<string | null> {
   if (!isTauriRuntime()) return null;
-  const selected = await openDialog({
-    title: "Open Sigrok Capture (.sr)",
-    multiple: false,
-    directory: false,
-    filters: [{ name: "Sigrok Capture", extensions: ["sr"] }],
-  });
+  const selected = await invoke<string | null>("pick_open_path", { kind });
   return typeof selected === "string" ? selected : null;
+}
+
+export async function pickOpenSrPath(): Promise<string | null> {
+  return pickOpenPath("sr");
 }
 
 export async function pickOpenJsPath(): Promise<string | null> {
-  if (!isTauriRuntime()) return null;
-  const selected = await openDialog({
-    title: "Open & Watch JavaScript Decoder",
-    multiple: false,
-    directory: false,
-    filters: [{ name: "JavaScript Decoder", extensions: ["js", "mjs"] }],
-  });
-  return typeof selected === "string" ? selected : null;
+  return pickOpenPath("js");
 }
 
 export async function pickOpenFirmwarePath(): Promise<string | null> {
-  if (!isTauriRuntime()) return null;
-  const selected = await openDialog({
-    title: "Select FX2LAFW Firmware File (.fw, .ihx, .hex, .tar.gz)",
-    multiple: false,
-    directory: false,
-    filters: [
-      { name: "FX2 Firmware or Archive", extensions: ["fw", "ihx", "hex", "gz", "tgz"] },
-    ],
-  });
-  return typeof selected === "string" ? selected : null;
+  return pickOpenPath("firmware");
 }
 
 export async function pickSavePath(
   defaultName: string,
-  kind: "sr" | "vcd" | "csv" | "js" | "json"
+  kind: SaveFileKind
 ): Promise<string | null> {
   if (!isTauriRuntime()) return null;
-  const filtersByKind: Record<typeof kind, { name: string; extensions: string[] }[]> = {
-    sr: [{ name: "Sigrok Capture Archive", extensions: ["sr"] }],
-    vcd: [{ name: "Value Change Dump", extensions: ["vcd"] }],
-    csv: [{ name: "Comma-Separated Values", extensions: ["csv"] }],
-    js: [{ name: "JavaScript Decoder", extensions: ["js", "mjs"] }],
-    json: [{ name: "Bus Badger Session JSON", extensions: ["json"] }],
-  };
-  const selected = await saveDialog({
-    title: `Save ${kind.toUpperCase()} File`,
-    defaultPath: defaultName,
-    filters: filtersByKind[kind],
-  });
+  const selected = await invoke<string | null>("pick_save_path", { defaultName, kind });
   return typeof selected === "string" ? selected : null;
+}
+
+const PATH_NOT_ALLOWED_PREFIX = "PATH_NOT_ALLOWED:";
+
+/** True when a file command refused a path because the user never picked it in a dialog. */
+export function isPathNotAllowedError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.includes(PATH_NOT_ALLOWED_PREFIX);
 }
 
 export async function readTextFile(path: string): Promise<string> {
@@ -966,30 +1038,87 @@ export async function writeTextFile(path: string, contents: string): Promise<voi
   await invoke("write_text_file", { path, contents });
 }
 
-export async function watchJsFile(analyzerId: string, path: string): Promise<string> {
+export async function writeBinaryFile(path: string, bytes: Uint8Array): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("Local file writing requires the desktop Tauri runtime");
+  }
+  await invoke("write_binary_file", { path, bytes: Array.from(bytes) });
+}
+
+export type SaveGeneratedFileResult =
+  | { status: "saved"; path: string }
+  | { status: "downloaded"; fileName: string }
+  | { status: "cancelled" };
+
+/**
+ * Save content the app generated (PNG snapshot, frame table export, ...).
+ * In the desktop app this goes through the native save dialog and a backend write —
+ * `<a download>` is not reliable inside Tauri webviews. The browser-only preview
+ * falls back to a normal download.
+ */
+export async function saveGeneratedFile(params: {
+  defaultName: string;
+  kind: SaveFileKind;
+  mime: string;
+  data: string | Uint8Array;
+}): Promise<SaveGeneratedFileResult> {
+  const { defaultName, kind, mime, data } = params;
+  if (isTauriRuntime()) {
+    const dest = await pickSavePath(defaultName, kind);
+    if (!dest) return { status: "cancelled" };
+    if (typeof data === "string") {
+      await writeTextFile(dest, data);
+    } else {
+      await writeBinaryFile(dest, data);
+    }
+    return { status: "saved", path: dest };
+  }
+  const blob = new Blob([data as BlobPart], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = defaultName;
+  a.click();
+  URL.revokeObjectURL(url);
+  return { status: "downloaded", fileName: defaultName };
+}
+
+/** Watchers are scoped to the tab (`sessionId`) that owns the analyzer. */
+export async function watchJsFile(
+  sessionId: string,
+  analyzerId: string,
+  path: string
+): Promise<string> {
   if (!isTauriRuntime()) {
     throw new Error("File watching requires the desktop Tauri runtime");
   }
-  return invoke<string>("watch_js_file", { analyzerId, path });
+  return invoke<string>("watch_js_file", { sessionId, analyzerId, path });
 }
 
-export async function unwatchJsFile(analyzerId: string): Promise<void> {
+export async function unwatchJsFile(sessionId: string, analyzerId: string): Promise<void> {
   if (!isTauriRuntime()) return;
-  await invoke("unwatch_js_file", { analyzerId });
+  await invoke("unwatch_js_file", { sessionId, analyzerId });
 }
 
 export async function onJsFileChanged(
-  handler: (event: { analyzerId: string; path: string; source: string }) => void
+  handler: (event: {
+    sessionId: string;
+    analyzerId: string;
+    path: string;
+    source: string;
+  }) => void
 ): Promise<() => void> {
   if (!isTauriRuntime()) {
     return () => {};
   }
   const unlisten = await listen<{
+    session_id: string;
     analyzer_id: string;
     path: string;
     source: string;
   }>("js-script-changed", (ev) => {
     handler({
+      sessionId: ev.payload.session_id,
       analyzerId: ev.payload.analyzer_id,
       path: ev.payload.path,
       source: ev.payload.source,
@@ -1435,7 +1564,7 @@ export async function getSanitizedDoctorSummary(): Promise<Record<string, unknow
     arch: "web",
     version: "0.5.1",
     detected_devices: [],
-    native_decoders: ["uart", "spi", "i2c", "can", "onewire"],
+    native_decoders: ["uart", "spi", "i2c", "can", "onewire", "i2s", "swd"],
     usb_hint: "Browser preview mode — USB hardware requires the desktop app.",
   };
 }
@@ -1443,13 +1572,7 @@ export async function getSanitizedDoctorSummary(): Promise<Record<string, unknow
 export async function pickSaveDiagnosticsZipPath(
   defaultName: string
 ): Promise<string | null> {
-  if (!isTauriRuntime()) return null;
-  const selected = await saveDialog({
-    title: "Save Diagnostics Bundle (.zip)",
-    defaultPath: defaultName,
-    filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
-  });
-  return typeof selected === "string" ? selected : null;
+  return pickSavePath(defaultName, "zip");
 }
 
 export async function exportDiagnosticsBundle(

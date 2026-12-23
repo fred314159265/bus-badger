@@ -234,6 +234,11 @@ export function createDemoCapture(
   return capture;
 }
 
+/** Drop a closed tab's synthetic capture buffers. Returns whether the session existed. */
+export function closeSyntheticSession(sessionId: string): boolean {
+  return sessionStore.delete(sessionId);
+}
+
 export function getSyntheticCapture(sessionId: string): SyntheticCapture | undefined {
   return sessionStore.get(sessionId);
 }

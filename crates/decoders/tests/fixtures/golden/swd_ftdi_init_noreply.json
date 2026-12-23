@@ -1,0 +1,29 @@
+{
+  "name": "swd_ftdi_init_noreply",
+  "decoder": "swd",
+  "capture": "swd/ftdi_init_noreply.sr",
+  "channels": {
+    "swclk": 0,
+    "swdio": 1
+  },
+  "options": {},
+  "oracle": {
+    "implementation": "libsigrokdecode (sigrok protocol decoders)",
+    "capture_source": "sigrok-dumps@0ad13477abc9:swd/ftdi_openocd/init_noreply.sr",
+    "expected_output_source": "sigrok-test@fc52cda196a4:decoder/test/swd/ftdi_openocd/init_noreply.output",
+    "decoder_stack": "swd:swclk=0:swdio=1 (initial_pin swclk=0 swdio=0)",
+    "equivalent_sigrok_cli": "sigrok-cli -i swd/ftdi_openocd/init_noreply.sr -P swd:swclk=0:swdio=1 --protocol-decoder-samplenum -A swd",
+    "generated_by": "tools/regen_goldens.py (re-shapes the oracle dump; see README.md)"
+  },
+  "events": [
+    {"k":"line_reset","s":0,"e":201},
+    {"k":"jtag_to_swd","s":201,"e":261},
+    {"k":"line_reset","s":265,"e":467},
+    {"k":"request","s":1216,"e":1244,"dir":"read","text":"IDCODE"},
+    {"k":"transaction","s":1216,"port":"DP","dir":"read","addr":0,"ack":"NOREPLY","e":1259},
+    {"k":"ack","s":1251,"e":1259,"ack":"NOREPLY"},
+    {"k":"request","s":1403,"e":1431,"dir":"write","text":"W ABORT"},
+    {"k":"transaction","s":1403,"port":"DP","dir":"write","addr":0,"ack":"NOREPLY","e":1445},
+    {"k":"ack","s":1437,"e":1445,"ack":"NOREPLY"}
+  ]
+}

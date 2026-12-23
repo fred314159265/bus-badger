@@ -31,16 +31,12 @@ import {
   type WorkbenchFilterState,
   type WorkbenchTab,
 } from "../types/studio";
+import { saveGeneratedFile } from "../backend/api";
+import { framesToCsv, framesToJson, safeJsonStringify } from "../utils/frameExport";
 import { compileFrameFilter } from "../utils/frameFilter";
 import { formatFrameByRadix } from "./WaveformViewport";
 
-export function safeJsonStringify(val: unknown, space?: number): string {
-  try {
-    return JSON.stringify(val, null, space) ?? "[Unserializable]";
-  } catch {
-    return "[Unserializable]";
-  }
-}
+export { safeJsonStringify };
 
 const LazyCodeEditor = lazy(() =>
   import("./CodeEditor").then((m) => ({ default: m.CodeEditor }))
@@ -274,7 +270,7 @@ export function BottomWorkbench({
   );
 
   const protoChips = useMemo(() => {
-    const knownOrder = ["UART", "SPI", "I2C", "CAN", "1-WIRE", "HLA"];
+    const knownOrder = ["UART", "SPI", "I2C", "CAN", "1-WIRE", "I2S", "SWD", "HLA"];
     const customs = new Set<string>();
     let hasHla = allFrames.some((f) => f.layer === "hla");
     for (const a of tab.analyzers) {
@@ -434,33 +430,23 @@ export function BottomWorkbench({
     }
   };
 
-  const exportFramesFile = (format: "csv" | "json") => {
+  const exportFramesFile = async (format: "csv" | "json") => {
     const content =
       format === "json"
-        ? safeJsonStringify(filteredFrames, 2)
-        : [
-            "time_us,protocol,analyzer,type,label,severity",
-            ...filteredFrames.map((f) =>
-              [
-                formatTimeUs(f.startSample, tab.recordedSampleRate, tab.triggerSample),
-                f.protocol,
-                `"${f.analyzerName}"`,
-                f.frameType,
-                `"${f.label.replace(/"/g, '""')}"`,
-                f.severity,
-              ].join(",")
-            ),
-          ].join("\n");
-    const blob = new Blob([content], {
-      type: format === "json" ? "application/json" : "text/csv",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${tab.title.replace(/[^a-z0-9_-]/gi, "_")}_frames.${format}`;
-    a.click();
-    URL.revokeObjectURL(url);
-    onNotify(`Exported ${filteredFrames.length} frames as .${format}`);
+        ? framesToJson(filteredFrames)
+        : framesToCsv(filteredFrames, tab.recordedSampleRate, tab.triggerSample);
+    try {
+      const res = await saveGeneratedFile({
+        defaultName: `${tab.title.replace(/[^a-z0-9_-]/gi, "_")}_frames.${format}`,
+        kind: format,
+        mime: format === "json" ? "application/json" : "text/csv",
+        data: content,
+      });
+      if (res.status === "cancelled") return;
+      onNotify(`Exported ${filteredFrames.length} frames as .${format}`);
+    } catch (err) {
+      onNotify(`Frame export failed: ${String(err)}`);
+    }
   };
 
   const widthDragRef = useRef<{ startX: number; startW: number } | null>(null);
@@ -749,7 +735,7 @@ export function BottomWorkbench({
                   type="button"
                   className="btn-chip"
                   style={{ height: 22, fontSize: 11 }}
-                  onClick={() => exportFramesFile("csv")}
+                  onClick={() => void exportFramesFile("csv")}
                 >
                   <Download size={11} /> CSV
                 </button>
@@ -757,7 +743,7 @@ export function BottomWorkbench({
                   type="button"
                   className="btn-chip"
                   style={{ height: 22, fontSize: 11 }}
-                  onClick={() => exportFramesFile("json")}
+                  onClick={() => void exportFramesFile("json")}
                 >
                   <Download size={11} /> JSON
                 </button>

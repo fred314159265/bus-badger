@@ -1,0 +1,46 @@
+{
+  "name": "spi_cc1101_burst_read",
+  "decoder": "spi",
+  "capture": "spi/cc1101-burst-read.sr",
+  "channels": {
+    "mosi": 0,
+    "miso": 2,
+    "clk": 1,
+    "cs": 5
+  },
+  "options": {},
+  "oracle": {
+    "implementation": "libsigrokdecode (sigrok protocol decoders)",
+    "capture_source": "sigrok-dumps@0ad13477abc9:spi/cc1101/cc1101-burst-read.sr",
+    "expected_output_source": "sigrok-test@fc52cda196a4:decoder/test/spi/cc1101-burst-read.output",
+    "decoder_stack": "spi:mosi=0:miso=2:clk=1:cs=5",
+    "equivalent_sigrok_cli": "sigrok-cli -i spi/cc1101/cc1101-burst-read.sr -P spi:mosi=0:miso=2:clk=1:cs=5 --protocol-decoder-samplenum -A spi",
+    "generated_by": "tools/regen_goldens.py (re-shapes the oracle dump; see README.md)"
+  },
+  "events": [
+    {"k":"transfer","s":51,"e":168,"miso":[13,13],"mosi":[251,0]},
+    {"k":"word","s":67,"miso":13,"mosi":251,"last":95},
+    {"k":"word","s":117,"miso":13,"mosi":0,"last":146},
+    {"k":"transfer","s":234,"e":351,"miso":[13,10],"mosi":[191,0]},
+    {"k":"word","s":250,"miso":13,"mosi":191,"last":279},
+    {"k":"word","s":301,"miso":10,"mosi":0,"last":329},
+    {"k":"transfer","s":391,"e":1081,"miso":[12,112,204,170,152,65,152,34,186,63,128],"mosi":[255,0,0,0,0,0,0,0,0,0,0]},
+    {"k":"word","s":402,"miso":12,"mosi":255,"last":430},
+    {"k":"word","s":460,"miso":112,"mosi":0,"last":488},
+    {"k":"word","s":522,"miso":204,"mosi":0,"last":551},
+    {"k":"word","s":585,"miso":170,"mosi":0,"last":613},
+    {"k":"word","s":647,"miso":152,"mosi":0,"last":676},
+    {"k":"word","s":710,"miso":65,"mosi":0,"last":738},
+    {"k":"word","s":772,"miso":152,"mosi":0,"last":801},
+    {"k":"word","s":835,"miso":34,"mosi":0,"last":863},
+    {"k":"word","s":897,"miso":186,"mosi":0,"last":926},
+    {"k":"word","s":960,"miso":63,"mosi":0,"last":988},
+    {"k":"word","s":1022,"miso":128,"mosi":0,"last":1051},
+    {"k":"transfer","s":1109,"e":1299,"miso":[2,41,134],"mosi":[255,0,0]},
+    {"k":"word","s":1119,"miso":2,"mosi":255,"last":1147},
+    {"k":"word","s":1178,"miso":41,"mosi":0,"last":1206},
+    {"k":"word","s":1240,"miso":134,"mosi":0,"last":1268},
+    {"k":"transfer","s":1319,"e":1381,"miso":[15],"mosi":[58]},
+    {"k":"word","s":1333,"miso":15,"mosi":58,"last":1361}
+  ]
+}

@@ -1,18 +1,35 @@
 use crate::session::{
-    parse_severity, severity_label, DecodeQuery, DecodeRunResult, SessionEngine,
-    DEFAULT_CAPTURE_SLOT,
+    parse_severity, severity_label, DecodeQuery, DecodeRunControl, DecodeRunResult,
+    DecodeTruncation, SessionEngine, DEFAULT_CAPTURE_SLOT,
 };
 use bus_badger_core::SummaryBin;
 use bus_badger_driver_api::{CaptureConfig, CaptureMode};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
+/// Assumed when an `initialize` request carries no `protocolVersion` at all.
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+/// Oldest first; the last entry is what an unsupported request is answered with.
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+/// The only revision that defines JSON-RPC batching: 2024-11-05 does not mention it,
+/// 2025-03-26 requires servers to accept batches, and 2025-06-18 removed it again.
+const BATCH_PROTOCOL_VERSION: &str = "2025-03-26";
+/// Default cap on `sample_count` for one MCP `capture` call.
+const DEFAULT_MAX_CAPTURE_SAMPLES: u64 = 256_000_000;
+/// Environment variable that raises or lowers [`DEFAULT_MAX_CAPTURE_SAMPLES`].
+const MAX_CAPTURE_SAMPLES_ENV: &str = "BUS_BADGER_MCP_MAX_CAPTURE_SAMPLES";
 const MAX_WAVEFORM_BINS: usize = 4096;
 const MAX_DECODE_LIMIT: usize = 5000;
+/// Frames a decoder may produce in one run unless the call asks for another cap. Decoded
+/// frames are held in memory (and in the decode cache), so a long capture of a fast bus is
+/// cut off here and the result says so.
+pub const DEFAULT_MAX_DECODE_FRAMES: usize = 1_000_000;
+/// The largest frame cap a call may ask for.
+pub const MAX_DECODE_FRAMES: usize = 5_000_000;
 const MAX_EDGES_LIMIT: usize = 5000;
 const MAX_GLITCHES_LIMIT: usize = 2000;
 const MAX_BUS_EVENTS_LIMIT: usize = 2000;
@@ -25,7 +42,7 @@ Recommended workflow:
 2. Call `capture` (or `load_capture` for `.sr` files) to load waveforms into a named session slot (default: 'default').
 3. Inspect `get_capture_info` (includes per-channel stats and `channel_activity` first/last edge bounds) to orient quickly.
 4. Use `query_waveform_bins` (set `compact: true` for RLE-collapsed output), `inspect_edges`, `inspect_bus` (multi-channel timeline + ASCII diagram), `measure_timing` (pulse/delta/edge navigation), and `find_glitches` to investigate signals.
-5. Call `list_decoders` to inspect Tier-1 Rust decoders (`uart`, `spi`, `i2c`, `can`, `onewire` with `emitted_frame_types`) and loaded Tier-2 JS decoders/HLAs, then run `run_decoder` (supports `start_sample`/`end_sample`, `frame_type`, `severity`, `query`, and `format: 'compact'|'summary'|'full'`).
+5. Call `list_decoders` to inspect Tier-1 Rust decoders (`uart`, `spi`, `i2c`, `can` incl. CAN FD, `onewire`, `i2s`, `swd`, each with `emitted_frame_types`) and loaded Tier-2 JS decoders/HLAs, then run `run_decoder` (supports `start_sample`/`end_sample`, `frame_type`, `severity`, `query`, and `format: 'compact'|'summary'|'full'`). A result with `truncated: true` covers only part of the range (see its `truncation`); a decode that takes too long can be stopped with `notifications/cancelled`.
 6. For custom protocols or High-Level Analyzers (HLAs), read resource `bus-badger://docs/script-api` and use `load_script_decoder` (with `run_immediately: true` for atomic compile+test).";
 
 const SCRIPT_API_DOC: &str = r#"# Bus Badger Tier-2 JavaScript Decoder & HLA API Reference
@@ -68,7 +85,7 @@ const meta = {
 - `ctx.log(message)`: appends diagnostic message (preserved even if `decode(ctx)` throws)
 
 ## Sandbox Limits
-- Loop iteration, recursion, stack, wall-clock (~5 s), frame count (25,000), and log limits are enforced automatically.
+- Loop iteration, recursion, stack, wall-clock (~5 s), frame count (250,000), and log limits are enforced automatically.
 - No filesystem, network, or host process APIs are exposed.
 
 ## Example: Stacked HLA on SPI
@@ -138,325 +155,852 @@ fn rpc_err(id: Value, code: i32, message: impl Into<String>) -> Value {
     .unwrap()
 }
 
-/// Run the Bus Badger headless MCP server over newline-delimited JSON-RPC 2.0 on stdio.
-pub async fn run_stdio_server(mut engine: SessionEngine) -> std::io::Result<()> {
-    let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let mut lines = BufReader::new(stdin).lines();
+/// The protocol version a server answers an `initialize` request with: the requested
+/// one when supported, otherwise the latest this server supports (as every MCP revision's
+/// lifecycle section asks).
+fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    let latest = SUPPORTED_PROTOCOL_VERSIONS[SUPPORTED_PROTOCOL_VERSIONS.len() - 1];
+    let requested = requested.unwrap_or(DEFAULT_PROTOCOL_VERSION);
+    SUPPORTED_PROTOCOL_VERSIONS
+        .iter()
+        .copied()
+        .find(|v| *v == requested)
+        .unwrap_or(latest)
+}
 
-    while let Some(line) = lines.next_line().await? {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+/// Cap on `sample_count` for one `capture` call, from the raw value of
+/// `BUS_BADGER_MCP_MAX_CAPTURE_SAMPLES` (unset, unparsable or zero means the default).
+fn max_capture_samples_from(env_value: Option<&str>) -> u64 {
+    env_value
+        .and_then(|v| v.trim().replace('_', "").parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_MAX_CAPTURE_SAMPLES)
+}
+
+fn max_capture_samples() -> u64 {
+    max_capture_samples_from(std::env::var(MAX_CAPTURE_SAMPLES_ENV).ok().as_deref())
+}
+
+/// Cancellation flags for the requests contained in the message being processed.
+#[derive(Default)]
+struct InFlight {
+    requests: Vec<(Value, Arc<AtomicBool>)>,
+}
+
+impl InFlight {
+    /// One flag per request (object with both `id` and `method`) in `raw`, which is either
+    /// a single message or a batch.
+    fn for_message(raw: &Value) -> Self {
+        let single = std::slice::from_ref(raw);
+        let items = raw.as_array().map(Vec::as_slice).unwrap_or(single);
+        let requests = items
+            .iter()
+            .filter_map(Value::as_object)
+            .filter(|obj| obj.get("method").is_some_and(Value::is_string))
+            .filter_map(|obj| obj.get("id").cloned())
+            .map(|id| (id, Arc::new(AtomicBool::new(false))))
+            .collect();
+        Self { requests }
+    }
+
+    /// The flag for request `id`, or a flag nobody can set when the message is handled
+    /// outside the server loop.
+    fn flag(&self, id: &Value) -> Arc<AtomicBool> {
+        self.requests
+            .iter()
+            .find(|(known, _)| known == id)
+            .map(|(_, flag)| flag.clone())
+            .unwrap_or_default()
+    }
+
+    /// Request cancellation of `id`; `false` if it is not one of the running requests.
+    fn cancel(&self, id: &Value) -> bool {
+        match self.requests.iter().find(|(known, _)| known == id) {
+            Some((_, flag)) => {
+                flag.store(true, Ordering::Relaxed);
+                true
+            }
+            None => false,
         }
+    }
+}
 
-        let response = handle_raw_line(&mut engine, trimmed).await;
+/// What the server loop does with a message that arrives while a request is running.
+#[derive(Debug, PartialEq)]
+enum BusyAction {
+    /// `notifications/cancelled` for this request id.
+    Cancel(Value),
+    /// A `ping` request with this id: answered at once.
+    Ping(Value),
+    /// A notification that needs no work now or later.
+    Ignore,
+    /// Anything else waits its turn.
+    Queue,
+}
+
+fn classify_while_busy(incoming: &Value) -> BusyAction {
+    let Some(obj) = incoming.as_object() else {
+        return BusyAction::Queue;
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return BusyAction::Queue;
+    }
+    let method = obj.get("method").and_then(Value::as_str);
+    match (method, obj.get("id")) {
+        (Some("notifications/cancelled"), None) => {
+            match obj.get("params").and_then(|p| p.get("requestId")) {
+                Some(id) if id.is_string() || id.is_number() => BusyAction::Cancel(id.clone()),
+                // Malformed cancellations are ignored, as the specification asks.
+                _ => BusyAction::Ignore,
+            }
+        }
+        (Some("ping"), Some(id)) if id.is_string() || id.is_number() => {
+            BusyAction::Ping(id.clone())
+        }
+        _ => BusyAction::Queue,
+    }
+}
+
+/// Drop a not-yet-started request with this id from the queue (a cancellation arrived
+/// before its turn). `initialize` is never dropped: it must not be cancelled.
+fn drop_queued_request(backlog: &mut VecDeque<Value>, id: &Value) {
+    let position = backlog.iter().position(|queued| {
+        queued.as_object().is_some_and(|obj| {
+            obj.get("id") == Some(id)
+                && obj
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m != "initialize")
+        })
+    });
+    if let Some(position) = position {
+        backlog.remove(position);
+    }
+}
+
+async fn write_message<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    message: &Value,
+) -> std::io::Result<()> {
+    let serialized =
+        serde_json::to_string(message).expect("MCP JSON-RPC response must serialize cleanly");
+    writer.write_all(serialized.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await
+}
+
+fn parse_error(e: &serde_json::Error) -> Value {
+    rpc_err(Value::Null, -32700, format!("Parse error: {e}"))
+}
+
+/// Run the Bus Badger headless MCP server over newline-delimited JSON-RPC 2.0 on stdio.
+///
+/// This is the entry point behind `bus-badger-cli mcp`, and the only one that streams tool
+/// activity to the Desktop MCP Control Center (see
+/// [`default_activity_log_path`](crate::activity::default_activity_log_path)).
+pub async fn run_stdio_server(engine: SessionEngine) -> std::io::Result<()> {
+    let connection =
+        McpConnection::new().with_activity_log(crate::activity::default_activity_log_path());
+    run_connection(engine, tokio::io::stdin(), tokio::io::stdout(), connection).await
+}
+
+/// Run the MCP server over any newline-delimited JSON-RPC 2.0 byte stream.
+///
+/// Requests are executed one at a time, in arrival order, against the single
+/// [`SessionEngine`]. While one is running the server keeps reading its input so that it
+/// can still:
+///
+/// * answer `ping` immediately,
+/// * act on `notifications/cancelled` for the running request (`capture` and the decoding
+///   tools `run_decoder`, `export_decoded` and `load_script_decoder` can be interrupted; a
+///   cancelled call stores, caches and writes nothing and, as the specification asks, gets
+///   no response), or drop the named request if it is still waiting in the queue,
+/// * queue everything else to run afterwards.
+///
+/// When the input ends, requests already received are still completed and answered.
+///
+/// Tool activity is not written to the per-user activity log; use [`run_stdio_server`] for
+/// the user-facing server that does.
+pub async fn run_server<R, W>(engine: SessionEngine, reader: R, writer: W) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_connection(engine, reader, writer, McpConnection::new()).await
+}
+
+async fn run_connection<R, W>(
+    mut engine: SessionEngine,
+    reader: R,
+    mut writer: W,
+    mut connection: McpConnection,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut lines = BufReader::new(reader).lines();
+    let mut backlog: VecDeque<Value> = VecDeque::new();
+    let mut input_open = true;
+    let mut input_error = None;
+
+    loop {
+        let raw = match backlog.pop_front() {
+            Some(queued) => queued,
+            None if !input_open => break,
+            None => match lines.next_line().await? {
+                None => break,
+                Some(line) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(raw) => raw,
+                        Err(e) => {
+                            write_message(&mut writer, &parse_error(&e)).await?;
+                            continue;
+                        }
+                    }
+                }
+            },
+        };
+
+        let in_flight = InFlight::for_message(&raw);
+        let response = {
+            let work = connection.handle_message(&mut engine, raw, &in_flight);
+            tokio::pin!(work);
+            loop {
+                tokio::select! {
+                    biased;
+                    response = &mut work => break response,
+                    next = lines.next_line(), if input_open => match next {
+                        Ok(Some(line)) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let incoming = match serde_json::from_str::<Value>(trimmed) {
+                                Ok(incoming) => incoming,
+                                Err(e) => {
+                                    write_message(&mut writer, &parse_error(&e)).await?;
+                                    continue;
+                                }
+                            };
+                            match classify_while_busy(&incoming) {
+                                BusyAction::Cancel(id) => {
+                                    if !in_flight.cancel(&id) {
+                                        drop_queued_request(&mut backlog, &id);
+                                    }
+                                }
+                                BusyAction::Ping(id) => {
+                                    write_message(&mut writer, &rpc_ok(id, json!({}))).await?;
+                                }
+                                BusyAction::Ignore => {}
+                                BusyAction::Queue => backlog.push_back(incoming),
+                            }
+                        }
+                        Ok(None) => input_open = false,
+                        Err(e) => {
+                            input_open = false;
+                            input_error = Some(e);
+                        }
+                    },
+                }
+            }
+        };
+
         if let Some(resp) = response {
-            let serialized = serde_json::to_string(&resp)
-                .expect("MCP JSON-RPC response must serialize cleanly");
-            stdout.write_all(serialized.as_bytes()).await?;
-            stdout.write_all(b"\n").await?;
-            stdout.flush().await?;
+            write_message(&mut writer, &resp).await?;
         }
     }
 
-    Ok(())
+    match input_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Process a single JSON-RPC request line (public so integration tests can drive MCP directly).
+///
+/// Each call is handled as its own connection: nothing negotiated by an earlier
+/// `initialize` is remembered, so JSON-RPC batches (which only protocol revision
+/// 2025-03-26 allows) are always rejected here. Use [`McpConnection`] to keep the
+/// negotiated version across lines.
 pub async fn handle_raw_line(engine: &mut SessionEngine, line: &str) -> Option<Value> {
-    let raw: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(e) => {
-            return Some(rpc_err(Value::Null, -32700, format!("Parse error: {e}")));
-        }
-    };
+    McpConnection::new().handle_line(engine, line).await
+}
 
-    let Some(obj) = raw.as_object() else {
-        return Some(rpc_err(
-            Value::Null,
-            -32600,
-            "Invalid Request: JSON-RPC message must be an object",
-        ));
-    };
+/// Per-connection MCP state: the protocol version agreed in `initialize` (which decides
+/// whether JSON-RPC batches are accepted) and where tool activity is logged, if anywhere.
+#[derive(Debug, Default)]
+pub struct McpConnection {
+    protocol_version: Option<&'static str>,
+    activity_log: Option<std::path::PathBuf>,
+}
 
-    // Distinguish absent `id` (true JSON-RPC notification) from explicit `"id": null`.
-    let has_id = obj.contains_key("id");
-    let id = obj.get("id").cloned().unwrap_or(Value::Null);
+/// Result of running one tool.
+enum ToolOutcome {
+    Finished(Result<Value, String>),
+    /// The client cancelled the request and the tool stopped without any effect.
+    Cancelled,
+}
 
-    // Validate `jsonrpc: "2.0"` strictly per JSON-RPC 2.0 spec.
-    match obj.get("jsonrpc").and_then(Value::as_str) {
-        Some("2.0") => {}
-        Some(other) => {
-            return Some(rpc_err(
-                id,
-                -32600,
-                format!("Invalid Request: unsupported jsonrpc version '{other}' (expected '2.0')"),
-            ));
-        }
-        None => {
-            return Some(rpc_err(
-                id,
-                -32600,
-                "Invalid Request: missing required string field `jsonrpc` ('2.0')",
-            ));
+impl McpConnection {
+    /// A connection that does not log tool activity anywhere.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append one NDJSON event per tool call to `path` (the Desktop MCP Control Center tails
+    /// this file). `None` disables activity logging.
+    pub fn with_activity_log(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.activity_log = path;
+        self
+    }
+
+    /// The protocol version agreed by the last successful `initialize`, if any.
+    pub fn protocol_version(&self) -> Option<&'static str> {
+        self.protocol_version
+    }
+
+    /// Process one line of input: a JSON-RPC message, or a batch where the negotiated
+    /// protocol version allows one. Returns the message to send back, if any.
+    pub async fn handle_line(&mut self, engine: &mut SessionEngine, line: &str) -> Option<Value> {
+        match serde_json::from_str::<Value>(line) {
+            Ok(raw) => {
+                self.handle_message(engine, raw, &InFlight::default())
+                    .await
+            }
+            Err(e) => Some(parse_error(&e)),
         }
     }
 
-    // Validate `id` type when present (JSON-RPC 2.0 allows string, number, or null).
-    if has_id && !(id.is_string() || id.is_number() || id.is_null()) {
-        return Some(rpc_err(
-            Value::Null,
-            -32600,
-            "Invalid Request: `id` must be a string, number, or null",
-        ));
+    async fn handle_message(
+        &mut self,
+        engine: &mut SessionEngine,
+        raw: Value,
+        in_flight: &InFlight,
+    ) -> Option<Value> {
+        match raw {
+            Value::Array(items) => self.handle_batch(engine, items, in_flight).await,
+            single => self.handle_single(engine, single, in_flight, false).await,
+        }
     }
 
-    let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return Some(rpc_err(
-            id,
-            -32600,
-            "Invalid Request: missing required string field `method`",
-        ));
-    };
-
-    // Notifications (absent `id` key) do not expect a response.
-    if !has_id {
-        return None;
-    }
-
-    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
-
-    let resp = match method {
-        "initialize" => {
-            let requested = params
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
-            let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
-                requested
-            } else {
-                DEFAULT_PROTOCOL_VERSION
+    async fn handle_batch(
+        &mut self,
+        engine: &mut SessionEngine,
+        items: Vec<Value>,
+        in_flight: &InFlight,
+    ) -> Option<Value> {
+        if self.protocol_version != Some(BATCH_PROTOCOL_VERSION) {
+            let why = match self.protocol_version {
+                Some(version) => format!(
+                    "JSON-RPC batches are not part of MCP protocol version {version} (only {BATCH_PROTOCOL_VERSION} allows them); send one message per line"
+                ),
+                None => format!(
+                    "JSON-RPC batches are only accepted after `initialize` has negotiated protocol version {BATCH_PROTOCOL_VERSION}; send one message per line"
+                ),
             };
-            rpc_ok(
-                id,
-                json!({
-                    "protocolVersion": negotiated,
-                    "capabilities": {
-                        "tools": { "listChanged": false },
-                        "resources": { "subscribe": false, "listChanged": false },
-                        "prompts": { "listChanged": false }
-                    },
-                    "serverInfo": {
-                        "name": "bus-badger-mcp",
-                        "version": env!("CARGO_PKG_VERSION")
-                    },
-                    "instructions": SERVER_INSTRUCTIONS
-                }),
-            )
+            return Some(rpc_err(
+                Value::Null,
+                -32600,
+                format!("Invalid Request: {why}"),
+            ));
         }
-        "ping" => rpc_ok(id, json!({})),
-        "tools/list" => rpc_ok(id, json!({ "tools": tool_definitions() })),
-        "resources/list" => rpc_ok(
-            id,
-            json!({
-                "resources": [
-                    {
-                        "uri": "bus-badger://docs/script-api",
-                        "name": "Tier-2 JS Decoder & HLA API Reference",
-                        "description": "Complete schema for `meta`, `ctx` methods/properties, sandbox limits, and working JS decoder/HLA templates.",
-                        "mimeType": "text/markdown"
-                    },
-                    {
-                        "uri": "bus-badger://session/summary",
-                        "name": "Active Bus Badger Session Summary",
-                        "description": "Live JSON snapshot of loaded capture slots, active capture stats/activity, markers, loaded JS decoders, and hardware policy.",
-                        "mimeType": "application/json"
-                    }
-                ]
-            }),
-        ),
-        "resources/read" => {
-            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-            match uri {
-                "bus-badger://docs/script-api" => rpc_ok(
+        if items.is_empty() {
+            return Some(rpc_err(
+                Value::Null,
+                -32600,
+                "Invalid Request: empty JSON-RPC batch",
+            ));
+        }
+        let mut responses = Vec::new();
+        for item in items {
+            if let Some(resp) = self.handle_single(engine, item, in_flight, true).await {
+                responses.push(resp);
+            }
+        }
+        // A batch of notifications only (or whose requests were all cancelled) gets no reply.
+        (!responses.is_empty()).then_some(Value::Array(responses))
+    }
+
+    async fn handle_single(
+        &mut self,
+        engine: &mut SessionEngine,
+        raw: Value,
+        in_flight: &InFlight,
+        in_batch: bool,
+    ) -> Option<Value> {
+        let Some(obj) = raw.as_object() else {
+            return Some(rpc_err(
+                Value::Null,
+                -32600,
+                "Invalid Request: JSON-RPC message must be an object",
+            ));
+        };
+
+        // Distinguish absent `id` (true JSON-RPC notification) from explicit `"id": null`.
+        let has_id = obj.contains_key("id");
+        let id = obj.get("id").cloned().unwrap_or(Value::Null);
+
+        // Validate `jsonrpc: "2.0"` strictly per JSON-RPC 2.0 spec.
+        match obj.get("jsonrpc").and_then(Value::as_str) {
+            Some("2.0") => {}
+            Some(other) => {
+                return Some(rpc_err(
+                    id,
+                    -32600,
+                    format!("Invalid Request: unsupported jsonrpc version '{other}' (expected '2.0')"),
+                ));
+            }
+            None => {
+                return Some(rpc_err(
+                    id,
+                    -32600,
+                    "Invalid Request: missing required string field `jsonrpc` ('2.0')",
+                ));
+            }
+        }
+
+        // Validate `id` type when present (JSON-RPC 2.0 allows string, number, or null).
+        if has_id && !(id.is_string() || id.is_number() || id.is_null()) {
+            return Some(rpc_err(
+                Value::Null,
+                -32600,
+                "Invalid Request: `id` must be a string, number, or null",
+            ));
+        }
+
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
+            return Some(rpc_err(
+                id,
+                -32600,
+                "Invalid Request: missing required string field `method`",
+            ));
+        };
+
+        // Notifications (absent `id` key) do not expect a response. `notifications/cancelled`
+        // is acted on by the server loop while its target is running; one that reaches this
+        // point names a request that already finished (or never existed) and is ignored.
+        if !has_id {
+            return None;
+        }
+
+        let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let resp = match method {
+            "initialize" => {
+                if in_batch {
+                    return Some(rpc_err(
+                        id,
+                        -32600,
+                        "Invalid Request: `initialize` must not be part of a JSON-RPC batch",
+                    ));
+                }
+                let negotiated =
+                    negotiate_protocol_version(params.get("protocolVersion").and_then(Value::as_str));
+                self.protocol_version = Some(negotiated);
+                rpc_ok(
                     id,
                     json!({
-                        "contents": [{
-                            "uri": uri,
-                            "mimeType": "text/markdown",
-                            "text": SCRIPT_API_DOC
-                        }]
+                        "protocolVersion": negotiated,
+                        "capabilities": {
+                            "tools": { "listChanged": false },
+                            "resources": { "subscribe": false, "listChanged": false },
+                            "prompts": { "listChanged": false }
+                        },
+                        "serverInfo": {
+                            "name": "bus-badger-mcp",
+                            "version": env!("CARGO_PKG_VERSION")
+                        },
+                        "instructions": SERVER_INSTRUCTIONS
                     }),
-                ),
-                "bus-badger://session/summary" => {
-                    let snapshot = json!({
-                        "allow_live_hardware_capture": crate::activity::is_live_hardware_capture_allowed(),
-                        "active_slot": engine.active_slot_name(),
-                        "captures": engine.list_captures(),
-                        "active_capture": engine.capture_summary().ok(),
-                        "decoders": engine.list_decoders(),
-                    });
-                    rpc_ok(
+                )
+            }
+            "ping" => rpc_ok(id, json!({})),
+            "tools/list" => rpc_ok(id, json!({ "tools": tool_definitions() })),
+            "resources/list" => rpc_ok(
+                id,
+                json!({
+                    "resources": [
+                        {
+                            "uri": "bus-badger://docs/script-api",
+                            "name": "Tier-2 JS Decoder & HLA API Reference",
+                            "description": "Complete schema for `meta`, `ctx` methods/properties, sandbox limits, and working JS decoder/HLA templates.",
+                            "mimeType": "text/markdown"
+                        },
+                        {
+                            "uri": "bus-badger://session/summary",
+                            "name": "Active Bus Badger Session Summary",
+                            "description": "Live JSON snapshot of loaded capture slots, active capture stats/activity, markers, loaded JS decoders, and hardware policy.",
+                            "mimeType": "application/json"
+                        }
+                    ]
+                }),
+            ),
+            "resources/read" => {
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                match uri {
+                    "bus-badger://docs/script-api" => rpc_ok(
                         id,
                         json!({
                             "contents": [{
                                 "uri": uri,
-                                "mimeType": "application/json",
-                                "text": serde_json::to_string_pretty(&snapshot).unwrap_or_default()
+                                "mimeType": "text/markdown",
+                                "text": SCRIPT_API_DOC
                             }]
                         }),
-                    )
-                }
-                other => rpc_err(id, -32602, format!("Unknown resource URI: '{other}'")),
-            }
-        }
-        "prompts/list" => rpc_ok(
-            id,
-            json!({
-                "prompts": [
-                    {
-                        "name": "reverse_engineer_capture",
-                        "description": "Guided workflow to inspect an unknown logic capture, classify buses, hunt glitches, and decode all channels.",
-                        "arguments": [
-                            { "name": "device", "description": "Device selector (default: demo)", "required": false }
-                        ]
-                    },
-                    {
-                        "name": "write_js_decoder",
-                        "description": "Guided template for authoring and hot-testing a Tier-2 JS protocol decoder or stacked HLA.",
-                        "arguments": [
-                            { "name": "protocol", "description": "Target protocol or chip name (e.g. TMP102, W25Q128, PWM)", "required": true },
-                            { "name": "input_decoder", "description": "Upstream decoder id if authoring a stacked HLA (e.g. i2c, spi, uart)", "required": false }
-                        ]
-                    },
-                    {
-                        "name": "diagnose_hardware",
-                        "description": "Check USB logic analyzer readiness, bitstreams, permissions, and live-capture policy before arming hardware.",
-                        "arguments": []
+                    ),
+                    "bus-badger://session/summary" => {
+                        let snapshot = json!({
+                            "allow_live_hardware_capture": crate::activity::is_live_hardware_capture_allowed(),
+                            "active_slot": engine.active_slot_name(),
+                            "captures": engine.list_captures(),
+                            "active_capture": engine.capture_summary().ok(),
+                            "decoders": engine.list_decoders(),
+                        });
+                        rpc_ok(
+                            id,
+                            json!({
+                                "contents": [{
+                                    "uri": uri,
+                                    "mimeType": "application/json",
+                                    "text": serde_json::to_string_pretty(&snapshot).unwrap_or_default()
+                                }]
+                            }),
+                        )
                     }
-                ]
-            }),
-        ),
-        "prompts/get" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params.get("arguments").and_then(Value::as_object);
-            match name {
-                "reverse_engineer_capture" => {
-                    let dev = args
-                        .and_then(|a| a.get("device"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("demo");
-                    rpc_ok(
+                    other => rpc_err(id, -32602, format!("Unknown resource URI: '{other}'")),
+                }
+            }
+            "prompts/list" => rpc_ok(
+                id,
+                json!({
+                    "prompts": [
+                        {
+                            "name": "reverse_engineer_capture",
+                            "description": "Guided workflow to inspect an unknown logic capture, classify buses, hunt glitches, and decode all channels.",
+                            "arguments": [
+                                { "name": "device", "description": "Device selector (default: demo)", "required": false }
+                            ]
+                        },
+                        {
+                            "name": "write_js_decoder",
+                            "description": "Guided template for authoring and hot-testing a Tier-2 JS protocol decoder or stacked HLA.",
+                            "arguments": [
+                                { "name": "protocol", "description": "Target protocol or chip name (e.g. TMP102, W25Q128, PWM)", "required": true },
+                                { "name": "input_decoder", "description": "Upstream decoder id if authoring a stacked HLA (e.g. i2c, spi, uart)", "required": false }
+                            ]
+                        },
+                        {
+                            "name": "diagnose_hardware",
+                            "description": "Check USB logic analyzer readiness, bitstreams, permissions, and live-capture policy before arming hardware.",
+                            "arguments": []
+                        }
+                    ]
+                }),
+            ),
+            "prompts/get" => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params.get("arguments").and_then(Value::as_object);
+                match name {
+                    "reverse_engineer_capture" => {
+                        let dev = args
+                            .and_then(|a| a.get("device"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("demo");
+                        rpc_ok(
+                            id,
+                            json!({
+                                "description": "Reverse-engineer all channels in a logic analyzer capture",
+                                "messages": [{
+                                    "role": "user",
+                                    "content": {
+                                        "type": "text",
+                                        "text": format!(
+                                            "Capture a waveform from device '{dev}' (or use the active capture), inspect `get_capture_info` (paying attention to `channel_activity` and pulse widths), run `find_glitches`, inspect active windows with `inspect_bus` (including `ascii_width: 80`), decode every identifiable bus using `run_decoder` (`format: \"compact\"`), and summarize findings with exact timestamps."
+                                        )
+                                    }
+                                }]
+                            }),
+                        )
+                    }
+                    "write_js_decoder" => {
+                        let proto = args
+                            .and_then(|a| a.get("protocol"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("custom protocol");
+                        let upstream = args
+                            .and_then(|a| a.get("input_decoder"))
+                            .and_then(Value::as_str);
+                        let instruction = match upstream {
+                            Some(up) => format!(
+                                "First read resource `bus-badger://docs/script-api`. Then write a stacked Tier-2 JS High-Level Analyzer (`kind: \"hla\"`, `input_decoder: \"{up}\"`) for {proto}, and test it atomically using `load_script_decoder` with `run_immediately: true`."
+                            ),
+                            None => format!(
+                                "First read resource `bus-badger://docs/script-api`. Inspect raw transitions with `inspect_edges` or `inspect_bus`, then write a Tier-2 JS protocol decoder (`kind: \"protocol\"`) for {proto}, and test it atomically using `load_script_decoder` with `run_immediately: true`."
+                            ),
+                        };
+                        rpc_ok(
+                            id,
+                            json!({
+                                "description": format!("Author a Tier-2 JS decoder for {proto}"),
+                                "messages": [{
+                                    "role": "user",
+                                    "content": { "type": "text", "text": instruction }
+                                }]
+                            }),
+                        )
+                    }
+                    "diagnose_hardware" => rpc_ok(
                         id,
                         json!({
-                            "description": "Reverse-engineer all channels in a logic analyzer capture",
+                            "description": "Diagnose USB logic analyzer readiness",
                             "messages": [{
                                 "role": "user",
                                 "content": {
                                     "type": "text",
-                                    "text": format!(
-                                        "Capture a waveform from device '{dev}' (or use the active capture), inspect `get_capture_info` (paying attention to `channel_activity` and pulse widths), run `find_glitches`, inspect active windows with `inspect_bus` (including `ascii_width: 80`), decode every identifiable bus using `run_decoder` (`format: \"compact\"`), and summarize findings with exact timestamps."
-                                    )
+                                    "text": "Run `doctor` and `list_devices`, verify DSLogic FPGA bitstreams, FX2LP profiles, USB permissions, and `allow_live_hardware_capture` policy, and report any setup steps needed before capturing."
                                 }
                             }]
                         }),
-                    )
+                    ),
+                    other => rpc_err(id, -32602, format!("Unknown prompt: '{other}'")),
                 }
-                "write_js_decoder" => {
-                    let proto = args
-                        .and_then(|a| a.get("protocol"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("custom protocol");
-                    let upstream = args
-                        .and_then(|a| a.get("input_decoder"))
-                        .and_then(Value::as_str);
-                    let instruction = match upstream {
-                        Some(up) => format!(
-                            "First read resource `bus-badger://docs/script-api`. Then write a stacked Tier-2 JS High-Level Analyzer (`kind: \"hla\"`, `input_decoder: \"{up}\"`) for {proto}, and test it atomically using `load_script_decoder` with `run_immediately: true`."
-                        ),
-                        None => format!(
-                            "First read resource `bus-badger://docs/script-api`. Inspect raw transitions with `inspect_edges` or `inspect_bus`, then write a Tier-2 JS protocol decoder (`kind: \"protocol\"`) for {proto}, and test it atomically using `load_script_decoder` with `run_immediately: true`."
-                        ),
-                    };
-                    rpc_ok(
+            }
+            "tools/call" => {
+                // An unknown tool is a protocol error (-32602), not a tool execution error:
+                // nothing ran, so there is no tool result to mark with `isError`.
+                let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                    return Some(rpc_err(
+                        id,
+                        -32602,
+                        "Invalid params: `name` must be a string naming the tool to call",
+                    ));
+                };
+                if !is_known_tool(tool_name) {
+                    return Some(rpc_err(id, -32602, format!("Unknown tool: {tool_name}")));
+                }
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+                let t0 = std::time::Instant::now();
+                let outcome = dispatch_tool(engine, tool_name, &args, in_flight.flag(&id)).await;
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let result = match outcome {
+                    ToolOutcome::Finished(result) => Some(result),
+                    ToolOutcome::Cancelled => None,
+                };
+                if let Some(log_path) = self.activity_log.as_deref() {
+                    let cancelled = Err("cancelled by the client before it finished".to_string());
+                    let logged = result.as_ref().unwrap_or(&cancelled);
+                    let ev =
+                        crate::activity::build_activity_event(tool_name, &args, logged, elapsed_ms);
+                    let _ = crate::activity::append_activity_event(log_path, &ev);
+                }
+
+                match result {
+                    // Cancelled requests get no response at all.
+                    None => return None,
+                    Some(Ok(payload)) => rpc_ok(
                         id,
                         json!({
-                            "description": format!("Author a Tier-2 JS decoder for {proto}"),
-                            "messages": [{
-                                "role": "user",
-                                "content": { "type": "text", "text": instruction }
-                            }]
-                        }),
-                    )
-                }
-                "diagnose_hardware" => rpc_ok(
-                    id,
-                    json!({
-                        "description": "Diagnose USB logic analyzer readiness",
-                        "messages": [{
-                            "role": "user",
-                            "content": {
+                            "content": [{
                                 "type": "text",
-                                "text": "Run `doctor` and `list_devices`, verify DSLogic FPGA bitstreams, FX2LP profiles, USB permissions, and `allow_live_hardware_capture` policy, and report any setup steps needed before capturing."
-                            }
-                        }]
-                    }),
-                ),
-                other => rpc_err(id, -32602, format!("Unknown prompt: '{other}'")),
+                                "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                            }],
+                            "isError": false
+                        }),
+                    ),
+                    Some(Err(msg)) => rpc_ok(
+                        id,
+                        json!({
+                            "content": [{
+                                "type": "text",
+                                "text": msg
+                            }],
+                            "isError": true
+                        }),
+                    ),
+                }
             }
-        }
-        "tools/call" => {
-            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            other => rpc_err(id, -32601, format!("Method not found: {other}")),
+        };
 
-            let t0 = std::time::Instant::now();
-            let outcome = dispatch_tool(engine, tool_name, args.clone()).await;
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            if let Some(log_path) = crate::activity::default_activity_log_path() {
-                let ev =
-                    crate::activity::build_activity_event(tool_name, &args, &outcome, elapsed_ms);
-                let _ = crate::activity::append_activity_event(&log_path, &ev);
-            }
+        Some(resp)
+    }
+}
 
-            match outcome {
-                Ok(payload) => rpc_ok(
-                    id,
-                    json!({
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
-                        }],
-                        "isError": false
-                    }),
-                ),
-                Err(msg) => rpc_ok(
-                    id,
-                    json!({
-                        "content": [{
-                            "type": "text",
-                            "text": msg
-                        }],
-                        "isError": true
-                    }),
-                ),
-            }
-        }
-        other => rpc_err(id, -32601, format!("Method not found: {other}")),
-    };
-
-    Some(resp)
+/// Whether `name` is one of the tools advertised by `tools/list`.
+fn is_known_tool(name: &str) -> bool {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            tool_definitions()
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .iter()
+        .any(|known| known == name)
 }
 
 async fn dispatch_tool(
     engine: &mut SessionEngine,
     name: &str,
-    args: Value,
-) -> Result<Value, String> {
-    let args_obj = args
-        .as_object()
-        .ok_or_else(|| "tool `arguments` must be a JSON object".to_string())?;
+    args: &Value,
+    cancel: Arc<AtomicBool>,
+) -> ToolOutcome {
+    let Some(args_obj) = args.as_object() else {
+        return ToolOutcome::Finished(Err("tool `arguments` must be a JSON object".to_string()));
+    };
+    let interruptible = match name {
+        "capture" => capture_tool(engine, args_obj, cancel).await,
+        "run_decoder" | "export_decoded" | "load_script_decoder" => {
+            decode_tool(engine, name, args_obj, cancel).await
+        }
+        _ => return ToolOutcome::Finished(dispatch_session_tool(engine, name, args_obj).await),
+    };
+    match interruptible {
+        Ok(Some(result)) => ToolOutcome::Finished(Ok(result)),
+        Ok(None) => ToolOutcome::Cancelled,
+        Err(msg) => ToolOutcome::Finished(Err(msg)),
+    }
+}
 
+/// The frame cap a decoding tool call runs under: `max_frames`, or the default.
+fn decode_frame_cap(args_obj: &serde_json::Map<String, Value>) -> Result<usize, String> {
+    match opt_usize(args_obj, "max_frames")? {
+        None => Ok(DEFAULT_MAX_DECODE_FRAMES),
+        Some(n) if (1..=MAX_DECODE_FRAMES).contains(&n) => Ok(n),
+        Some(n) => Err(format!(
+            "invalid `max_frames` {n}: must be between 1 and {MAX_DECODE_FRAMES} (decode a narrower range with `start_sample`/`end_sample` instead)"
+        )),
+    }
+}
+
+/// Run `job` on a blocking thread, so that the server keeps reading its input (and can
+/// answer `ping` and see a cancellation) while a long decode is busy. `Ok(None)` means the
+/// job reported that it was cancelled.
+async fn run_blocking_job<T, F>(job: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> crate::session::Result<T> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(job).await {
+        Ok(result) => result.map_err(|e| e.to_mcp_error_string()),
+        Err(e) => Err(format!("the decode stopped unexpectedly: {e}")),
+    }
+}
+
+/// `None` for a decode the client cancelled: one that stopped because of it, and also one
+/// that still got to its end (a cached result, a script that could not be stopped), since
+/// a cancelled request gets no response either way.
+fn unless_cancelled(res: DecodeRunResult, cancel: &AtomicBool) -> Option<DecodeRunResult> {
+    let cancelled = res.truncation.as_ref().is_some_and(DecodeTruncation::is_cancelled)
+        || cancel.load(Ordering::Relaxed);
+    (!cancelled).then_some(res)
+}
+
+/// The tools that run a decoder. They run off the server's thread, stop when `cancel` is
+/// set (returning `Ok(None)`: nothing cached, written or registered), and stop at a frame
+/// cap, which the result then reports.
+async fn decode_tool(
+    engine: &mut SessionEngine,
+    name: &str,
+    args_obj: &serde_json::Map<String, Value>,
+    cancel: Arc<AtomicBool>,
+) -> Result<Option<Value>, String> {
+    let control = DecodeRunControl {
+        cancel: Some(Arc::clone(&cancel)),
+        max_frames: Some(decode_frame_cap(args_obj)?),
+        progress: None,
+    };
+    match name {
+        "run_decoder" => {
+            let query = parse_decode_query(args_obj, true)?;
+            let format = opt_str(args_obj, "format")?.unwrap_or("full");
+            let job = engine
+                .prepare_decode(&query)
+                .map_err(|e| e.to_mcp_error_string())?;
+            let res = run_blocking_job(move || job.run(control)).await?;
+            let Some(res) = unless_cancelled(res, &cancel) else {
+                return Ok(None);
+            };
+            format_decode_result(&res, format).map(Some)
+        }
+        "export_decoded" => {
+            let path = req_str(args_obj, "path")?;
+            let format = opt_str(args_obj, "format")?.unwrap_or("csv");
+            let mut query = parse_decode_query(args_obj, true)?;
+            if !args_obj.contains_key("limit") {
+                query.limit = usize::MAX;
+            }
+            let overwrite = opt_bool(args_obj, "overwrite")?.unwrap_or(false);
+            let job = engine
+                .prepare_export(&query, path, format, overwrite)
+                .map_err(|e| e.to_mcp_error_string())?;
+            run_blocking_job(move || job.run(control)).await
+        }
+        "load_script_decoder" => {
+            let source = match (opt_str(args_obj, "source")?, opt_str(args_obj, "path")?) {
+                (Some(src), None) => src.to_string(),
+                (None, Some(path)) => std::fs::read_to_string(path)
+                    .map_err(|e| format!("failed to read script file '{path}': {e}"))?,
+                (Some(_), Some(_)) => {
+                    return Err("provide either `source` or `path`, not both".into());
+                }
+                (None, None) => {
+                    return Err("missing required argument `source` (or `path`)".into());
+                }
+            };
+
+            let run_immediately = opt_bool(args_obj, "run_immediately")?.unwrap_or(false);
+            let format = opt_str(args_obj, "format")?.unwrap_or("full");
+
+            let run_query = if run_immediately {
+                Some(parse_decode_query(args_obj, false)?)
+            } else {
+                None
+            };
+
+            let compiled =
+                SessionEngine::compile_script_decoder(source).map_err(|e| e.to_mcp_error_string())?;
+            // The script is registered only after a successful test run, and not at all
+            // when the run is cancelled.
+            let result = match run_query {
+                None => None,
+                Some(query) => {
+                    let job = engine
+                        .prepare_script_test_run(&compiled, query)
+                        .map_err(|e| e.to_mcp_error_string())?;
+                    let res = run_blocking_job(move || job.run(control)).await?;
+                    match unless_cancelled(res, &cancel) {
+                        Some(res) => Some(format_decode_result(&res, format)?),
+                        None => return Ok(None),
+                    }
+                }
+            };
+            let meta = engine.register_script_decoder(compiled);
+            Ok(Some(match result {
+                Some(formatted) => json!({ "loaded": meta, "result": formatted }),
+                None => json!({ "loaded": meta }),
+            }))
+        }
+        other => Err(format!("`{other}` is not a decoding tool")),
+    }
+}
+
+/// Every tool that cannot be interrupted once started.
+async fn dispatch_session_tool(
+    engine: &mut SessionEngine,
+    name: &str,
+    args_obj: &serde_json::Map<String, Value>,
+) -> Result<Value, String> {
     match name {
         "list_devices" => {
             let drivers = engine.list_drivers();
@@ -468,84 +1012,6 @@ async fn dispatch_tool(
             }))
         }
         "doctor" => Ok(engine.doctor_report().await),
-        "capture" => {
-            let device = opt_str(args_obj, "device")?.unwrap_or("demo");
-            let slot = opt_str(args_obj, "slot")?.unwrap_or(DEFAULT_CAPTURE_SLOT);
-
-            // Enforce the Desktop/env live hardware capture safety switch for physical devices.
-            let is_demo = device == "demo" || device.starts_with("demo:");
-            if !is_demo && !crate::activity::is_live_hardware_capture_allowed() {
-                return Err(format!(
-                    "live hardware capture on '{device}' is currently disabled by policy (enable 'Allow Live Hardware Capture' in Bus Badger MCP Control Center or set BUS_BADGER_MCP_ALLOW_LIVE_CAPTURE=1; synthetic 'demo' captures remain allowed)"
-                ));
-            }
-
-            let sample_rate = opt_u64(args_obj, "sample_rate")?.unwrap_or(1_000_000);
-            let sample_count = opt_u64(args_obj, "sample_count")?.unwrap_or(200_000);
-            let mode = match opt_str(args_obj, "mode")? {
-                None | Some("stream") => CaptureMode::Stream,
-                Some("buffer") => CaptureMode::Buffer,
-                Some(other) => {
-                    return Err(format!(
-                        "invalid `mode` '{other}' (expected 'stream' or 'buffer')"
-                    ));
-                }
-            };
-            let voltage_threshold = opt_f64(args_obj, "voltage_threshold")?.map(|v| v as f32);
-            let enabled_channels = parse_channel_indices(args_obj.get("enabled_channels"), "enabled_channels")?;
-            let rle_compression = opt_bool(args_obj, "rle_compression")?.unwrap_or(false);
-            let memory_limit_bytes =
-                opt_u64(args_obj, "memory_limit_mb")?.map(|mb| mb.saturating_mul(1024 * 1024));
-            let disk_spool_limit_bytes =
-                opt_u64(args_obj, "max_disk_mb")?.map(|mb| mb.saturating_mul(1024 * 1024));
-            let allow_disk_spool = opt_bool(args_obj, "allow_disk_spool")?.unwrap_or(false)
-                || disk_spool_limit_bytes.is_some();
-
-            let trigger: Option<bus_badger_core::TriggerSpec> = match args_obj.get("trigger") {
-                Some(v) if !v.is_null() => Some(
-                    serde_json::from_value(v.clone())
-                        .map_err(|e| format!("invalid `trigger` specification: {e}"))?,
-                ),
-                _ => None,
-            };
-            let options = parse_json_map(args_obj.get("options"), "options")?;
-
-            // Validate demo scenario explicitly instead of silently falling back to `mixed`.
-            if is_demo {
-                if let Some(sc) = options.get("scenario") {
-                    let Some(s) = sc.as_str() else {
-                        return Err("invalid `options.scenario`: expected string ('mixed', 'uart', 'spi', or 'i2c')".into());
-                    };
-                    if !matches!(s, "mixed" | "uart" | "spi" | "i2c") {
-                        return Err(format!(
-                            "unknown demo scenario '{s}' (expected 'mixed', 'uart', 'spi', or 'i2c')"
-                        ));
-                    }
-                }
-            }
-
-            let cfg = CaptureConfig {
-                sample_rate,
-                sample_count,
-                mode,
-                continuous: false,
-                memory_limit_bytes,
-                compress_stream: true,
-                allow_disk_spool,
-                disk_spool_limit_bytes,
-                enabled_channels,
-                voltage_threshold,
-                rle_compression,
-                trigger,
-                options,
-            };
-
-            let summary = engine
-                .capture_into_slot(slot, device, &cfg)
-                .await
-                .map_err(|e| e.to_mcp_error_string())?;
-            serde_json::to_value(summary).map_err(|e| e.to_string())
-        }
         "load_capture" => {
             let path = req_str(args_obj, "path")?;
             let slot = opt_str(args_obj, "slot")?.unwrap_or(DEFAULT_CAPTURE_SLOT);
@@ -557,8 +1023,9 @@ async fn dispatch_tool(
         "save_capture" => {
             let path = req_str(args_obj, "path")?;
             let format = opt_str(args_obj, "format")?.unwrap_or("sr");
+            let overwrite = opt_bool(args_obj, "overwrite")?.unwrap_or(false);
             engine
-                .save_active(path, format)
+                .save_active_guarded(path, format, overwrite)
                 .map_err(|e| e.to_mcp_error_string())?;
             Ok(json!({ "saved": path, "format": format }))
         }
@@ -815,58 +1282,6 @@ async fn dispatch_tool(
         "list_decoders" => {
             serde_json::to_value(engine.list_decoders()).map_err(|e| e.to_string())
         }
-        "run_decoder" => {
-            let query = parse_decode_query(args_obj, true)?;
-            let format = opt_str(args_obj, "format")?.unwrap_or("full");
-            let res = engine
-                .run_decoder_advanced(&query)
-                .map_err(|e| e.to_mcp_error_string())?;
-            format_decode_result(&res, format)
-        }
-        "export_decoded" => {
-            let path = req_str(args_obj, "path")?;
-            let format = opt_str(args_obj, "format")?.unwrap_or("csv");
-            let mut query = parse_decode_query(args_obj, true)?;
-            if !args_obj.contains_key("limit") {
-                query.limit = usize::MAX;
-            }
-            engine
-                .export_decoded(&query, path, format)
-                .map_err(|e| e.to_mcp_error_string())
-        }
-        "load_script_decoder" => {
-            let source = match (opt_str(args_obj, "source")?, opt_str(args_obj, "path")?) {
-                (Some(src), None) => src.to_string(),
-                (None, Some(path)) => std::fs::read_to_string(path)
-                    .map_err(|e| format!("failed to read script file '{path}': {e}"))?,
-                (Some(_), Some(_)) => {
-                    return Err("provide either `source` or `path`, not both".into());
-                }
-                (None, None) => {
-                    return Err("missing required argument `source` (or `path`)".into());
-                }
-            };
-
-            let run_immediately = opt_bool(args_obj, "run_immediately")?.unwrap_or(false);
-            let format = opt_str(args_obj, "format")?.unwrap_or("full");
-
-            let run_query = if run_immediately {
-                Some(parse_decode_query(args_obj, false)?)
-            } else {
-                None
-            };
-
-            let (meta, maybe_res) = engine
-                .load_and_maybe_run_script_decoder(source, run_query)
-                .map_err(|e| e.to_mcp_error_string())?;
-
-            if let Some(res) = maybe_res {
-                let formatted = format_decode_result(&res, format)?;
-                Ok(json!({ "loaded": meta, "result": formatted }))
-            } else {
-                Ok(json!({ "loaded": meta }))
-            }
-        }
         "delete_script_decoder" => {
             let id = req_str(args_obj, "id")?;
             let removed = engine.delete_script_decoder(id);
@@ -955,7 +1370,103 @@ async fn dispatch_tool(
                 )),
             }
         }
-        other => Err(format!("unknown tool '{other}'")),
+        other => Err(format!("tool '{other}' is advertised but has no handler")),
+    }
+}
+
+/// The `capture` tool. Returns `Ok(None)` when the client cancelled the request: nothing
+/// was stored and no response must be sent.
+async fn capture_tool(
+    engine: &mut SessionEngine,
+    args_obj: &serde_json::Map<String, Value>,
+    cancel: Arc<AtomicBool>,
+) -> Result<Option<Value>, String> {
+    let device = opt_str(args_obj, "device")?.unwrap_or("demo");
+    let slot = opt_str(args_obj, "slot")?.unwrap_or(DEFAULT_CAPTURE_SLOT);
+
+    // Enforce the Desktop/env live hardware capture safety switch for physical devices.
+    let is_demo = device == "demo" || device.starts_with("demo:");
+    if !is_demo && !crate::activity::is_live_hardware_capture_allowed() {
+        return Err(format!(
+            "live hardware capture on '{device}' is currently disabled by policy (enable 'Allow Live Hardware Capture' in Bus Badger MCP Control Center or set BUS_BADGER_MCP_ALLOW_LIVE_CAPTURE=1; synthetic 'demo' captures remain allowed)"
+        ));
+    }
+
+    let sample_rate = opt_u64(args_obj, "sample_rate")?.unwrap_or(1_000_000);
+    let sample_count = opt_u64(args_obj, "sample_count")?.unwrap_or(200_000);
+    let max_samples = max_capture_samples();
+    if sample_count > max_samples {
+        return Err(format!(
+            "invalid `sample_count` {sample_count}: this server accepts at most {max_samples} samples per capture. Capture a shorter window or lower `sample_rate`; to allow larger captures, start the server with {MAX_CAPTURE_SAMPLES_ENV} set to a higher limit."
+        ));
+    }
+    let mode = match opt_str(args_obj, "mode")? {
+        None | Some("stream") => CaptureMode::Stream,
+        Some("buffer") => CaptureMode::Buffer,
+        Some(other) => {
+            return Err(format!(
+                "invalid `mode` '{other}' (expected 'stream' or 'buffer')"
+            ));
+        }
+    };
+    let voltage_threshold = opt_f64(args_obj, "voltage_threshold")?.map(|v| v as f32);
+    let enabled_channels = parse_channel_indices(args_obj.get("enabled_channels"), "enabled_channels")?;
+    let rle_compression = opt_bool(args_obj, "rle_compression")?.unwrap_or(false);
+    let memory_limit_bytes =
+        opt_u64(args_obj, "memory_limit_mb")?.map(|mb| mb.saturating_mul(1024 * 1024));
+    let disk_spool_limit_bytes =
+        opt_u64(args_obj, "max_disk_mb")?.map(|mb| mb.saturating_mul(1024 * 1024));
+    let allow_disk_spool = opt_bool(args_obj, "allow_disk_spool")?.unwrap_or(false)
+        || disk_spool_limit_bytes.is_some();
+
+    let trigger: Option<bus_badger_core::TriggerSpec> = match args_obj.get("trigger") {
+        Some(v) if !v.is_null() => Some(
+            serde_json::from_value(v.clone())
+                .map_err(|e| format!("invalid `trigger` specification: {e}"))?,
+        ),
+        _ => None,
+    };
+    let options = parse_json_map(args_obj.get("options"), "options")?;
+
+    // Validate demo scenario explicitly instead of silently falling back to `mixed`.
+    if is_demo {
+        if let Some(sc) = options.get("scenario") {
+            let Some(s) = sc.as_str() else {
+                return Err("invalid `options.scenario`: expected string ('mixed', 'uart', 'spi', or 'i2c')".into());
+            };
+            if !matches!(s, "mixed" | "uart" | "spi" | "i2c") {
+                return Err(format!(
+                    "unknown demo scenario '{s}' (expected 'mixed', 'uart', 'spi', or 'i2c')"
+                ));
+            }
+        }
+    }
+
+    let cfg = CaptureConfig {
+        sample_rate,
+        sample_count,
+        mode,
+        continuous: false,
+        memory_limit_bytes,
+        compress_stream: true,
+        allow_disk_spool,
+        disk_spool_limit_bytes,
+        enabled_channels,
+        voltage_threshold,
+        rle_compression,
+        trigger,
+        options,
+    };
+
+    let summary = engine
+        .capture_into_slot_discard_on_cancel(slot, device, &cfg, cancel)
+        .await
+        .map_err(|e| e.to_mcp_error_string())?;
+    match summary {
+        Some(summary) => serde_json::to_value(summary)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        None => Ok(None),
     }
 }
 
@@ -1080,8 +1591,12 @@ fn format_decode_result(res: &DecodeRunResult, format: &str) -> Result<Value, St
                 "has_more": res.has_more,
                 "frame_type_counts": res.frame_type_counts,
                 "severity_counts": res.severity_counts,
+                "truncated": res.truncated,
                 "frames": rows,
             });
+            if let Some(ref truncation) = res.truncation {
+                out["truncation"] = json!(truncation);
+            }
             if let Some(ref txt) = res.uart_text {
                 out["uart_text"] = json!(txt);
             }
@@ -1100,7 +1615,11 @@ fn format_decode_result(res: &DecodeRunResult, format: &str) -> Result<Value, St
                 "severity_counts": res.severity_counts,
                 "first_sample": res.frames.first().map(|f| f.start_sample),
                 "last_sample": res.frames.last().map(|f| f.end_sample),
+                "truncated": res.truncated,
             });
+            if let Some(ref truncation) = res.truncation {
+                out["truncation"] = json!(truncation);
+            }
             if let Some(ref txt) = res.uart_text {
                 out["uart_text"] = json!(txt);
             }
@@ -1307,7 +1826,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "capture",
-            "description": "Acquire digital samples from a logic analyzer (`demo`, `dslogic`, or `fx2lafw`) into a named session slot (default: 'default') and set it active. Returns full stats, channel_activity bounds, and explicit warnings if a device does not support requested options.",
+            "description": "Acquire digital samples from a logic analyzer (`demo`, `dslogic`, or `fx2lafw`) into a named session slot (default: 'default') and set it active. Returns full stats, channel_activity bounds, and explicit `warnings` if a device does not support requested options or the capture ended early (see `stop_reason`). A session holds a limited number of slots; free one with `manage_session` `delete_capture`. A running hardware capture can be stopped with `notifications/cancelled`; a cancelled capture stores nothing.",
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
             "inputSchema": {
                 "type": "object",
@@ -1315,7 +1834,7 @@ fn tool_definitions() -> Value {
                     "device": { "type": "string", "description": "Device id or driver id (`demo`, `dslogic`, `fx2lafw`; default: 'demo')" },
                     "slot": { "type": "string", "description": "Named capture slot to store into (default: 'default')" },
                     "sample_rate": { "type": "integer", "minimum": 1, "description": "Sample rate in Hz (default: 1000000)" },
-                    "sample_count": { "type": "integer", "minimum": 1, "description": "Number of samples to acquire (default: 200000)" },
+                    "sample_count": { "type": "integer", "minimum": 1, "description": "Number of samples to acquire (default: 200000; capped at 256000000 unless the server was started with BUS_BADGER_MCP_MAX_CAPTURE_SAMPLES)" },
                     "mode": { "type": "string", "enum": ["stream", "buffer"], "default": "stream" },
                     "enabled_channels": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "Optional list of 0-based hardware channel indices to enable (e.g. [0, 1, 2, 3])" },
                     "voltage_threshold": { "type": "number", "description": "Logic threshold voltage in volts (hardware-dependent, e.g. DSLogic 0.0-5.0V or 0.0-2.5V)" },
@@ -1325,7 +1844,7 @@ fn tool_definitions() -> Value {
                     "max_disk_mb": { "type": "integer", "minimum": 1, "description": "Optional temporary disk spool limit in MiB (implies allow_disk_spool)" },
                     "trigger": {
                         "type": "object",
-                        "description": "Optional hardware TriggerSpec: {stages: [{conditions: {\"0\": \"rising\"|\"falling\"|\"high\"|\"low\"|\"either_edge\"}, repeat_count: 1}], pre_trigger_ratio: 0.1}"
+                        "description": "Optional TriggerSpec (hardware trigger on `dslogic`, software trigger on `fx2lafw`; `demo` has no triggers and reports a warning): {stages: [{conditions: {\"0\": \"rising\"|\"falling\"|\"high\"|\"low\"|\"either_edge\"}, repeat_count: 1}], pre_trigger_ratio: 0.1}"
                     },
                     "options": {
                         "type": "object",
@@ -1349,14 +1868,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "save_capture",
-            "description": "Save or export the active capture to disk in `.sr` (preserving session metadata & markers), `.vcd`, or `.csv` format.",
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "description": "Save or export the active capture to disk in `.sr` (preserving session metadata & markers), `.vcd`, or `.csv` format. Writes a new file: if `path` already exists the call fails and the file is left untouched, unless `overwrite: true` is passed, which replaces it.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
                 "required": ["path"],
                 "properties": {
-                    "path": { "type": "string" },
-                    "format": { "type": "string", "enum": ["sr", "vcd", "csv"], "default": "sr" }
+                    "path": { "type": "string", "description": "Output file path" },
+                    "format": { "type": "string", "enum": ["sr", "vcd", "csv"], "default": "sr" },
+                    "overwrite": { "type": "boolean", "default": false, "description": "Replace `path` if it already exists. Without it an existing file is never modified." }
                 }
             }
         },
@@ -1461,7 +1981,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_decoders",
-            "description": "List all Tier-1 compiled native Rust decoders (`uart`, `spi`, `i2c`, `can`, `onewire`, including `emitted_frame_types`, channel & option schemas) and Tier-2 hot-loaded JavaScript decoders/HLAs.",
+            "description": "List all Tier-1 compiled native Rust decoders (`uart`, `spi`, `i2c`, `can` incl. CAN FD, `onewire`, `i2s`, `swd`), each with the `emitted_frame_types` it can produce and its channel & option schemas, and Tier-2 hot-loaded JavaScript decoders/HLAs.",
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": { "type": "object", "properties": {} }
         },
@@ -1492,14 +2012,15 @@ fn tool_definitions() -> Value {
                     "query": { "type": "string", "description": "Case-insensitive substring search across frame type, label, and JSON fields" },
                     "format": { "type": "string", "enum": ["full", "compact", "summary"], "default": "full", "description": "'compact' returns tabular rows [start, end, start_us, type, label, severity]; 'summary' returns counts + uart_text only" },
                     "offset": { "type": "integer", "minimum": 0, "default": 0 },
-                    "limit": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 200 }
+                    "limit": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 200 },
+                    "max_frames": { "type": "integer", "minimum": 1, "maximum": 5000000, "default": 1000000, "description": "Frame cap for the decoder itself (before filtering and paging). When it is reached the result has `truncated: true` and `truncation` says how far the decoder got; decode the rest with `start_sample`." }
                 }
             }
         },
         {
             "name": "export_decoded",
-            "description": "Run a native or JS/HLA decoder and export all matching decoded frames directly to disk as `.csv`, `.json`, or `.md` without flooding LLM context.",
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "description": "Run a native or JS/HLA decoder and export all matching decoded frames directly to disk as `.csv`, `.json`, or `.md` without flooding LLM context. Writes a new file: if `path` already exists the call fails and the file is left untouched, unless `overwrite: true` is passed, which replaces it.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
                 "required": ["decoder", "path"],
@@ -1507,6 +2028,7 @@ fn tool_definitions() -> Value {
                     "decoder": { "type": "string" },
                     "path": { "type": "string", "description": "Output file path" },
                     "format": { "type": "string", "enum": ["csv", "json", "md"], "default": "csv" },
+                    "overwrite": { "type": "boolean", "default": false, "description": "Replace `path` if it already exists. Without it an existing file is never modified." },
                     "channels": { "type": "object" },
                     "options": { "type": "object" },
                     "input_decoder": { "type": "string" },
@@ -1521,7 +2043,8 @@ fn tool_definitions() -> Value {
                             { "type": "array", "items": { "type": "string", "enum": ["normal", "info", "warning", "error"] } }
                         ]
                     },
-                    "query": { "type": "string" }
+                    "query": { "type": "string" },
+                    "max_frames": { "type": "integer", "minimum": 1, "maximum": 5000000, "default": 1000000, "description": "Frame cap for the decoder. When it is reached the frames decoded so far are still exported, and the result has `truncated: true` and `truncation`." }
                 }
             }
         },
@@ -1544,7 +2067,8 @@ fn tool_definitions() -> Value {
                     "end_sample": { "type": "integer", "minimum": 0 },
                     "frame_type": { "type": "string" },
                     "format": { "type": "string", "enum": ["full", "compact", "summary"], "default": "full" },
-                    "limit": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 200 }
+                    "limit": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 200 },
+                    "max_frames": { "type": "integer", "minimum": 1, "maximum": 5000000, "default": 1000000, "description": "Frame cap for a native decoder the script is stacked on" }
                 }
             }
         },
@@ -1592,4 +2116,81 @@ fn tool_definitions() -> Value {
             }
         }
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_sample_cap_comes_from_the_environment_value_or_the_default() {
+        assert_eq!(max_capture_samples_from(None), DEFAULT_MAX_CAPTURE_SAMPLES);
+        assert_eq!(max_capture_samples_from(Some("1000")), 1000);
+        assert_eq!(max_capture_samples_from(Some(" 2_000_000_000 ")), 2_000_000_000);
+        for invalid in ["", "0", "-5", "lots", "1e9"] {
+            assert_eq!(
+                max_capture_samples_from(Some(invalid)),
+                DEFAULT_MAX_CAPTURE_SAMPLES,
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn version_negotiation_prefers_the_request_then_the_latest_supported() {
+        assert_eq!(negotiate_protocol_version(Some("2025-03-26")), "2025-03-26");
+        assert_eq!(negotiate_protocol_version(Some("2030-01-01")), "2025-06-18");
+        assert_eq!(negotiate_protocol_version(Some("")), "2025-06-18");
+        // No version at all: treated as the first MCP revision, as before.
+        assert_eq!(negotiate_protocol_version(None), "2024-11-05");
+    }
+
+    #[test]
+    fn only_pings_and_cancellations_jump_the_queue_while_a_request_runs() {
+        let cancel = json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": { "requestId": "abc", "reason": "stop" }
+        });
+        assert_eq!(classify_while_busy(&cancel), BusyAction::Cancel(json!("abc")));
+        assert_eq!(
+            classify_while_busy(&json!({ "jsonrpc": "2.0", "id": 4, "method": "ping" })),
+            BusyAction::Ping(json!(4))
+        );
+        // Malformed cancellations are ignored rather than queued or answered.
+        for malformed in [
+            json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" }),
+            json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {} }),
+            json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": null } }),
+        ] {
+            assert_eq!(classify_while_busy(&malformed), BusyAction::Ignore, "{malformed}");
+        }
+        // Everything else keeps its place in line, including invalid messages, which get
+        // their error response when their turn comes.
+        for queued in [
+            json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            json!({ "jsonrpc": "1.0", "id": 6, "method": "ping" }),
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "notifications/cancelled", "params": { "requestId": 1 } }),
+            json!([{ "jsonrpc": "2.0", "id": 8, "method": "ping" }]),
+            json!("ping"),
+        ] {
+            assert_eq!(classify_while_busy(&queued), BusyAction::Queue, "{queued}");
+        }
+    }
+
+    #[test]
+    fn a_cancellation_never_removes_a_queued_initialize() {
+        let mut backlog: VecDeque<Value> = VecDeque::from(vec![
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }),
+        ]);
+        drop_queued_request(&mut backlog, &json!(1));
+        assert_eq!(backlog.len(), 3);
+        drop_queued_request(&mut backlog, &json!(2));
+        drop_queued_request(&mut backlog, &json!("2"));
+        drop_queued_request(&mut backlog, &json!(99));
+        let ids: Vec<&Value> = backlog.iter().map(|m| &m["id"]).collect();
+        assert_eq!(ids, vec![&json!(1), &json!(3)]);
+    }
 }

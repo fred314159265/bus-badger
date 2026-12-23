@@ -1,5 +1,6 @@
-import { useEffect, useRef } from "react";
+import { useRef } from "react";
 import { Plus, Trash2, X } from "lucide-react";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 import type {
   ChannelConfig,
   TriggerCondition,
@@ -9,6 +10,12 @@ import type {
 interface TriggerMatrixDrawerProps {
   channels: ChannelConfig[];
   trigger: TriggerPipelineConfig;
+  /**
+   * Stage limit reported by the selected device (`capabilities.triggers.max_stages`).
+   * `0` means the device has no trigger engine; `null` means it is not known yet.
+   */
+  maxStages: number | null;
+  deviceName: string;
   onChange: (next: TriggerPipelineConfig) => void;
   onClose: () => void;
 }
@@ -27,21 +34,20 @@ const COND_GLYPH: Record<TriggerCondition, string> = {
 export function TriggerMatrixDrawer({
   channels,
   trigger,
+  maxStages,
+  deviceName,
   onChange,
   onClose,
 }: TriggerMatrixDrawerProps) {
   const drawerRef = useRef<HTMLElement>(null);
+  // Focus moves into the drawer on open, Tab wraps inside it, and focus returns on close.
+  useFocusTrap(drawerRef);
 
-  useEffect(() => {
-    const previouslyFocused = document.activeElement as HTMLElement | null;
-    const focusTarget =
-      drawerRef.current?.querySelector<HTMLElement>("button, input, select, [tabIndex]") ??
-      drawerRef.current;
-    focusTarget?.focus?.();
-    return () => {
-      previouslyFocused?.focus?.();
-    };
-  }, []);
+  const triggerUnsupported = maxStages === 0;
+  // Always keep one editable row; unknown capabilities are treated as a single stage.
+  const stageLimit = Math.max(1, maxStages ?? 1);
+  const canAddStage = !triggerUnsupported && trigger.stages.length < stageLimit;
+  const overLimit = !triggerUnsupported && trigger.stages.length > stageLimit;
 
   const activeChannels = channels.slice(0, Math.min(channels.length, 16));
 
@@ -62,7 +68,7 @@ export function TriggerMatrixDrawer({
   };
 
   const addStage = () => {
-    if (trigger.stages.length >= 16) return;
+    if (!canAddStage) return;
     onChange({
       ...trigger,
       enabled: true,
@@ -70,7 +76,6 @@ export function TriggerMatrixDrawer({
         ...trigger.stages,
         {
           id: `S${trigger.stages.length + 1}`,
-          logic: "AND",
           repeatCount: 1,
           conditions: {},
         },
@@ -86,18 +91,11 @@ export function TriggerMatrixDrawer({
     onChange({ ...trigger, stages });
   };
 
-  const toggleLogic = (idx: number) => {
-    const stages = trigger.stages.map((st, i) =>
-      i === idx ? { ...st, logic: st.logic === "AND" ? ("OR" as const) : ("AND" as const) } : st
-    );
-    onChange({ ...trigger, stages });
-  };
-
   const clearAll = () => {
     onChange({
       ...trigger,
       enabled: false,
-      stages: [{ id: "S1", logic: "AND", repeatCount: 1, conditions: {} }],
+      stages: [{ id: "S1", repeatCount: 1, conditions: {} }],
     });
   };
 
@@ -106,13 +104,14 @@ export function TriggerMatrixDrawer({
       ref={drawerRef}
       className="trigger-matrix-drawer"
       role="dialog"
-      aria-label="16-Stage Hardware Trigger Matrix"
+      aria-label="Hardware Trigger Matrix"
       tabIndex={-1}
     >
       <div className="trigger-matrix-header">
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <span style={{ fontWeight: 600, fontSize: 12 }}>
-            Hardware Trigger Matrix ({trigger.stages.length} / 16 Stages)
+            Hardware Trigger Matrix ({trigger.stages.length} / {stageLimit}{" "}
+            {stageLimit === 1 ? "Stage" : "Stages"})
           </span>
           <label
             style={{
@@ -144,7 +143,14 @@ export function TriggerMatrixDrawer({
             type="button"
             className="btn-chip"
             onClick={addStage}
-            disabled={trigger.stages.length >= 16}
+            disabled={!canAddStage}
+            title={
+              canAddStage
+                ? "Add a sequential trigger stage"
+                : triggerUnsupported
+                  ? `${deviceName} has no trigger engine`
+                  : `${deviceName} supports at most ${stageLimit} trigger stage${stageLimit === 1 ? "" : "s"}`
+            }
           >
             <Plus size={12} /> Add Stage
           </button>
@@ -162,12 +168,20 @@ export function TriggerMatrixDrawer({
         </div>
       </div>
 
+      <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.5 }} role="note">
+        {triggerUnsupported
+          ? `${deviceName} has no trigger engine — these conditions are not applied to its captures.`
+          : "All conditions in a stage must match at the same time; stages are matched in order."}
+        {overLimit
+          ? ` Only the first ${stageLimit} stage${stageLimit === 1 ? "" : "s"} can be sent to ${deviceName}.`
+          : ""}
+      </div>
+
       <div className="trigger-matrix-table-wrap">
         <table className="trigger-matrix-table">
           <thead>
             <tr>
               <th style={{ width: 54 }}>Stage</th>
-              <th style={{ width: 52 }}>Logic</th>
               {activeChannels.map((ch) => (
                 <th key={ch.index} title={ch.name}>
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
@@ -191,16 +205,6 @@ export function TriggerMatrixDrawer({
               <tr key={st.id}>
                 <td className="mono" style={{ fontWeight: 600 }}>
                   {st.id}
-                </td>
-                <td>
-                  <button
-                    type="button"
-                    className="config-inline-chip"
-                    onClick={() => toggleLogic(sIdx)}
-                    title="Toggle AND / OR stage match logic"
-                  >
-                    {st.logic}
-                  </button>
                 </td>
                 {activeChannels.map((ch) => {
                   const cond = st.conditions[ch.index] ?? "X";

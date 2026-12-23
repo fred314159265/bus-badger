@@ -28,7 +28,6 @@ fn run_cli_json(args: &[&str]) -> Value {
 fn cli_end_to_end_doctor_devices_capture_info_glitches_and_decoders() {
     // 1. `doctor --json` verifies all 3 drivers and all 6 bundled DSLogic FPGA bitstreams
     let doctor = run_cli_json(&["doctor", "--json"]);
-    assert_eq!(doctor["ok"], Value::Bool(true));
     let bitstreams = doctor["dslogic_bitstreams"].as_array().unwrap();
     assert_eq!(bitstreams.len(), 6);
     for b in bitstreams {
@@ -36,6 +35,25 @@ fn cli_end_to_end_doctor_devices_capture_info_glitches_and_decoders() {
         assert!(b["size_bytes"].as_u64().unwrap() > 100_000);
     }
     assert!(doctor["fx2lafw_profiles"].as_array().unwrap().len() >= 6);
+    // `ok` comes from the drivers' own checks. Whether it is true depends on the machine
+    // running the test (an analyzer may be plugged in and busy, or USB enumeration may be
+    // unavailable), so assert that it is consistent with the reported problems instead.
+    let scan_errors = doctor["scan_errors"].as_array().unwrap();
+    let issues = doctor["issues"].as_array().unwrap();
+    assert_eq!(
+        doctor["ok"],
+        Value::Bool(scan_errors.is_empty() && issues.is_empty()),
+        "`ok` must be true exactly when nothing is reported: {doctor}"
+    );
+    let driver_diags = doctor["driver_diagnostics"].as_array().unwrap();
+    assert_eq!(driver_diags.len(), 3);
+    let demo_check = doctor["device_checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["device_id"] == "demo:default")
+        .expect("demo device must be probed");
+    assert_eq!(demo_check["status"], "ok");
 
     // 2. `devices --json` lists demo, dslogic, fx2lafw drivers
     let devices = run_cli_json(&["devices", "--json"]);
@@ -503,4 +521,518 @@ fn cli_doctor_bundle_writes_valid_zip() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn cli_doctor_prints_the_packaged_udev_rules() {
+    let out = Command::new(cli_bin())
+        .args(["doctor", "--print-udev-rules"])
+        .output()
+        .expect("failed to execute bus-badger-cli");
+    assert!(out.status.success());
+    let printed = String::from_utf8(out.stdout).unwrap();
+
+    // Byte-identical to the file packagers ship, so piping it to /etc/udev/rules.d works.
+    let packaged = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packaging/linux/60-bus-badger.rules"),
+    )
+    .expect("packaging/linux/60-bus-badger.rules must exist")
+    // The file is pinned to LF by packaging/.gitattributes; tolerate a converted checkout.
+    .replace("\r\n", "\n");
+    assert_eq!(printed, packaged);
+    assert!(!printed.contains('\r'), "udev rules must use LF line endings");
+
+    assert!(printed.contains("TAG+=\"uaccess\""));
+    assert!(!printed.contains("0666"));
+    assert!(printed.contains("ATTR{idVendor}==\"2a0e\""));
+
+    // It is a standalone action: combining it with report flags is a usage error.
+    let conflict = Command::new(cli_bin())
+        .args(["doctor", "--print-udev-rules", "--json"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+}
+
+struct CliRun {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_cli(args: &[&str]) -> CliRun {
+    let out = Command::new(cli_bin())
+        .args(args)
+        .output()
+        .expect("failed to execute bus-badger-cli");
+    CliRun {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// A fresh scratch directory holding one demo capture saved as `.sr`.
+fn demo_capture(tag: &str) -> (PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("bus_badger_cli_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sr = dir.join("demo.sr").to_string_lossy().to_string();
+    run_cli_json(&["capture", "--device", "demo", "--samples", "200000", "-o", &sr, "--json"]);
+    (dir, sr)
+}
+
+#[test]
+fn cli_glitches_accepts_the_documented_hyphenated_mode_names() {
+    let (dir, sr) = demo_capture("glitch_modes");
+    let count = |mode: &str| -> u64 {
+        let out = run_cli_json(&["glitches", &sr, "--channels", "7", "--mode", mode, "--json"]);
+        out["count"].as_u64().unwrap()
+    };
+
+    // The README documents `--mode single-sample`; it used to be rejected.
+    let single = count("single");
+    assert!(single >= 1);
+    for alias in ["single-sample", "single_sample"] {
+        assert_eq!(count(alias), single, "{alias}");
+    }
+    let runt = count("runt");
+    for alias in ["runt-ratio", "runt_ratio"] {
+        assert_eq!(count(alias), runt, "{alias}");
+    }
+    let max_ns = count("max-ns");
+    for alias in ["max_ns", "max-width-ns", "max_width_ns"] {
+        assert_eq!(count(alias), max_ns, "{alias}");
+    }
+    let max_samples = count("max-samples");
+    for alias in ["max_samples", "max-width-samples", "max_width_samples"] {
+        assert_eq!(count(alias), max_samples, "{alias}");
+    }
+
+    let bad = run_cli(&["glitches", &sr, "--mode", "sideways"]);
+    assert_eq!(bad.code, Some(1));
+    assert!(bad.stderr.contains("unsupported glitch mode 'sideways'"), "{}", bad.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_capture_reports_warnings_on_stderr_in_text_mode() {
+    // The demo generator has no trigger support, so a trigger produces a warning.
+    let args = ["capture", "--device", "demo", "--samples", "2000", "--trigger", "0=r"];
+    let text = run_cli(&args);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert!(
+        text.stderr.contains("warning: ")
+            && text.stderr.contains("trigger specification was ignored"),
+        "the capture warning must reach the user: stderr={:?}",
+        text.stderr
+    );
+    assert!(!text.stdout.contains("warning"), "stdout stays clean: {}", text.stdout);
+    assert!(text.stdout.contains("Samples: 2000"));
+
+    // JSON mode carries the same warnings in the document instead.
+    let mut json_args = args.to_vec();
+    json_args.push("--json");
+    let json = run_cli_json(&json_args);
+    let warnings = json["warnings"].as_array().expect("warnings array");
+    assert!(warnings
+        .iter()
+        .any(|w| w.as_str().unwrap().contains("trigger specification was ignored")));
+
+    // No warning, no noise.
+    let quiet = run_cli(&["capture", "--device", "demo", "--samples", "2000"]);
+    assert_eq!(quiet.code, Some(0));
+    assert!(!quiet.stderr.contains("warning"), "{}", quiet.stderr);
+}
+
+#[test]
+fn cli_errors_are_json_documents_when_json_is_requested() {
+    // Runtime failure with --json: stdout is a JSON error document, exit code 1.
+    let failed = run_cli(&["info", "/definitely/not/here.sr", "--json"]);
+    assert_eq!(failed.code, Some(1));
+    let doc: Value = serde_json::from_str(&failed.stdout)
+        .unwrap_or_else(|e| panic!("stdout must be JSON ({e}): {:?}", failed.stdout));
+    assert_eq!(doc["ok"], Value::Bool(false));
+    assert_eq!(doc["error"]["kind"], "error");
+    assert!(!doc["error"]["message"].as_str().unwrap().is_empty());
+    assert!(!doc["error"]["causes"].as_array().unwrap().is_empty());
+    assert!(!failed.stderr.contains("Error:"), "{}", failed.stderr);
+
+    // Same failure without --json: plain text on stderr, nothing on stdout.
+    let plain = run_cli(&["info", "/definitely/not/here.sr"]);
+    assert_eq!(plain.code, Some(1));
+    assert!(plain.stdout.is_empty(), "{}", plain.stdout);
+    assert!(plain.stderr.starts_with("Error: "), "{}", plain.stderr);
+
+    // Other subcommands follow the same rule.
+    for args in [
+        vec!["capture", "--device", "no-such-device", "--json"],
+        vec!["decode", "/definitely/not/here.sr", "--decoder", "uart", "--json"],
+        vec!["doctor", "--include-capture", "capture.sr", "--json"],
+        vec!["capture", "--trigger-timeout", "0.2s", "--json"],
+    ] {
+        let run = run_cli(&args);
+        assert_eq!(run.code, Some(1), "{args:?}: {}", run.stderr);
+        let doc: Value = serde_json::from_str(&run.stdout)
+            .unwrap_or_else(|e| panic!("{args:?}: stdout must be JSON ({e}): {:?}", run.stdout));
+        assert_eq!(doc["ok"], Value::Bool(false), "{args:?}");
+    }
+
+    // Argument errors keep clap's exit code 2 and are JSON too when --json was passed.
+    let usage = run_cli(&["capture", "--rate", "fast", "--json"]);
+    assert_eq!(usage.code, Some(2));
+    let doc: Value = serde_json::from_str(&usage.stdout).expect("usage error as JSON");
+    assert_eq!(doc["error"]["kind"], "usage");
+    assert!(doc["error"]["message"].as_str().unwrap().contains("--rate"));
+    let usage_plain = run_cli(&["capture", "--rate", "fast"]);
+    assert_eq!(usage_plain.code, Some(2));
+    assert!(usage_plain.stdout.is_empty());
+    assert!(usage_plain.stderr.contains("--rate"));
+
+    // Help is not an error, with or without --json.
+    let help = run_cli(&["capture", "--help", "--json"]);
+    assert_eq!(help.code, Some(0));
+    assert!(help.stdout.contains("--trigger-timeout"));
+}
+
+#[test]
+fn cli_convert_exports_an_existing_capture_and_never_clobbers_by_default() {
+    let (dir, sr) = demo_capture("convert");
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+
+    let vcd = path("out.vcd");
+    let summary = run_cli_json(&["convert", &sr, &vcd, "--json"]);
+    assert_eq!(summary["format"], "vcd");
+    assert_eq!(summary["sample_count"], 200_000);
+    assert_eq!(summary["num_channels"], 8);
+    let vcd_text = std::fs::read_to_string(&vcd).unwrap();
+    assert!(vcd_text.contains("$timescale") && vcd_text.contains("$enddefinitions"));
+
+    let csv = path("out.csv");
+    let text = run_cli(&["convert", &sr, &csv]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert!(text.stdout.starts_with("Converted "), "{}", text.stdout);
+    assert!(std::fs::metadata(&csv).unwrap().len() > 0);
+
+    // `--format` overrides the extension; .sr to .sr keeps the capture intact.
+    let odd = path("out.dat");
+    run_cli_json(&["convert", &sr, &odd, "--format", "sr", "--json"]);
+    let info = run_cli_json(&["info", &odd, "--json"]);
+    assert_eq!(info["sample_count"], 200_000);
+    assert_eq!(info["sample_rate"], 1_000_000);
+
+    // An existing output is left alone unless --force is passed.
+    std::fs::write(&csv, "precious").unwrap();
+    let refused = run_cli(&["convert", &sr, &csv]);
+    assert_eq!(refused.code, Some(1));
+    assert!(refused.stderr.contains("refusing to overwrite existing file"), "{}", refused.stderr);
+    assert!(refused.stderr.contains("--force"), "{}", refused.stderr);
+    assert_eq!(std::fs::read_to_string(&csv).unwrap(), "precious");
+    // That includes converting a file onto itself.
+    let onto_itself = run_cli(&["convert", &sr, &sr]);
+    assert_eq!(onto_itself.code, Some(1));
+    assert_eq!(run_cli_json(&["info", &sr, "--json"])["sample_count"], 200_000);
+
+    let forced = run_cli(&["convert", &sr, &csv, "--force"]);
+    assert_eq!(forced.code, Some(0), "{}", forced.stderr);
+    assert_ne!(std::fs::read_to_string(&csv).unwrap(), "precious");
+
+    // Unknown or missing formats fail without leaving a file behind.
+    let no_ext = path("noext");
+    let run = run_cli(&["convert", &sr, &no_ext]);
+    assert_eq!(run.code, Some(1));
+    assert!(run.stderr.contains("cannot infer the output format"), "{}", run.stderr);
+    let bad = path("out.wav");
+    let run = run_cli(&["convert", &sr, &bad]);
+    assert_eq!(run.code, Some(1));
+    assert!(run.stderr.contains("unsupported export format 'wav'"), "{}", run.stderr);
+    assert!(!std::path::Path::new(&no_ext).exists() && !std::path::Path::new(&bad).exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_capture_accepts_a_trigger_timeout() {
+    let ok = run_cli(&["capture", "--device", "demo", "--samples", "2000", "--trigger-timeout", "30s"]);
+    assert_eq!(ok.code, Some(0), "{}", ok.stderr);
+
+    let too_short = run_cli(&["capture", "--device", "demo", "--trigger-timeout", "250ms"]);
+    assert_eq!(too_short.code, Some(1));
+    assert!(too_short.stderr.contains("the minimum is 1s"), "{}", too_short.stderr);
+
+    let twice = run_cli(&[
+        "capture", "--device", "demo", "--trigger-timeout", "30s",
+        "--option", "trigger_timeout_ms=5000",
+    ]);
+    assert_eq!(twice.code, Some(1));
+    assert!(twice.stderr.contains("pass only one"), "{}", twice.stderr);
+}
+
+/// A sigrok `.sr` archive with one logic channel, four samples, and no `samplerate` line.
+fn sr_without_sample_rate() -> Vec<u8> {
+    use std::io::Write;
+    let metadata = "[global]\nsigrok version=0.5.2\n\n[device 1]\ncapturefile=logic-1\n\
+                    total probes=1\nprobe1=A\nunitsize=1\n";
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let members: [(&str, &[u8]); 3] = [
+        ("version", b"2"),
+        ("metadata", metadata.as_bytes()),
+        ("logic-1-1", &[0, 1, 0, 1]),
+    ];
+    for (name, data) in members {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(data).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[test]
+fn problems_found_while_loading_a_file_are_shown_to_the_user() {
+    let dir = std::env::temp_dir().join(format!("bus_badger_cli_load_warn_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("no_rate.sr").to_string_lossy().to_string();
+    std::fs::write(&path, sr_without_sample_rate()).unwrap();
+
+    // Text mode: the warning goes to stderr, for every command that reads a capture.
+    for args in [
+        vec!["info", path.as_str()],
+        vec!["edges", path.as_str(), "--channel", "0"],
+        vec!["glitches", path.as_str()],
+    ] {
+        let run = run_cli(&args);
+        assert_eq!(run.code, Some(0), "{args:?}: {}", run.stderr);
+        assert!(
+            run.stderr.contains("warning:") && run.stderr.contains("sample rate"),
+            "{args:?}: {}",
+            run.stderr
+        );
+    }
+
+    // `info --json` carries it in the document instead of printing it twice.
+    let json = run_cli(&["info", path.as_str(), "--json"]);
+    assert_eq!(json.code, Some(0), "{}", json.stderr);
+    let doc: Value = serde_json::from_str(&json.stdout).expect("info JSON");
+    assert_eq!(doc["warnings"].as_array().unwrap().len(), 1);
+    assert!(!json.stderr.contains("warning:"), "{}", json.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------
+// decode: --max-frames, progress, Ctrl+C
+// ---------------------------------------------------------------------------------------
+
+/// The demo capture's PWM channel read as UART: a frame every 100 samples, so there is
+/// plenty to cut off.
+const BUSY_DECODE: [&str; 7] = ["-d", "uart", "-c", "rx=7", "--option", "baud=115200", "--limit=3"];
+
+#[test]
+fn cli_decode_max_frames_stops_the_decoder_and_says_the_output_is_incomplete() {
+    let (dir, sr) = demo_capture("decode_max_frames");
+    let decode = |extra: &[&str]| {
+        let mut args = vec!["decode", sr.as_str()];
+        args.extend(BUSY_DECODE);
+        args.extend(extra);
+        run_cli(&args)
+    };
+
+    // Without a cap: everything, no note.
+    let complete = decode(&["--json"]);
+    assert_eq!(complete.code, Some(0), "{}", complete.stderr);
+    let doc: Value = serde_json::from_str(&complete.stdout).expect("JSON");
+    assert_eq!(doc["truncated"], false);
+    assert!(doc.get("truncation").is_none(), "{doc}");
+    let total = doc["total_frames"].as_u64().unwrap();
+    assert!(total > 1000, "{doc}");
+    assert!(complete.stderr.is_empty(), "{}", complete.stderr);
+
+    // With a cap: the first frames, marked as truncated in the JSON and noted on stderr.
+    let capped = decode(&["--max-frames", "5", "--json"]);
+    assert_eq!(capped.code, Some(0), "{}", capped.stderr);
+    let doc: Value = serde_json::from_str(&capped.stdout).expect("JSON");
+    assert_eq!(doc["truncated"], true, "{doc}");
+    assert_eq!(doc["truncation"]["reason"], "frame_limit", "{doc}");
+    assert_eq!(doc["truncation"]["max_frames"], 5, "{doc}");
+    assert_eq!(doc["total_frames"], 5, "{doc}");
+    assert_eq!(doc["returned_frames"], 3, "{doc}");
+    assert!(
+        doc["truncation"]["decoded_until_sample"].as_u64().unwrap() < 200_000,
+        "{doc}"
+    );
+    assert!(capped.stderr.contains("--max-frames 5"), "{}", capped.stderr);
+    assert!(capped.stderr.contains("incomplete"), "{}", capped.stderr);
+
+    // The same in text mode: the note is on stderr, the frames on stdout.
+    let text = decode(&["--max-frames", "5"]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert!(text.stdout.contains("5 frame(s) (3 shown)"), "{}", text.stdout);
+    assert!(text.stderr.contains("--max-frames 5"), "{}", text.stderr);
+
+    // A cap of zero frames is a usage error, as JSON when asked for.
+    let zero = decode(&["--max-frames", "0", "--json"]);
+    assert_eq!(zero.code, Some(2));
+    let doc: Value = serde_json::from_str(&zero.stdout).expect("usage error as JSON");
+    assert_eq!(doc["error"]["kind"], "usage");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_decode_progress_goes_to_stderr_and_only_when_asked_for_or_on_a_terminal() {
+    let (dir, sr) = demo_capture("decode_progress");
+    let decode = |extra: &[&str]| {
+        let mut args = vec!["decode", sr.as_str()];
+        args.extend(BUSY_DECODE);
+        args.extend(extra);
+        run_cli(&args)
+    };
+
+    // stderr is a pipe here, so the default (`auto`) shows nothing.
+    let quiet = decode(&["--json"]);
+    assert_eq!(quiet.code, Some(0));
+    assert!(!quiet.stderr.contains("Decoding"), "{}", quiet.stderr);
+
+    // `always` reports as plain lines, and stdout is still exactly one JSON document.
+    let shown = decode(&["--progress", "always", "--json"]);
+    assert_eq!(shown.code, Some(0));
+    assert!(
+        shown.stderr.lines().any(|l| l.starts_with("Decoding: 0% (sample 0 of 200000")),
+        "{}",
+        shown.stderr
+    );
+    assert!(!shown.stderr.contains('\r'), "no in-place updates off a terminal");
+    let doc: Value = serde_json::from_str(&shown.stdout).expect("JSON");
+    assert_eq!(doc["truncated"], false);
+
+    let never = decode(&["--progress", "never"]);
+    assert_eq!(never.code, Some(0));
+    assert!(never.stderr.is_empty(), "{}", never.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ctrl+C during `decode`, without depending on timing.
+///
+/// The script decoder is given as a FIFO. Opening it for writing here returns once the CLI
+/// has opened it for reading, which it does after installing its Ctrl+C handling and
+/// loading the capture; it then waits for the script text. The test sends SIGINT, waits for
+/// the CLI to acknowledge it on stderr, and only then delivers the script. The decode that
+/// follows starts with the interrupt already requested and has to stop cleanly.
+#[cfg(unix)]
+#[test]
+fn cli_decode_interrupted_by_ctrl_c_prints_what_it_has_and_exits_130() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    const SCRIPT: &str = r#"
+const meta = {
+    id: "seen_bytes", name: "Seen bytes", kind: "hla", input_decoder: "uart",
+    channels: [], options: []
+};
+function decode(ctx) {
+    for (const f of ctx.frames) {
+        ctx.emit({ start: f.start_sample, end: f.end_sample, type: "seen", label: "seen", fields: {} });
+    }
+}
+"#;
+
+    let (dir, sr) = demo_capture("decode_interrupt");
+    for json in [true, false] {
+        let fifo = dir.join(format!("script_{json}.js"));
+        assert!(Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success());
+        let mut args = vec![
+            "decode", sr.as_str(), "--script", fifo.to_str().unwrap(),
+            "--input-channel", "rx=7", "--input-option", "baud=115200",
+        ];
+        if json {
+            args.push("--json");
+        }
+        let mut child = Command::new(cli_bin())
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to start bus-badger-cli");
+        let pid = child.id().to_string();
+
+        // Should the CLI never get as far as reading the script, do not hang: end it and
+        // open the FIFO's other end so that the open below returns.
+        let done = Arc::new(AtomicBool::new(false));
+        let watchdog = {
+            let (done, fifo, pid) = (Arc::clone(&done), fifo.clone(), pid.clone());
+            std::thread::spawn(move || {
+                for _ in 0..600 {
+                    if done.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                let _ = Command::new("kill").args(["-KILL", &pid]).status();
+                let _ = std::fs::File::open(&fifo);
+            })
+        };
+
+        let mut script_pipe = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo)
+            .expect("open the script FIFO");
+        assert!(Command::new("kill").args(["-INT", &pid]).status().expect("kill").success());
+
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut acknowledged = false;
+        let mut line = String::new();
+        while stderr.read_line(&mut line).expect("read stderr") > 0 {
+            if line.contains("Interrupted: stopping") {
+                acknowledged = true;
+                break;
+            }
+            line.clear();
+        }
+        assert!(acknowledged, "the CLI did not acknowledge Ctrl+C");
+
+        script_pipe.write_all(SCRIPT.as_bytes()).unwrap();
+        drop(script_pipe);
+
+        let mut stdout = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
+        let mut rest = String::new();
+        stderr.read_to_string(&mut rest).unwrap();
+        let status = child.wait().unwrap();
+        done.store(true, Ordering::SeqCst);
+        watchdog.join().unwrap();
+
+        assert_eq!(status.code(), Some(130), "json={json}\nstdout: {stdout}\nstderr: {rest}");
+        assert!(
+            rest.contains("Interrupted: decoding stopped at sample 0 of 200000 (0 frame(s) decoded)"),
+            "json={json}: {rest}"
+        );
+        assert!(rest.contains("incomplete"), "json={json}: {rest}");
+        assert!(!rest.contains("Error"), "json={json}: {rest}");
+        if json {
+            // Exactly one JSON document, and it says why it is short.
+            let doc: Value = serde_json::from_str(&stdout)
+                .unwrap_or_else(|e| panic!("stdout must be JSON ({e}): {stdout:?}"));
+            assert_eq!(doc["decoder_id"], "seen_bytes", "{doc}");
+            assert_eq!(doc["truncated"], true, "{doc}");
+            assert_eq!(doc["truncation"]["reason"], "cancelled", "{doc}");
+            assert_eq!(doc["total_frames"], 0, "{doc}");
+            assert!(doc.get("ok").is_none(), "not an error document: {doc}");
+        } else {
+            assert!(stdout.starts_with("Decoder `seen_bytes`: 0 frame(s) (0 shown)"), "{stdout}");
+        }
+    }
+
+    // The same command left alone decodes everything and exits 0.
+    let script = dir.join("script.js");
+    std::fs::write(&script, SCRIPT).unwrap();
+    let complete = run_cli(&[
+        "decode", sr.as_str(), "--script", script.to_str().unwrap(),
+        "--input-channel", "rx=7", "--input-option", "baud=115200", "--json",
+    ]);
+    assert_eq!(complete.code, Some(0), "{}", complete.stderr);
+    let doc: Value = serde_json::from_str(&complete.stdout).expect("JSON");
+    assert_eq!(doc["truncated"], false);
+    assert!(doc["total_frames"].as_u64().unwrap() > 1000, "{doc}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

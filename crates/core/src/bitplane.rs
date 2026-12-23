@@ -381,6 +381,20 @@ impl BitPlane {
         }
     }
 
+    /// Like [`Self::get_word`], but a chunk that cannot be read back is an error instead of `None`.
+    #[inline]
+    pub fn try_get_word(&self, word_idx: usize) -> Result<Option<u64>> {
+        let chunk_idx = word_idx >> BITPLANE_CHUNK_SHIFT;
+        let off = word_idx & BITPLANE_CHUNK_MASK;
+        match self.chunks.get(chunk_idx) {
+            None => Ok(None),
+            Some(BitChunk::Raw(v)) => Ok(v.get(off).copied()),
+            Some(_) => Ok(self.resolve_chunk(chunk_idx)?.get_word(off)),
+        }
+    }
+
+    /// Read a word, treating unreadable chunks as zero. Only for rendering and previews; use
+    /// [`Self::try_get_word`] wherever the value ends up in a result or a file.
     #[inline]
     pub fn word_at(&self, word_idx: usize) -> u64 {
         self.get_word(word_idx).unwrap_or(0)
@@ -775,21 +789,24 @@ impl BitPlane {
         self.total_words = new_total_words;
     }
 
-    /// Flatten all chunks into a single contiguous `Vec<u64>`.
-    pub fn to_vec(&self) -> Vec<u64> {
+    /// Flatten all chunks into a single contiguous `Vec<u64>`, failing if any chunk is unreadable.
+    pub fn try_to_vec(&self) -> Result<Vec<u64>> {
         let mut out = Vec::with_capacity(self.total_words);
         for idx in 0..self.chunks.len() {
-            if let Ok(resolved) = self.resolve_chunk(idx) {
-                match resolved {
-                    ResolvedChunk::Const { value, len } => {
-                        out.resize(out.len() + len, value);
-                    }
-                    ResolvedChunk::Borrowed(s) => out.extend_from_slice(s),
-                    ResolvedChunk::Cached(v) => out.extend_from_slice(&v),
-                }
+            match self.resolve_chunk(idx)? {
+                ResolvedChunk::Const { value, len } => out.resize(out.len() + len, value),
+                ResolvedChunk::Borrowed(s) => out.extend_from_slice(s),
+                ResolvedChunk::Cached(v) => out.extend_from_slice(&v),
             }
         }
-        out
+        Ok(out)
+    }
+
+    /// Infallible variant of [`Self::try_to_vec`]: unreadable chunks become zeros (keeping later
+    /// words at their index).
+    pub fn to_vec(&self) -> Vec<u64> {
+        self.try_to_vec()
+            .unwrap_or_else(|_| (0..self.total_words).map(|i| self.word_at(i)).collect())
     }
 
     // -------------------------------------------------------------------------

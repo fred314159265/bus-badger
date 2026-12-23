@@ -403,6 +403,7 @@ impl DsLogicProfile {
                 hardware_triggers: true,
                 max_stages: 16,
                 supports_pre_trigger_ratio: true,
+                software_triggers: false,
             },
         }
     }

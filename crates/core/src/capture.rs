@@ -1,5 +1,7 @@
 use crate::bitplane::{BitChunk, BitPlane, SpillPayload, BITPLANE_CHUNK_SHIFT, BITPLANE_CHUNK_WORDS};
+use crate::block_reader::BlockReader;
 use crate::error::{CoreError, Result};
+use crate::io::SrLoadWarning;
 use crate::memory::MIN_DISK_FREE_HEADROOM_BYTES;
 use crate::pyramid::{
     bit_at, scan_next_edge_raw, scan_prev_edge_raw, summarize_live_bin, ChannelPyramid,
@@ -36,6 +38,7 @@ pub struct CaptureStore {
     sample_count: u64,
     trigger_sample: Option<u64>,
     stop_reason: Option<String>,
+    load_warnings: Vec<SrLoadWarning>,
     channels: Vec<ChannelInfo>,
     cache: Arc<ChunkReadCache>,
     spool: Option<Arc<ChunkSpool>>,
@@ -57,6 +60,7 @@ impl Clone for CaptureStore {
             sample_count: self.sample_count,
             trigger_sample: self.trigger_sample,
             stop_reason: self.stop_reason.clone(),
+            load_warnings: self.load_warnings.clone(),
             channels: self.channels.clone(),
             cache: fresh_cache,
             spool: self.spool.clone(),
@@ -90,6 +94,7 @@ impl CaptureStore {
             sample_count: 0,
             trigger_sample: None,
             stop_reason: None,
+            load_warnings: Vec::new(),
             channels,
             cache,
             spool: None,
@@ -140,6 +145,20 @@ impl CaptureStore {
 
     pub fn set_stop_reason(&mut self, reason: Option<impl Into<String>>) {
         self.stop_reason = reason.map(Into::into);
+    }
+
+    /// Problems found while loading this capture from a file that did not prevent loading it
+    /// (assumed sample rate, skipped analog channels, ...). Show these to the user.
+    pub fn load_warnings(&self) -> &[SrLoadWarning] {
+        &self.load_warnings
+    }
+
+    pub(crate) fn set_load_warnings(&mut self, warnings: Vec<SrLoadWarning>) {
+        self.load_warnings = warnings;
+    }
+
+    pub(crate) fn planes(&self) -> &[BitPlane] {
+        &self.planes
     }
 
     /// Uncompressed planar payload size in bytes across all channels.
@@ -378,43 +397,51 @@ impl CaptureStore {
     }
 
     /// Append interleaved samples where each sample is a bitmask in `u64` (bit `i` = channel `i`).
+    ///
+    /// Appends nothing if memory runs out; use [`Self::try_push_interleaved_samples`] to find out.
     pub fn push_interleaved_samples(&mut self, samples: &[u64]) {
+        let _ = self.try_push_interleaved_samples(samples);
+    }
+
+    /// Fallible variant of [`Self::push_interleaved_samples`] with multi-channel rollback on OOM.
+    pub fn try_push_interleaved_samples(&mut self, samples: &[u64]) -> Result<()> {
         if samples.is_empty() {
-            return;
+            return Ok(());
         }
         let start = self.sample_count;
         let new_count = start + samples.len() as u64;
         let needed_words = (new_count as usize).div_ceil(64);
         let prev_words = self.planes[0].len_words();
-        for (ch, plane) in self.planes.iter_mut().enumerate() {
-            if plane.try_resize_zero(needed_words).is_err() {
-                for rollback in &mut self.planes[..=ch] {
-                    rollback.truncate_words(prev_words);
-                }
-                self.sync_precomputed_after_truncate();
-                return;
+        let res = self.try_or_samples(samples, start, needed_words);
+        if res.is_err() {
+            for plane in &mut self.planes {
+                plane.truncate_words(prev_words);
             }
+            self.sync_precomputed_after_truncate();
+            return res;
+        }
+        self.sample_count = new_count;
+        self.pyramids.fill(None);
+        Ok(())
+    }
+
+    fn try_or_samples(&mut self, samples: &[u64], start: u64, needed_words: usize) -> Result<()> {
+        for plane in &mut self.planes {
+            plane.try_resize_zero(needed_words)?;
         }
         let n_ch = self.channels.len();
         for (offset, &mask) in samples.iter().enumerate() {
             let idx = start + offset as u64;
-            let word_idx = (idx / 64) as usize;
-            let bit_off = (idx % 64) as u32;
             let mut m = mask;
             while m != 0 {
                 let ch = m.trailing_zeros() as usize;
-                if ch < n_ch && self.planes[ch].try_set_bit(word_idx, bit_off, true).is_err() {
-                    for rollback in &mut self.planes {
-                        rollback.truncate_words(prev_words);
-                    }
-                    self.sync_precomputed_after_truncate();
-                    return;
+                if ch < n_ch {
+                    self.planes[ch].try_set_bit((idx / 64) as usize, (idx % 64) as u32, true)?;
                 }
                 m &= m - 1;
             }
         }
-        self.sample_count = new_count;
-        self.pyramids.fill(None);
+        Ok(())
     }
 
     /// Fast block-transposed append of raw interleaved sigrok sample bytes (`unit_bytes` in `1..=8`).
@@ -422,6 +449,9 @@ impl CaptureStore {
     /// Uses a constant-64-sample fast path (matching >99% of blocks in compressed `.sr` captures)
     /// and a 12-op SWAR 8x8 bit-matrix transpose for active blocks on 1-byte (<=8ch) and
     /// 2-byte (<=16ch) captures.
+    ///
+    /// Appends nothing if memory runs out, which shifts later data; code that ingests more than
+    /// one block must use [`Self::try_push_interleaved_bytes`].
     pub fn push_interleaved_bytes(&mut self, data: &[u8], unit_bytes: usize) {
         let _ = self.try_push_interleaved_bytes(data, unit_bytes);
     }
@@ -803,7 +833,8 @@ impl CaptureStore {
     // Queries & Analysis
     // -------------------------------------------------------------------------
 
-    /// Read logic level (`0` or `1`) at `sample` on `channel`.
+    /// Read logic level (`0` or `1`) at `sample` on `channel`. Fails if a compressed or spilled
+    /// chunk cannot be read back.
     #[inline]
     pub fn sample_at(&self, channel: usize, sample: u64) -> Result<u8> {
         if channel >= self.channels.len() {
@@ -812,10 +843,21 @@ impl CaptureStore {
         if sample >= self.sample_count {
             return Ok(0);
         }
-        Ok(bit_at(&self.planes[channel], sample))
+        let word = self.planes[channel].try_get_word((sample / 64) as usize)?;
+        Ok(word.map_or(0, |w| ((w >> (sample % 64)) & 1) as u8))
+    }
+
+    /// Level of the last sample before word `word_idx` (`> 0`). Kept out of line so that the scan
+    /// loops around the few calls to it stay tight.
+    #[inline(never)]
+    fn level_before_word(&self, channel: usize, word_idx: usize) -> Result<u64> {
+        let word = self.planes[channel].try_get_word(word_idx - 1)?;
+        Ok(word.unwrap_or(0) >> 63)
     }
 
     /// Read all channels at `sample` packed into a `u64` bitmask (bit `i` = channel `i`).
+    ///
+    /// Unreadable chunks read as zero; see [`Self::try_sample_mask_at`].
     #[inline]
     pub fn sample_mask_at(&self, sample: u64) -> u64 {
         if sample >= self.sample_count {
@@ -832,6 +874,21 @@ impl CaptureStore {
         mask
     }
 
+    /// Like [`Self::sample_mask_at`], but fails if a compressed or spilled chunk is unreadable.
+    #[inline]
+    pub fn try_sample_mask_at(&self, sample: u64) -> Result<u64> {
+        if sample >= self.sample_count {
+            return Ok(0);
+        }
+        let mut mask = 0u64;
+        for (ch, plane) in self.planes.iter().enumerate().take(64) {
+            if let Some(w) = plane.try_get_word((sample / 64) as usize)? {
+                mask |= ((w >> (sample % 64)) & 1) << ch;
+            }
+        }
+        Ok(mask)
+    }
+
     /// Copy samples `[start_sample, end_sample)` (clamped to this capture) into a new
     /// `CaptureStore` with the same sample rate and channels. The trigger sample is shifted
     /// into the slice, or dropped when it falls outside the slice.
@@ -842,14 +899,30 @@ impl CaptureStore {
             return CaptureStore::new(self.sample_rate, self.channels.clone());
         }
         let mut out = CaptureStore::new(self.sample_rate, self.channels.clone())?;
+        out.load_warnings = self.load_warnings.clone();
+        let n_ch = self.channels.len();
+        let mut reader = BlockReader::new(&self.planes);
+        let (mut cur, mut next, mut block) = (vec![0; n_ch], vec![0; n_ch], vec![0; n_ch]);
+        let shift = (start % 64) as u32;
+        let last_word = ((end - 1) / 64) as usize;
+        let mut word_idx = (start / 64) as usize;
+        reader.read(word_idx, &mut cur)?;
         let mut pos = start;
         while pos < end {
-            let chunk_len = (end - pos).min(4096) as usize;
-            let chunk: Vec<u64> = (pos..pos + chunk_len as u64)
-                .map(|s| self.sample_mask_at(s))
-                .collect();
-            out.push_interleaved_samples(&chunk);
-            pos += chunk_len as u64;
+            // An output block straddles two source words unless the slice starts on a boundary.
+            if word_idx < last_word {
+                reader.read(word_idx + 1, &mut next)?;
+            } else {
+                next.fill(0);
+            }
+            for ((dst, &lo), &hi) in block.iter_mut().zip(&cur).zip(&next) {
+                *dst = if shift == 0 { lo } else { (lo >> shift) | (hi << (64 - shift)) };
+            }
+            let take = (end - pos).min(64);
+            out.push_planar_block(&block, take)?;
+            std::mem::swap(&mut cur, &mut next);
+            word_idx += 1;
+            pos += take;
         }
         out.set_trigger_sample(
             self.trigger_sample
@@ -862,8 +935,8 @@ impl CaptureStore {
     pub fn channel_words(&self, channel: usize) -> Result<Vec<u64>> {
         self.planes
             .get(channel)
-            .map(BitPlane::to_vec)
-            .ok_or(CoreError::ChannelOutOfRange(channel, self.channels.len()))
+            .ok_or(CoreError::ChannelOutOfRange(channel, self.channels.len()))?
+            .try_to_vec()
     }
 
     /// Access the tiered chunk descriptors for a channel.
@@ -980,7 +1053,7 @@ impl CaptureStore {
             seen += take;
         }
         if rem_bits > 0 {
-            let w = plane.word_at(full_words);
+            let w = plane.try_get_word(full_words)?.unwrap_or(0);
             let mask = (1u64 << rem_bits) - 1;
             let shifted = (w << 1) | prev_bit;
             edges += ((w ^ shifted) & mask).count_ones() as u64;
@@ -1107,7 +1180,7 @@ impl CaptureStore {
                 let const_bit = (const_val & 1) as u8;
                 if chunk_start_sample >= s_start
                     && chunk_start_sample < s_end
-                    && bit_at(plane, chunk_start_sample - 1) != const_bit
+                    && self.level_before_word(channel, chunk_base_word)? != const_bit as u64
                 {
                     edges.push(Edge {
                         sample: chunk_start_sample,
@@ -1138,7 +1211,7 @@ impl CaptureStore {
             } else if lo_off > 0 {
                 (slice[lo_off - 1] >> 63) & 1
             } else {
-                (plane.word_at(first_w_idx - 1) >> 63) & 1
+                self.level_before_word(channel, first_w_idx)?
             };
 
             for (rel, &word) in slice[lo_off..=hi_off].iter().enumerate() {
@@ -1391,7 +1464,7 @@ impl CaptureStore {
         }
         if rem_bits > 0 {
             let mask = (1u64 << rem_bits) - 1;
-            high_samples += (plane.word_at(full_words) & mask).count_ones() as u64;
+            high_samples += (plane.try_get_word(full_words)?.unwrap_or(0) & mask).count_ones() as u64;
         }
 
         let edges = self.edges_in_range(channel, 0, self.sample_count, None)?;
@@ -1590,9 +1663,10 @@ impl CaptureStore {
 }
 
 /// Hacker's Delight 7-3 SWAR 8x8 bit-matrix transpose.
-/// Converts 8 consecutive 8-channel sample bytes packed in LE `u64` into 8 per-channel bytes.
+/// Converts 8 consecutive 8-channel sample bytes packed in LE `u64` into 8 per-channel bytes, and
+/// back (a transpose is its own inverse).
 #[inline]
-fn transpose_8x8(mut x: u64) -> u64 {
+pub(crate) fn transpose_8x8(mut x: u64) -> u64 {
     let t = (x ^ (x >> 7)) & 0x00AA_00AA_00AA_00AA;
     x ^= t ^ (t << 7);
     let t = (x ^ (x >> 14)) & 0x0000_CCCC_0000_CCCC;

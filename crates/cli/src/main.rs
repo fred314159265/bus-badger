@@ -1,11 +1,18 @@
 use anyhow::{anyhow, bail, Context, Result};
 use bus_badger_core::format_sr_samplerate;
 use bus_badger_driver_api::{CaptureConfig, CaptureMode};
-use bus_badger_mcp::{run_stdio_server, SessionEngine};
+use bus_badger_decoders::DecodeProgress;
+use bus_badger_mcp::{
+    run_stdio_server, DecodeQuery, DecodeRunControl, SessionEngine, SessionError,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
@@ -22,6 +29,16 @@ struct Cli {
 enum ModeArg {
     Stream,
     Buffer,
+}
+
+/// When `decode` reports its progress on stderr.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ProgressArg {
+    /// When stderr is a terminal and the decode has been running for over a second
+    Auto,
+    /// From the start; one line per update when stderr is not a terminal
+    Always,
+    Never,
 }
 
 #[derive(Subcommand)]
@@ -124,6 +141,11 @@ enum Commands {
         #[arg(long = "pre-trigger", default_value_t = 0.1)]
         pre_trigger: f32,
 
+        /// How long to wait for the trigger before giving up, e.g. `30s`, `2m`, `1500ms`
+        /// (a bare number is seconds; minimum 1s). Sets the driver option `trigger_timeout_ms`.
+        #[arg(long = "trigger-timeout", value_name = "DURATION")]
+        trigger_timeout: Option<String>,
+
         /// Driver option in `key=value` format (repeatable, e.g. `--option scenario=mixed`)
         #[arg(long = "option")]
         options: Vec<String>,
@@ -225,6 +247,15 @@ enum Commands {
         #[arg(short, long, default_value_t = 200)]
         limit: usize,
 
+        /// Stop the decoder after this many frames (counted before `--frame-type` and
+        /// `--limit` apply). The output then covers only the start of the capture, and says so
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        max_frames: Option<u64>,
+
+        /// Report decode progress on stderr
+        #[arg(long, value_enum, default_value_t = ProgressArg::Auto)]
+        progress: ProgressArg,
+
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -239,7 +270,8 @@ enum Commands {
         #[arg(short = 'c', long = "channels", value_delimiter = ',')]
         channels: Vec<usize>,
 
-        /// Detection rule (`runt`, `single`, `max-ns`, `max-samples`)
+        /// Detection rule: `runt` (`runt-ratio`), `single` (`single-sample`), `max-ns`
+        /// (`max-width-ns`) or `max-samples` (`max-width-samples`); `_` works in place of `-`
         #[arg(long, default_value = "runt")]
         mode: String,
 
@@ -264,6 +296,27 @@ enum Commands {
         json: bool,
     },
 
+    /// Convert a .sr capture file to VCD or CSV (or re-save it as .sr)
+    Convert {
+        /// Path to the sigrok .sr file to read
+        input: PathBuf,
+
+        /// Output file path (format inferred from extension unless `--format` is passed)
+        output: PathBuf,
+
+        /// Output format override (`vcd`, `csv`, `sr`)
+        #[arg(long)]
+        format: Option<String>,
+
+        /// Replace the output file if it already exists
+        #[arg(long)]
+        force: bool,
+
+        /// Output a machine-readable JSON summary
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Manage on-demand FX2LP / fx2lafw RAM firmware cache
     Firmware {
         #[command(subcommand)]
@@ -283,14 +336,253 @@ enum Commands {
         /// Include a .sr capture in the diagnostic bundle (requires `--bundle`, max 25 MiB)
         #[arg(long, value_name = "SR_PATH")]
         include_capture: Option<PathBuf>,
+
+        /// Print the Linux udev rules for every supported analyzer and exit
+        /// (install as /etc/udev/rules.d/60-bus-badger.rules)
+        #[arg(long, conflicts_with_all = ["json", "bundle", "include_capture"])]
+        print_udev_rules: bool,
     },
 
     /// Run the headless MCP JSON-RPC 2.0 server over stdio
     Mcp,
 }
 
+impl Commands {
+    /// Whether this invocation asked for machine-readable output, in which case a failure
+    /// is reported as a JSON document too.
+    fn wants_json(&self) -> bool {
+        match self {
+            Commands::Devices { json }
+            | Commands::Capture { json, .. }
+            | Commands::Info { json, .. }
+            | Commands::Edges { json, .. }
+            | Commands::Decoders { json }
+            | Commands::Decode { json, .. }
+            | Commands::Glitches { json, .. }
+            | Commands::Convert { json, .. }
+            | Commands::Doctor { json, .. } => *json,
+            Commands::Firmware { action } => match action {
+                FirmwareAction::Status { json }
+                | FirmwareAction::Install { json, .. }
+                | FirmwareAction::Import { json, .. } => *json,
+            },
+            Commands::Mcp => false,
+        }
+    }
+}
+
+/// The JSON document printed on stdout when a `--json` invocation fails, so that stdout is
+/// valid JSON whether the command succeeded or not. `causes` lists the error chain,
+/// outermost first; `message` is the same chain joined with `: `.
+fn json_error(kind: &str, causes: Vec<String>) -> Value {
+    serde_json::json!({
+        "ok": false,
+        "error": {
+            "kind": kind,
+            "message": causes.join(": "),
+            "causes": causes,
+        }
+    })
+}
+
+fn print_json_error(kind: &str, causes: Vec<String>) {
+    let doc = json_error(kind, causes);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&doc).unwrap_or_else(|_| doc.to_string())
+    );
+}
+
+/// Exit status of a command stopped with Ctrl+C (128 + SIGINT, as shells report it).
+const EXIT_INTERRUPTED: u8 = 130;
+
+/// The error of a command that was stopped with Ctrl+C after it printed what it had and a
+/// note on stderr. `main` prints nothing more for it (in particular no second JSON
+/// document) and exits with [`EXIT_INTERRUPTED`].
+#[derive(Debug)]
+struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("interrupted")
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+/// Ctrl+C handling for a long-running command that can stop cleanly.
+///
+/// The first Ctrl+C sets the cancel flag: the command finishes what it is doing, prints
+/// what it has and exits with [`EXIT_INTERRUPTED`]. A second one ends the process at once,
+/// for work that does not look at the flag (a script decoder, loading a huge file), unless
+/// the result is already being printed.
+struct InterruptWatch {
+    cancel: Arc<AtomicBool>,
+    printing: Arc<AtomicBool>,
+}
+
+impl InterruptWatch {
+    async fn install(json: bool) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let printing = Arc::new(AtomicBool::new(false));
+        let mut first = Box::pin(tokio::signal::ctrl_c());
+        // Poll once now: that installs the handler before any slow work starts, rather
+        // than whenever the task below first gets to run.
+        let already = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(first.as_mut(), cx).is_ready())
+        })
+        .await;
+        let (cancel_flag, printing_flag) = (Arc::clone(&cancel), Arc::clone(&printing));
+        tokio::spawn(async move {
+            if !already && first.await.is_err() {
+                return;
+            }
+            cancel_flag.store(true, Ordering::SeqCst);
+            eprintln!("\nInterrupted: stopping (press Ctrl+C again to quit at once)...");
+            if tokio::signal::ctrl_c().await.is_ok() && !printing_flag.load(Ordering::SeqCst) {
+                if json {
+                    print_json_error(
+                        "interrupted",
+                        vec!["interrupted before any result was available".to_string()],
+                    );
+                }
+                std::process::exit(i32::from(EXIT_INTERRUPTED));
+            }
+        });
+        Self { cancel, printing }
+    }
+
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    fn requested(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// The result is about to be printed: from here on Ctrl+C no longer cuts the output
+    /// off (which would leave half a JSON document on stdout).
+    fn output_starts(&self) {
+        self.printing.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Decode progress on stderr: a line rewritten in place on a terminal, plain lines
+/// otherwise.
+struct ProgressLine {
+    mode: ProgressArg,
+    terminal: bool,
+    started: Instant,
+    last: Option<Instant>,
+    /// Whether anything was written (so the terminal line needs clearing at the end).
+    shown: Arc<AtomicBool>,
+}
+
+impl ProgressLine {
+    /// `auto` waits this long before showing anything: short decodes stay quiet.
+    const AUTO_DELAY: Duration = Duration::from_secs(1);
+
+    fn new(mode: ProgressArg) -> Self {
+        Self {
+            mode,
+            terminal: std::io::stderr().is_terminal(),
+            started: Instant::now(),
+            last: None,
+            shown: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn update(&mut self, progress: DecodeProgress) {
+        let now = Instant::now();
+        let wanted = match self.mode {
+            ProgressArg::Never => false,
+            ProgressArg::Always => true,
+            ProgressArg::Auto => {
+                self.terminal && now.duration_since(self.started) >= Self::AUTO_DELAY
+            }
+        };
+        let interval = Duration::from_millis(if self.terminal { 100 } else { 1000 });
+        if !wanted || self.last.is_some_and(|last| now.duration_since(last) < interval) {
+            return;
+        }
+        self.last = Some(now);
+        self.shown.store(true, Ordering::SeqCst);
+        let text = format!(
+            "Decoding: {:.0}% (sample {} of {}, {} frames)",
+            progress.fraction() * 100.0,
+            progress.position,
+            progress.end_sample,
+            progress.frames_emitted
+        );
+        let mut stderr = std::io::stderr().lock();
+        // Progress is a courtesy: a closed stderr must not fail the decode.
+        let _ = if self.terminal {
+            write!(stderr, "\r{text}\x1b[K")
+        } else {
+            writeln!(stderr, "{text}")
+        };
+        let _ = stderr.flush();
+    }
+
+    /// Remove the in-place line once decoding is over.
+    fn clear(terminal: bool, shown: &AtomicBool) {
+        if terminal && shown.load(Ordering::SeqCst) {
+            eprint!("\r\x1b[K");
+        }
+    }
+}
+
+/// Whether `--json` was passed, judged from the raw arguments (used only when argument
+/// parsing itself failed, so there is no parsed command to ask).
+fn raw_args_want_json(args: &[std::ffi::OsString]) -> bool {
+    args.iter()
+        .skip(1)
+        .take_while(|a| a.as_os_str() != "--")
+        .any(|a| a.as_os_str() == "--json")
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let cli = match Cli::try_parse_from(&raw_args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            use clap::error::ErrorKind;
+            let informational = matches!(
+                err.kind(),
+                ErrorKind::DisplayHelp
+                    | ErrorKind::DisplayVersion
+                    | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            );
+            if !informational && raw_args_want_json(&raw_args) {
+                let rendered = err.render().to_string();
+                print_json_error("usage", vec![rendered.trim().to_string()]);
+                return ExitCode::from(2);
+            }
+            // Prints help/version to stdout (exit 0) or the usage error to stderr (exit 2).
+            err.exit();
+        }
+    };
+
+    let json_errors = cli.command.wants_json();
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        // The command has already printed its (partial) result and said why it stopped.
+        Err(err) if err.is::<Interrupted>() => ExitCode::from(EXIT_INTERRUPTED),
+        Err(err) => {
+            if json_errors {
+                print_json_error("error", err.chain().map(ToString::to_string).collect());
+            } else {
+                eprintln!("Error: {err:?}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
     bus_badger_core::diagnostics::install_panic_hook(
         "bus-badger-cli",
         env!("CARGO_PKG_VERSION"),
@@ -304,7 +596,6 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
     let mut engine = SessionEngine::with_defaults();
 
     match cli.command {
@@ -352,12 +643,15 @@ async fn main() -> Result<()> {
             rle,
             triggers,
             pre_trigger,
+            trigger_timeout,
             options,
             output,
             format,
             json,
         } => {
             let trigger = parse_cli_triggers(&triggers, pre_trigger)?;
+            let mut options = parse_kv_options(&options)?;
+            apply_trigger_timeout(&mut options, trigger_timeout.as_deref())?;
             let capture_mode = match mode {
                 ModeArg::Stream => CaptureMode::Stream,
                 ModeArg::Buffer => CaptureMode::Buffer,
@@ -377,7 +671,7 @@ async fn main() -> Result<()> {
                 voltage_threshold: vth,
                 rle_compression: rle,
                 trigger,
-                options: parse_kv_options(&options)?,
+                options,
             };
 
             let summary = if continuous {
@@ -413,11 +707,17 @@ async fn main() -> Result<()> {
                 if let Some(out_path) = output {
                     println!("\nSaved capture to {}", out_path.display());
                 }
+                // In JSON mode the warnings are part of the summary (`warnings`). In text
+                // mode they go to stderr so they are seen without polluting piped stdout.
+                for warning in &summary.warnings {
+                    eprintln!("warning: {warning}");
+                }
             }
         }
 
         Commands::Info { file, json } => {
-            let summary = engine.load_sr_file(&file)?;
+            // `info --json` prints the summary, which already carries `warnings`.
+            let summary = load_capture_file(&mut engine, &file, json)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
@@ -434,7 +734,7 @@ async fn main() -> Result<()> {
             limit,
             json,
         } => {
-            let summary = engine.load_sr_file(&file)?;
+            let summary = load_capture_file(&mut engine, &file, false)?;
             let edges = engine.inspect_edges(channel, start, end, limit)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&edges)?);
@@ -493,9 +793,12 @@ async fn main() -> Result<()> {
             input_options,
             frame_type,
             limit,
+            max_frames,
+            progress,
             json,
         } => {
-            let summary = engine.load_sr_file(&file)?;
+            let interrupt = InterruptWatch::install(json).await;
+            let summary = load_capture_file(&mut engine, &file, false)?;
 
             let decoder_id = if let Some(script_path) = script {
                 let src = std::fs::read_to_string(&script_path)
@@ -521,17 +824,30 @@ async fn main() -> Result<()> {
                 Some(parse_kv_options(&input_options)?)
             };
 
-            let res = engine.run_decoder(
-                &decoder_id,
-                ch_map,
-                opt_map,
-                stack.as_deref(),
-                in_ch_map,
-                in_opt_map,
-                frame_type.as_deref(),
-                0,
+            let job = engine.prepare_decode(&DecodeQuery {
+                decoder_id,
+                channels: ch_map,
+                options: opt_map,
+                input_decoder: stack,
+                input_channels: in_ch_map,
+                input_options: in_opt_map,
+                frame_type,
                 limit,
-            )?;
+                ..DecodeQuery::default()
+            })?;
+
+            // Decode on a blocking thread, so that Ctrl+C is seen while it runs.
+            let mut line = ProgressLine::new(progress);
+            let (terminal, shown) = (line.terminal, Arc::clone(&line.shown));
+            let control = DecodeRunControl {
+                cancel: Some(interrupt.cancel_flag()),
+                max_frames: max_frames.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+                progress: Some(Box::new(move |p| line.update(p))),
+            };
+            let outcome = tokio::task::spawn_blocking(move || job.run(control)).await;
+            ProgressLine::clear(terminal, &shown);
+            let res = outcome.context("the decode stopped unexpectedly")??;
+            interrupt.output_starts();
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
@@ -562,6 +878,29 @@ async fn main() -> Result<()> {
                     );
                 }
             }
+
+            // A decode that stopped early has printed what it got; say on stderr that it
+            // is not everything (stdout stays exactly one result, valid JSON with --json).
+            if let Some(truncation) = &res.truncation {
+                let reached = format!(
+                    "sample {} of {} ({} frame(s) decoded)",
+                    truncation.decoded_until_sample,
+                    truncation.range_end_sample,
+                    truncation.decoded_frames
+                );
+                if truncation.is_cancelled() {
+                    eprintln!("Interrupted: decoding stopped at {reached}. The output is incomplete.");
+                    return Err(Interrupted.into());
+                }
+                eprintln!(
+                    "Note: decoding stopped at --max-frames {}, at {reached}. The output is incomplete.",
+                    truncation.max_frames.unwrap_or(truncation.decoded_frames)
+                );
+            } else if interrupt.requested() {
+                // Ctrl+C came too late to stop anything (or during a script decoder,
+                // which runs to its end).
+                eprintln!("Note: the decode finished despite the interrupt. The output is complete.");
+            }
         }
 
         Commands::Glitches {
@@ -574,27 +913,9 @@ async fn main() -> Result<()> {
             limit,
             json,
         } => {
-            let summary = engine.load_sr_file(&file)?;
-            let glitch_mode = match mode.to_ascii_lowercase().as_str() {
-                "single" | "single_sample" => bus_badger_core::GlitchMode::SingleSample,
-                "max-samples" | "max_samples" => bus_badger_core::GlitchMode::MaxWidthSamples {
-                    max_samples: max_samples.max(1),
-                },
-                "max-ns" | "max_ns" => {
-                    let samples = ((max_ns.max(1.0) / 1e9) * summary.sample_rate as f64)
-                        .floor()
-                        .max(1.0) as u64;
-                    bus_badger_core::GlitchMode::MaxWidthSamples {
-                        max_samples: samples,
-                    }
-                }
-                "runt" | "runt_ratio" => bus_badger_core::GlitchMode::RuntRatio { ratio },
-                other => {
-                    bail!(
-                        "unsupported glitch mode '{other}' (expected runt, single, max-ns, or max-samples)"
-                    )
-                }
-            };
+            let summary = load_capture_file(&mut engine, &file, false)?;
+            let glitch_mode =
+                parse_glitch_mode(&mode, ratio, max_ns, max_samples, summary.sample_rate)?;
 
             let glitches = engine.find_glitches(&channels, glitch_mode, limit)?;
             if json {
@@ -624,17 +945,81 @@ async fn main() -> Result<()> {
             }
         }
 
+        Commands::Convert {
+            input,
+            output,
+            format,
+            force,
+            json,
+        } => {
+            let fmt = match format {
+                Some(f) => f,
+                None => output
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "cannot infer the output format: '{}' has no extension (use .vcd, .csv or .sr, or pass --format)",
+                            output.display()
+                        )
+                    })?,
+            };
+            let summary = load_capture_file(&mut engine, &input, false)
+                .with_context(|| format!("failed to read '{}'", input.display()))?;
+            match engine.save_active_guarded(&output, &fmt, force) {
+                Ok(()) => {}
+                Err(err @ SessionError::FileExists(_)) => {
+                    bail!("{err} (pass --force to replace it)")
+                }
+                Err(err) => return Err(err.into()),
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "input": input,
+                        "output": output,
+                        "format": fmt.to_ascii_lowercase(),
+                        "sample_rate": summary.sample_rate,
+                        "sample_count": summary.sample_count,
+                        "num_channels": summary.num_channels,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Converted {} ({} samples, {} channels @ {}) to {} ({})",
+                    input.display(),
+                    summary.sample_count,
+                    summary.num_channels,
+                    format_sr_samplerate(summary.sample_rate),
+                    output.display(),
+                    fmt.to_ascii_lowercase()
+                );
+            }
+        }
+
         Commands::Doctor {
             json,
             bundle,
             include_capture,
+            print_udev_rules,
         } => {
+            if print_udev_rules {
+                // Exactly the bytes of packaging/linux/60-bus-badger.rules, so the output
+                // can be piped straight into /etc/udev/rules.d/.
+                print!("{}", bus_badger_drivers::udev::udev_rules());
+                return Ok(());
+            }
             if bundle.is_none() && include_capture.is_some() {
                 bail!("--include-capture requires --bundle <PATH>");
             }
             let drivers = engine.list_drivers();
             let devices = engine.scan_devices().await;
             let decoders = engine.list_decoders();
+            // Each driver's own verdict: host prerequisites plus a non-destructive
+            // open + claim of every detected device.
+            let diagnosis = engine.diagnose().await;
 
             let dslogic_bitstreams: Vec<Value> = bus_badger_drivers::dslogic::profiles::DSLOGIC_PROFILES
                 .iter()
@@ -666,20 +1051,9 @@ async fn main() -> Result<()> {
                 })
                 .collect();
 
-            let usb_hint = if cfg!(target_os = "windows") {
-                "Windows: nusb requires WinUSB bound to DSLogic/FX2LP devices (use Zadig if DSView's legacy libusbK/libusb-win32 driver is installed)."
-            } else if cfg!(target_os = "linux") {
-                "Linux: add udev rules granting user access to VID 2a0e (DSLogic) and 0925/1d50/04b4 (FX2LP)."
-            } else {
-                "macOS: native IOKit USB access via nusb requires no extra kernel extensions."
-            };
+            let usb_hint = bus_badger_mcp::session::usb_setup_note();
 
-            let all_bitstreams_ok = dslogic_bitstreams
-                .iter()
-                .all(|b| b.get("available").and_then(Value::as_bool) == Some(true));
-
-            let doctor_json = serde_json::json!({
-                "ok": all_bitstreams_ok,
+            let mut doctor_json = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
@@ -690,6 +1064,9 @@ async fn main() -> Result<()> {
                 "detected_devices": serde_json::to_value(&devices)?,
                 "usb_hint": usb_hint
             });
+            // Sets `ok` from the real result and adds `driver_diagnostics`, `scan_errors`,
+            // `device_checks` and `issues`.
+            diagnosis.merge_into(&mut doctor_json);
 
             if let Some(dest_path) = bundle {
                 use std::io::Read as _;
@@ -802,9 +1179,38 @@ async fn main() -> Result<()> {
                 if !fx2_fw_status.all_installed {
                     println!("    Tip: run `bus-badger-cli firmware install` to download & cache sigrok fx2lafw firmware.");
                 }
-                println!("  Connected Devices: {}", devices.len());
-                for dev in &devices {
-                    println!("    - {} ({} {})", dev.id, dev.vendor, dev.model);
+                for failure in &diagnosis.scan_errors {
+                    println!(
+                        "  [FAIL] {} could not scan for devices: {}",
+                        failure.driver_id, failure.error
+                    );
+                }
+                println!("  Connected Devices: {}", diagnosis.device_checks.len());
+                for check in &diagnosis.device_checks {
+                    let ok = check.status == bus_badger_driver_api::AccessStatus::Ok;
+                    println!(
+                        "    [{}] {} ({}): {}",
+                        if ok { "OK" } else { "FAIL" },
+                        check.device_id,
+                        check.model,
+                        if ok {
+                            check.detail.as_str()
+                        } else {
+                            check.status.label()
+                        }
+                    );
+                }
+                if diagnosis.issues.is_empty() {
+                    println!("  Result: OK - no problems found.");
+                } else {
+                    println!("  Result: {} problem(s) found:", diagnosis.issues.len());
+                    for (i, issue) in diagnosis.issues.iter().enumerate() {
+                        let subject = issue.device_id.as_deref().unwrap_or(&issue.driver_id);
+                        println!("    {}. [{}] {}: {}", i + 1, issue.kind, subject, issue.summary);
+                        if let Some(fix) = &issue.fix {
+                            println!("       Fix: {fix}");
+                        }
+                    }
                 }
                 println!("  USB Setup Note: {usb_hint}");
             }
@@ -893,6 +1299,22 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Load a capture file and report non-fatal load problems (assumed sample rate, skipped analog
+/// channels, ...) on stderr, unless `warnings_in_output` says the caller prints them itself.
+fn load_capture_file(
+    engine: &mut SessionEngine,
+    file: &std::path::Path,
+    warnings_in_output: bool,
+) -> std::result::Result<bus_badger_mcp::CaptureSummary, SessionError> {
+    let summary = engine.load_sr_file(file)?;
+    if !warnings_in_output {
+        for warning in &summary.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+    Ok(summary)
+}
+
 fn print_capture_summary(summary: &bus_badger_mcp::CaptureSummary) {
     let trig_str = summary
         .trigger_sample
@@ -935,6 +1357,81 @@ fn print_capture_summary(summary: &bus_badger_mcp::CaptureSummary) {
             freq
         );
     }
+}
+
+/// Parse `glitches --mode`. Every rule has a short and a long name, and `-` and `_` are
+/// interchangeable, so the CLI spelling (`single-sample`), the MCP spelling
+/// (`single_sample`) and the short forms all work.
+fn parse_glitch_mode(
+    mode: &str,
+    ratio: f64,
+    max_ns: f64,
+    max_samples: u64,
+    sample_rate: u64,
+) -> Result<bus_badger_core::GlitchMode> {
+    use bus_badger_core::GlitchMode;
+    let normalized = mode.trim().to_ascii_lowercase().replace('_', "-");
+    Ok(match normalized.as_str() {
+        "single" | "single-sample" => GlitchMode::SingleSample,
+        "max-samples" | "max-width-samples" => GlitchMode::MaxWidthSamples {
+            max_samples: max_samples.max(1),
+        },
+        "max-ns" | "max-width-ns" => {
+            let samples = ((max_ns.max(1.0) / 1e9) * sample_rate as f64)
+                .floor()
+                .max(1.0) as u64;
+            GlitchMode::MaxWidthSamples {
+                max_samples: samples,
+            }
+        }
+        "runt" | "runt-ratio" => GlitchMode::RuntRatio { ratio },
+        _ => bail!(
+            "unsupported glitch mode '{mode}' (expected runt / runt-ratio, single / single-sample, max-ns / max-width-ns, or max-samples / max-width-samples)"
+        ),
+    })
+}
+
+/// Parse `--trigger-timeout` into milliseconds: `1500ms`, `30s`, `2m`, or a bare number of
+/// seconds (fractions allowed). The drivers never time out sooner than one second, so
+/// shorter values are rejected instead of being silently rounded up.
+fn parse_trigger_timeout_ms(spec: &str) -> Result<u64> {
+    let text = spec.trim().to_ascii_lowercase();
+    let (number, unit_ms) = if let Some(n) = text.strip_suffix("ms") {
+        (n, 1.0)
+    } else if let Some(n) = text.strip_suffix('s') {
+        (n, 1_000.0)
+    } else if let Some(n) = text.strip_suffix('m') {
+        (n, 60_000.0)
+    } else {
+        (text.as_str(), 1_000.0)
+    };
+    let value: f64 = number.trim().parse().map_err(|_| {
+        anyhow!("invalid --trigger-timeout '{spec}' (expected e.g. 30s, 2m, 1500ms, or a number of seconds)")
+    })?;
+    let ms = value * unit_ms;
+    if !ms.is_finite() || ms < 1_000.0 {
+        bail!("invalid --trigger-timeout '{spec}': the minimum is 1s");
+    }
+    if ms > u64::MAX as f64 {
+        bail!("invalid --trigger-timeout '{spec}': too large");
+    }
+    Ok(ms.round() as u64)
+}
+
+/// Fold `--trigger-timeout` into the driver options as `trigger_timeout_ms`.
+fn apply_trigger_timeout(
+    options: &mut BTreeMap<String, Value>,
+    trigger_timeout: Option<&str>,
+) -> Result<()> {
+    let Some(spec) = trigger_timeout else {
+        return Ok(());
+    };
+    if options.contains_key("trigger_timeout_ms") {
+        bail!("--trigger-timeout and --option trigger_timeout_ms=... set the same thing; pass only one");
+    }
+    let timeout_ms = parse_trigger_timeout_ms(spec)?;
+    options.insert("trigger_timeout_ms".into(), Value::from(timeout_ms));
+    Ok(())
 }
 
 fn parse_cli_triggers(
@@ -1209,5 +1706,86 @@ mod tests {
             }
         ));
     }
-}
 
+    #[test]
+    fn glitch_modes_accept_short_long_hyphen_and_underscore_spellings() {
+        use bus_badger_core::GlitchMode;
+        let parse = |mode: &str| parse_glitch_mode(mode, 0.5, 2_000.0, 7, 1_000_000).unwrap();
+
+        // `glitches capture.sr --mode single-sample` is what the README documents.
+        for mode in ["single", "single-sample", "single_sample", "SINGLE-SAMPLE", " single "] {
+            assert!(matches!(parse(mode), GlitchMode::SingleSample), "{mode}");
+        }
+        for mode in ["runt", "runt-ratio", "runt_ratio"] {
+            assert!(
+                matches!(parse(mode), GlitchMode::RuntRatio { ratio } if ratio == 0.5),
+                "{mode}"
+            );
+        }
+        for mode in ["max-samples", "max_samples", "max-width-samples", "max_width_samples"] {
+            assert!(
+                matches!(parse(mode), GlitchMode::MaxWidthSamples { max_samples: 7 }),
+                "{mode}"
+            );
+        }
+        // 2000 ns at 1 MHz is 2 samples.
+        for mode in ["max-ns", "max_ns", "max-width-ns", "max_width_ns"] {
+            assert!(
+                matches!(parse(mode), GlitchMode::MaxWidthSamples { max_samples: 2 }),
+                "{mode}"
+            );
+        }
+
+        let err = parse_glitch_mode("singlesample", 0.5, 1.0, 1, 1).unwrap_err();
+        assert!(err.to_string().contains("unsupported glitch mode 'singlesample'"));
+        assert!(err.to_string().contains("single-sample"));
+    }
+
+    #[test]
+    fn trigger_timeout_parses_durations_and_maps_to_the_driver_option() {
+        assert_eq!(parse_trigger_timeout_ms("30s").unwrap(), 30_000);
+        assert_eq!(parse_trigger_timeout_ms("30").unwrap(), 30_000);
+        assert_eq!(parse_trigger_timeout_ms("1.5").unwrap(), 1_500);
+        assert_eq!(parse_trigger_timeout_ms("1500ms").unwrap(), 1_500);
+        assert_eq!(parse_trigger_timeout_ms(" 2M ").unwrap(), 120_000);
+        for bad in ["", "soon", "0", "0.5s", "999ms", "-3s", "nan", "inf", "1h"] {
+            assert!(parse_trigger_timeout_ms(bad).is_err(), "{bad:?}");
+        }
+
+        let mut options = parse_kv_options(&["filter=1t".to_string()]).unwrap();
+        apply_trigger_timeout(&mut options, None).unwrap();
+        assert!(!options.contains_key("trigger_timeout_ms"));
+        apply_trigger_timeout(&mut options, Some("45s")).unwrap();
+        assert_eq!(options["trigger_timeout_ms"], Value::from(45_000u64));
+        assert_eq!(options["filter"], Value::from("1t"));
+
+        // Saying it twice is ambiguous, so it is an error rather than a silent winner.
+        let mut options = parse_kv_options(&["trigger_timeout_ms=5000".to_string()]).unwrap();
+        let err = apply_trigger_timeout(&mut options, Some("45s")).unwrap_err();
+        assert!(err.to_string().contains("pass only one"));
+        assert_eq!(options["trigger_timeout_ms"], Value::from(5_000u64));
+    }
+
+    #[test]
+    fn json_errors_carry_the_whole_error_chain() {
+        let err = anyhow!("disk is full").context("failed to save capture");
+        let doc = json_error("error", err.chain().map(ToString::to_string).collect());
+        assert_eq!(doc["ok"], Value::Bool(false));
+        assert_eq!(doc["error"]["kind"], "error");
+        assert_eq!(doc["error"]["message"], "failed to save capture: disk is full");
+        assert_eq!(
+            doc["error"]["causes"],
+            serde_json::json!(["failed to save capture", "disk is full"])
+        );
+
+        let args = |list: &[&str]| -> Vec<std::ffi::OsString> {
+            list.iter().map(std::ffi::OsString::from).collect()
+        };
+        assert!(raw_args_want_json(&args(&["cli", "info", "x.sr", "--json"])));
+        assert!(!raw_args_want_json(&args(&["cli", "info", "x.sr"])));
+        // Anything after `--` is a positional value, not a flag.
+        assert!(!raw_args_want_json(&args(&["cli", "info", "--", "--json"])));
+        // The program name itself never counts.
+        assert!(!raw_args_want_json(&args(&["--json"])));
+    }
+}

@@ -1,9 +1,177 @@
 //! Cross-platform `nusb` helpers shared by USB logic analyzer drivers.
 
+use bus_badger_driver_api::{AccessStatus, DriverError};
 use nusb::{Device, Error, ErrorKind, Interface};
 use std::future::Future;
 use std::time::Duration;
 use tracing::debug;
+
+/// macOS `kIOReturnExclusiveAccess`: another client holds the device open exclusively.
+/// IOKit reports it for a device-level open, which `nusb` surfaces as `ErrorKind::Other`.
+const MACOS_EXCLUSIVE_ACCESS: u32 = 0xE000_02C5;
+/// Windows `ERROR_ACCESS_DENIED`: `CreateFile` on a WinUSB device another process has open.
+const WINDOWS_ACCESS_DENIED: u32 = 5;
+/// Linux `EBUSY`.
+const LINUX_EBUSY: u32 = 16;
+
+/// The device a USB access message is about.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UsbTarget<'a> {
+    /// Human-readable product name, e.g. `"DSLogic U2Basic"`.
+    pub label: &'a str,
+    pub vid: u16,
+    pub pid: u16,
+}
+
+/// Classify a `nusb` open/claim failure from its structured kind and raw OS error code.
+///
+/// `os` is `std::env::consts::OS`; it is a parameter so every platform's mapping is
+/// unit-tested on any host.
+pub(crate) fn classify_usb_error(kind: ErrorKind, os_error: Option<u32>, os: &str) -> AccessStatus {
+    match kind {
+        ErrorKind::PermissionDenied => AccessStatus::PermissionDenied,
+        ErrorKind::Busy => AccessStatus::Busy,
+        // `nusb` returns Unsupported from the WinUSB backend when the device is bound to
+        // anything other than WinUSB (libusbK, libusb-win32, a vendor driver).
+        ErrorKind::Unsupported if os == "windows" => AccessStatus::WrongOsDriver,
+        ErrorKind::Other => match (os, os_error) {
+            ("macos", Some(MACOS_EXCLUSIVE_ACCESS)) => AccessStatus::Busy,
+            ("windows", Some(WINDOWS_ACCESS_DENIED)) => AccessStatus::Busy,
+            ("linux", Some(LINUX_EBUSY)) => AccessStatus::Busy,
+            _ => AccessStatus::Other,
+        },
+        _ => AccessStatus::Other,
+    }
+}
+
+/// Classify the Windows driver service bound to a device (`nusb::DeviceInfo::driver()`).
+/// Returns `None` when the binding is usable (WinUSB, or `usbccgp` for composite parents).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn classify_windows_driver(driver: Option<&str>) -> Option<String> {
+    match driver {
+        Some(name)
+            if name.eq_ignore_ascii_case("winusb") || name.eq_ignore_ascii_case("usbccgp") =>
+        {
+            None
+        }
+        Some(name) => Some(format!("Windows has the '{name}' driver bound to it instead of WinUSB")),
+        None => Some("Windows has no driver bound to it".to_string()),
+    }
+}
+
+/// Exact commands that install the Bus Badger udev rules on Linux.
+pub(crate) const LINUX_UDEV_INSTALL_COMMAND: &str = "bus-badger-cli doctor --print-udev-rules | sudo tee /etc/udev/rules.d/60-bus-badger.rules >/dev/null && sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=usb";
+
+/// The one action that resolves `status` for `target` on operating system `os`.
+pub(crate) fn access_fix(status: AccessStatus, target: UsbTarget<'_>, os: &str) -> String {
+    let (vid, pid) = (target.vid, target.pid);
+    match status {
+        AccessStatus::Ok => String::new(),
+        AccessStatus::PermissionDenied => match os {
+            "linux" => format!(
+                "Install the udev rules, then unplug and replug the analyzer: `{LINUX_UDEV_INSTALL_COMMAND}`"
+            ),
+            "windows" => format!(
+                "Run Bus Badger as a user allowed to open USB device {vid:04X}:{pid:04X}, or rebind WinUSB to it with Zadig (https://zadig.akeo.ie)."
+            ),
+            _ => format!(
+                "Run Bus Badger as a user allowed to open USB device {vid:04X}:{pid:04X}."
+            ),
+        },
+        AccessStatus::Busy => "Close the other program that has the analyzer open (DSView, PulseView, sigrok-cli, another Bus Badger window or MCP server), then retry; unplug and replug it if nothing else is running.".to_string(),
+        AccessStatus::WrongOsDriver => format!(
+            "Bind WinUSB to it with Zadig (https://zadig.akeo.ie): Options > List All Devices, select the device with USB ID {vid:04X} {pid:04X}, choose WinUSB, click Replace Driver."
+        ),
+        AccessStatus::FirmwareMissing => "Install the firmware this analyzer needs (`bus-badger-cli firmware install`).".to_string(),
+        AccessStatus::Other => "Unplug and replug the analyzer on a different USB port or cable; if it still fails, attach the output of `bus-badger-cli doctor --bundle doctor.zip` to a bug report.".to_string(),
+    }
+}
+
+/// One sentence saying what went wrong, without the fix.
+pub(crate) fn access_message(
+    status: AccessStatus,
+    target: UsbTarget<'_>,
+    stage: &str,
+    cause: &dyn std::fmt::Display,
+) -> String {
+    let (label, vid, pid) = (target.label, target.vid, target.pid);
+    let what = match status {
+        AccessStatus::PermissionDenied => "this user is not allowed to access the USB device",
+        AccessStatus::Busy => "it is in use by another program or driver",
+        AccessStatus::WrongOsDriver => "the wrong OS driver is bound to it",
+        AccessStatus::FirmwareMissing => "its firmware is not available",
+        AccessStatus::Ok | AccessStatus::Other => "the USB device could not be accessed",
+    };
+    format!("Cannot {stage} {label} ({vid:04X}:{pid:04X}): {what} ({cause}).")
+}
+
+/// Build the classified [`DriverError::DeviceAccess`] for a failed `nusb` open or claim.
+pub(crate) fn usb_access_error(target: UsbTarget<'_>, stage: &str, err: &Error) -> DriverError {
+    let os = std::env::consts::OS;
+    let status = classify_usb_error(err.kind(), err.os_error(), os);
+    DriverError::DeviceAccess {
+        status,
+        message: access_message(status, target, stage, err),
+        fix: access_fix(status, target, os),
+    }
+}
+
+/// On Windows, report a device that is bound to something other than WinUSB before even
+/// trying to open it (the open would fail with a less specific error). Always `None` on
+/// other operating systems, where no driver binding is needed.
+pub(crate) fn os_driver_problem(
+    usb_dev: &nusb::DeviceInfo,
+    target: UsbTarget<'_>,
+) -> Option<ProbeFailure> {
+    #[cfg(target_os = "windows")]
+    {
+        let problem = classify_windows_driver(usb_dev.driver())?;
+        let status = AccessStatus::WrongOsDriver;
+        Some((
+            status,
+            access_message(status, target, "open", &problem),
+            access_fix(status, target, "windows"),
+        ))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (usb_dev, target);
+        None
+    }
+}
+
+/// Outcome of [`probe_usb_access`]: `Ok(())` or the classified failure with its message and fix.
+pub(crate) type ProbeFailure = (AccessStatus, String, String);
+
+/// Non-destructive access probe: open the device, claim `interface_number`, release both.
+///
+/// Sends no vendor requests, uploads nothing and starts nothing. Like a real open, it may
+/// issue a standard `SET_CONFIGURATION` when the OS left the device unconfigured (macOS).
+pub(crate) async fn probe_usb_access(
+    usb_dev: &nusb::DeviceInfo,
+    interface_number: u8,
+    target: UsbTarget<'_>,
+) -> Result<(), ProbeFailure> {
+    let os = std::env::consts::OS;
+    if let Some(failure) = os_driver_problem(usb_dev, target) {
+        return Err(failure);
+    }
+    let failure = |stage: &str, err: &Error| {
+        let status = classify_usb_error(err.kind(), err.os_error(), os);
+        (
+            status,
+            access_message(status, target, stage, err),
+            access_fix(status, target, os),
+        )
+    };
+    let device = usb_dev.open().await.map_err(|e| failure("open", &e))?;
+    let interface = claim_usb_interface(&device, interface_number)
+        .await
+        .map_err(|e| failure("claim", &e))?;
+    drop(interface);
+    drop(device);
+    Ok(())
+}
 
 const CLAIM_RETRY_ATTEMPTS: usize = 10;
 const CLAIM_RETRY_DELAY: Duration = Duration::from_millis(25);
@@ -148,6 +316,88 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::VecDeque;
+
+    const DSL: UsbTarget<'static> = UsbTarget {
+        label: "DSLogic U2Basic",
+        vid: 0x2A0E,
+        pid: 0x0029,
+    };
+
+    #[test]
+    fn usb_errors_are_classified_from_structured_kind_and_os_code_per_platform() {
+        use AccessStatus::*;
+        for os in ["linux", "macos", "windows"] {
+            assert_eq!(classify_usb_error(ErrorKind::PermissionDenied, Some(13), os), PermissionDenied);
+            assert_eq!(classify_usb_error(ErrorKind::Busy, None, os), Busy);
+            assert_eq!(classify_usb_error(ErrorKind::NotFound, None, os), Other);
+            assert_eq!(classify_usb_error(ErrorKind::Disconnected, None, os), Other);
+            assert_eq!(classify_usb_error(ErrorKind::Other, None, os), Other);
+        }
+        // A non-WinUSB binding is only meaningful on Windows.
+        assert_eq!(classify_usb_error(ErrorKind::Unsupported, None, "windows"), WrongOsDriver);
+        assert_eq!(classify_usb_error(ErrorKind::Unsupported, None, "linux"), Other);
+        assert_eq!(classify_usb_error(ErrorKind::Unsupported, None, "macos"), Other);
+        // Uncategorised errors are refined by the raw OS code of *that* platform only.
+        assert_eq!(classify_usb_error(ErrorKind::Other, Some(0xE000_02C5), "macos"), Busy);
+        assert_eq!(classify_usb_error(ErrorKind::Other, Some(0xE000_02C5), "linux"), Other);
+        assert_eq!(classify_usb_error(ErrorKind::Other, Some(5), "windows"), Busy);
+        assert_eq!(classify_usb_error(ErrorKind::Other, Some(5), "macos"), Other);
+        assert_eq!(classify_usb_error(ErrorKind::Other, Some(16), "linux"), Busy);
+        assert_eq!(classify_usb_error(ErrorKind::Other, Some(16), "windows"), Other);
+    }
+
+    #[test]
+    fn windows_driver_binding_is_classified_from_the_service_name() {
+        assert_eq!(classify_windows_driver(Some("WinUSB")), None);
+        assert_eq!(classify_windows_driver(Some("WINUSB")), None);
+        assert_eq!(classify_windows_driver(Some("usbccgp")), None);
+        assert!(classify_windows_driver(Some("libusbK")).unwrap().contains("'libusbK'"));
+        assert!(classify_windows_driver(Some("libusb0")).unwrap().contains("instead of WinUSB"));
+        assert!(classify_windows_driver(None).unwrap().contains("no driver"));
+    }
+
+    #[test]
+    fn every_failure_class_gets_its_own_specific_fix() {
+        use AccessStatus::*;
+        // Linux permission denied: the exact install commands, with uaccess-era paths.
+        let fix = access_fix(PermissionDenied, DSL, "linux");
+        assert!(fix.contains("bus-badger-cli doctor --print-udev-rules"), "{fix}");
+        assert!(fix.contains("sudo tee /etc/udev/rules.d/60-bus-badger.rules"), "{fix}");
+        assert!(fix.contains("udevadm control --reload-rules"), "{fix}");
+        assert!(fix.contains("udevadm trigger"), "{fix}");
+        assert!(!fix.contains("0666"), "{fix}");
+
+        // The fix follows the class, not the OS: a busy device on Windows is not told to
+        // run Zadig, and a wrong driver is not told to close another program.
+        for os in ["linux", "macos", "windows"] {
+            let busy = access_fix(Busy, DSL, os);
+            assert!(busy.contains("Close the other program"), "{busy}");
+            assert!(!busy.contains("Zadig") && !busy.contains("udev"), "{busy}");
+        }
+        let wrong = access_fix(WrongOsDriver, DSL, "windows");
+        assert!(wrong.contains("Zadig") && wrong.contains("2A0E 0029"), "{wrong}");
+        assert!(!wrong.contains("Close the other program"), "{wrong}");
+
+        // All five failing classes produce distinct, non-empty text on every OS.
+        for os in ["linux", "macos", "windows"] {
+            let fixes: Vec<String> = [PermissionDenied, Busy, WrongOsDriver, FirmwareMissing, Other]
+                .into_iter()
+                .map(|st| access_fix(st, DSL, os))
+                .collect();
+            for (i, a) in fixes.iter().enumerate() {
+                assert!(!a.is_empty());
+                for b in &fixes[i + 1..] {
+                    assert_ne!(a, b, "two classes share a fix on {os}");
+                }
+            }
+        }
+
+        let msg = access_message(Busy, DSL, "claim", &"interface is busy");
+        assert_eq!(
+            msg,
+            "Cannot claim DSLogic U2Basic (2A0E:0029): it is in use by another program or driver (interface is busy)."
+        );
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum FakeErr {

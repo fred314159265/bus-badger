@@ -1,5 +1,15 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
+import {
+  cancelDecode,
+  closeSession,
   dismissCrashReport,
   exportCaptureFile,
   findGlitches,
@@ -9,10 +19,9 @@ import {
   getTelemetryStatus,
   listPendingCrashReports,
   isMcpBridgeAvailable,
+  isPathNotAllowedError,
   isTauriRuntime,
   listDevices,
-  loadSrBytes,
-  loadSrFile,
   logFrontendEvent,
   onCaptureProgress,
   onJsFileChanged,
@@ -25,8 +34,6 @@ import {
   pickSavePath,
   renameChannelBackend,
   runBackendCapture,
-  runNativeDecoder,
-  runScriptDecoder,
   saveSrFile,
   sendCrashReportTelemetry,
   setMcpAllowLiveCapture as persistMcpAllowLiveCapture,
@@ -37,9 +44,7 @@ import {
   watchJsFile,
   writeTextFile,
   type BackendDeviceInfo,
-  type BackendTriggerSpec,
   type CaptureProgressEvent,
-  type CaptureSummaryResult,
   type CrashReport,
   type FirmwareRequiredPayload,
   type HostMemoryInfo,
@@ -47,9 +52,12 @@ import {
   type TelemetryStatus,
 } from "./backend/api";
 import { BottomWorkbench } from "./components/BottomWorkbench";
+import { CloseTabConfirmModal } from "./components/CloseTabConfirmModal";
+import { CommandPaletteHost } from "./components/CommandPalette";
 import { ContextualBar } from "./components/ContextualBar";
 import { DiagnosticsModal } from "./components/DiagnosticsModal";
-import { ExportModal, serializeSessionJson } from "./components/ExportModal";
+import { EmptyWorkspace } from "./components/EmptyWorkspace";
+import { ExportModal } from "./components/ExportModal";
 import { FirmwareInstallModal } from "./components/FirmwareInstallModal";
 import { MinimapStrip } from "./components/MinimapStrip";
 import { RightInspector } from "./components/RightInspector";
@@ -63,13 +71,76 @@ import { TopTabBar } from "./components/TopTabBar";
 import { TriggerMatrixDrawer } from "./components/TriggerMatrixDrawer";
 import { WaveformViewport } from "./components/WaveformViewport";
 import {
-  buildLlmDecoderPrompt,
-  JS_TEMPLATES,
-  TMP102_HLA_SOURCE,
-  W25Q_FLASH_HLA_SOURCE,
-} from "./templates/jsTemplates";
+  mergeRunResults,
+  rerunAnalyzers,
+  runAnalyzer,
+  withDescendantIds,
+} from "./state/analyzerRunner";
+import {
+  addAnalyzer,
+  addMarker,
+  analyzerTreeIds,
+  applyAnalyzerResults,
+  applyCaptureProgress,
+  applyDemoCaptureResult,
+  applyHardwareCaptureResult,
+  applyHardwareSettings,
+  assignChannelToGroup,
+  beginHardwareCapture,
+  centerViewportOn,
+  clearTrigger,
+  createGroup,
+  cycleAnalyzerRadix,
+  cycleChannelColor,
+  cycleChannelTrigger,
+  deleteGroup,
+  EMPTY_TABS_STATE,
+  emptyTriggerStage,
+  hideIdleChannels,
+  jumpViewportTo,
+  markSaved,
+  moveCursor,
+  moveMarker,
+  nudgeCursor,
+  panViewport,
+  patchAnalyzer,
+  removeAnalyzerTree,
+  removeMarker,
+  renameChannel,
+  renameGroup,
+  restoreAfterFailedCapture,
+  setAnalyzerEnabled,
+  setAnalyzerParent,
+  setGlitches,
+  setTriggerConfig,
+  setViewport,
+  showAllChannels,
+  switchDevice,
+  tabsReducer,
+  toggleChannelVisible,
+  toggleCursors,
+  toggleGroupCollapsed,
+  toggleSnap,
+  toggleTriggerEnabled,
+  zoomBack,
+  zoomForward,
+  zoomToCursors,
+  zoomToFit,
+  zoomViewport,
+} from "./state/tabsStore";
+import {
+  createDemoTab,
+  createReadyHardwareTab,
+  hydrateLoadedSrBytes,
+  hydrateLoadedSrTab,
+  isDemoDeviceId,
+  pathBasename,
+  selectGlitchChannels,
+} from "./state/tabFactory";
+import { buildLlmDecoderPrompt, JS_TEMPLATES } from "./templates/jsTemplates";
 import {
   getDefaultDecoderOptions,
+  getNativeRowLabels,
   normalizeNativeOptions,
   pickDefaultDecoderChannels,
 } from "./utils/decoderConfig";
@@ -81,55 +152,38 @@ import {
 } from "./utils/diagnostics";
 import { sanitizeHardwareSettings } from "./utils/hardwareLimits";
 import { getSyntheticCapture } from "./backend/browserFallback";
+import { serializeSessionJson } from "./utils/sessionFile";
 import { buildSrArchiveBytes } from "./utils/srWriter";
+import { getMaxTriggerStages, toBackendTriggerSpec } from "./utils/triggerSpec";
+import {
+  appendWarnings,
+  captureToastMessage,
+  isCaptureFault,
+  toastDurationMs,
+} from "./utils/captureMessages";
+import type { PaletteActions } from "./utils/commandPalette";
+import {
+  cycleTabId,
+  globalShortcut,
+  isTextEntryTarget,
+  type WaveformKeyAction,
+} from "./utils/keyboard";
 import type {
   AnalyzerInstance,
-  BusGroup,
   CaptureRunMode,
   CaptureTab,
-  ChannelConfig,
   DecodedFrame,
   GlitchPulse,
   GlitchRule,
   HardwareAcquisitionSettings,
   InspectorTab,
   McpActivityEntry,
-  RadixFormat,
   ThemeMode,
-  TimingMarker,
-  TriggerCondition,
   WorkbenchDock,
   WorkbenchFilterState,
   WorkbenchTab,
 } from "./types/studio";
 import { DEFAULT_WORKBENCH_FILTER_STATE } from "./types/studio";
-
-const SIGNAL_PALETTE = [
-  "#38bdf8", // UART sky
-  "#34d399", // SPI emerald
-  "#fbbf24", // I2C amber
-  "#f472b6", // PWM/GPIO rose
-  "#60a5fa",
-  "#4ade80",
-  "#22d3ee",
-  "#fb923c",
-];
-
-const MARKER_PALETTE = ["#0ea5e9", "#10b981", "#f59e0b", "#6366f1"];
-
-function createNextMarker(markers: TimingMarker[], sample: number): TimingMarker {
-  const maxNum = markers.reduce((m, mk) => {
-    const mm = /^M(\d+)$/.exec(mk.label);
-    return mm ? Math.max(m, Number(mm[1])) : m;
-  }, 0);
-  const idx = maxNum + 1;
-  return {
-    id: `m-${Date.now()}-${idx}`,
-    label: `M${idx}`,
-    sample,
-    color: MARKER_PALETTE[(idx - 1) % MARKER_PALETTE.length],
-  };
-}
 
 interface TabUiState {
   channelFilter: string;
@@ -143,26 +197,9 @@ const DEFAULT_TAB_UI: TabUiState = {
   channelFilter: "",
   selectedFrameId: null,
   activeGlitchIndex: -1,
-  activeJsAnalyzerId: "an-tmp102",
+  activeJsAnalyzerId: null,
   workbenchFilterState: { ...DEFAULT_WORKBENCH_FILTER_STATE },
 };
-
-function groupForChannel(index: number): { groupId: string | null; color: string } {
-  if (index === 0) return { groupId: "grp-uart", color: "#38bdf8" };
-  if (index >= 1 && index <= 4) return { groupId: "grp-spi", color: "#34d399" };
-  if (index >= 5 && index <= 6) return { groupId: "grp-i2c", color: "#fbbf24" };
-  return { groupId: "grp-pwm", color: "#f472b6" };
-}
-
-function defaultGroups(channelCount: number): BusGroup[] {
-  const base: BusGroup[] = [
-    { id: "grp-uart", name: "UART0", color: "#38bdf8", collapsed: false },
-    { id: "grp-spi", name: "SPI0", color: "#34d399", collapsed: false },
-    { id: "grp-i2c", name: "I2C0", color: "#fbbf24", collapsed: false },
-    { id: "grp-pwm", name: channelCount > 8 ? "PWM / GPIO" : "PWM", color: "#f472b6", collapsed: false },
-  ];
-  return base;
-}
 
 function buildCliCommand(tab: CaptureTab): string {
   const decodeSuffix = (file: string) =>
@@ -184,602 +221,6 @@ function buildCliCommand(tab: CaptureTab): string {
   const capture = `bus-badger-cli capture --device ${hw.deviceId} --rate ${hw.sampleRateHz} ${depthFlag} --vth ${hw.vthVolts} -o capture.sr`;
   const suffix = decodeSuffix("capture.sr");
   return suffix ? `${capture} && ${suffix}` : capture;
-}
-
-function selectGlitchChannels(
-  channels: ChannelConfig[],
-  scope: "all" | "non_clock" | "selected"
-): number[] {
-  const visible = channels.filter((c) => c.visible);
-  if (scope === "all") return visible.map((c) => c.index);
-  if (scope === "selected") {
-    const pwm = visible.filter((c) => c.index >= 7);
-    return pwm.length > 0 ? pwm.map((c) => c.index) : visible.map((c) => c.index);
-  }
-  // non_clock: exclude CLK / SCL lines so fast clocks are never flagged
-  return visible
-    .filter((c) => !/clk|scl/i.test(c.name))
-    .map((c) => c.index);
-}
-
-function isDemoDeviceId(deviceId: string): boolean {
-  return !deviceId || deviceId === "demo" || deviceId === "demo:default";
-}
-
-function toBackendTriggerSpec(
-  trigger: CaptureTab["hardware"]["trigger"],
-  runMode: CaptureRunMode,
-  maxChannels: number
-): BackendTriggerSpec | null {
-  if (!trigger.enabled || runMode === "immediate") return null;
-  const condMap: Record<string, "low" | "high" | "rising" | "falling" | "either_edge"> = {
-    "0": "low",
-    "1": "high",
-    R: "rising",
-    F: "falling",
-    E: "either_edge",
-  };
-  const stages = trigger.stages
-    .map((st) => {
-      const conditions: Record<number, "low" | "high" | "rising" | "falling" | "either_edge"> = {};
-      for (const [k, v] of Object.entries(st.conditions)) {
-        const ch = Number(k);
-        const mapped = condMap[v];
-        if (mapped && ch >= 0 && ch < maxChannels) conditions[ch] = mapped;
-      }
-      return { conditions, repeat_count: Math.max(1, st.repeatCount || 1) };
-    })
-    .filter((st) => Object.keys(st.conditions).length > 0);
-  if (stages.length === 0) return null;
-  return {
-    stages,
-    pre_trigger_ratio: Math.max(0, Math.min(0.9, trigger.preTriggerPercent / 100)),
-  };
-}
-
-function syncChannelsToTier(
-  prevChannels: ChannelConfig[],
-  tier: number,
-  resetDemoNames = false
-): ChannelConfig[] {
-  const byIdx = new Map(prevChannels.map((c) => [c.index, c]));
-  const total = Math.max(tier, prevChannels.length);
-  const out: ChannelConfig[] = [];
-  for (let idx = 0; idx < total; idx++) {
-    const prev = resetDemoNames ? undefined : byIdx.get(idx);
-    out.push({
-      index: idx,
-      name: prev?.name || `D${idx}`,
-      color: prev?.color ?? SIGNAL_PALETTE[idx % SIGNAL_PALETTE.length],
-      visible: idx < tier,
-      groupId: resetDemoNames ? null : (prev?.groupId ?? null),
-      initialLevel: prev?.initialLevel ?? 0,
-      finalLevel: prev?.finalLevel ?? 0,
-      edgeCount: prev?.edgeCount ?? 0,
-      stuckLevel: prev?.stuckLevel ?? null,
-    });
-  }
-  return out;
-}
-
-function createReadyHardwareTab(params: {
-  id: string;
-  device: BackendDeviceInfo;
-}): CaptureTab {
-  const { id, device } = params;
-  const maxCh = device.capabilities.max_channels >= 16 ? 16 : 8;
-  // Prefer USB Stream mode by default so real-time live display + multi-second captures work immediately
-  const streamPreset = device.capabilities.presets.find(
-    (p) => p.mode === "stream" && p.max_channels >= maxCh
-  );
-  const defaultPreset =
-    streamPreset ??
-    device.capabilities.presets.find((p) => p.mode === "buffer") ??
-    device.capabilities.presets[0];
-  const acqMode =
-    defaultPreset?.mode === "stream"
-      ? "stream"
-      : device.capabilities.supports_rle
-        ? "buffer_rle"
-        : "buffer";
-  const sampleRateHz = defaultPreset?.supported_rates.includes(10_000_000)
-    ? 10_000_000
-    : defaultPreset?.supported_rates.includes(1_000_000)
-      ? 1_000_000
-      : (defaultPreset?.max_sample_rate ?? 1_000_000);
-  const vthVolts = device.capabilities.voltage_threshold?.default_volts ?? 1.65;
-
-  const rawHw: HardwareAcquisitionSettings = {
-    deviceId: device.id,
-    deviceName: device.model,
-    channelTier: maxCh,
-    sampleRateHz,
-    sampleCount: Math.min(20_000_000, Math.max(200_000, sampleRateHz)),
-    continuous: false,
-    vthVolts,
-    vthLabel: vthVolts === 1.65 ? "3.3V CMOS" : `${vthVolts}V`,
-    acqMode,
-    runMode: "single",
-    trigger: {
-      enabled: false,
-      preTriggerPercent: 10,
-      stages: [{ id: "S1", logic: "AND", repeatCount: 1, conditions: {} }],
-    },
-  };
-  const hardware = sanitizeHardwareSettings(rawHw, device);
-  const channels = syncChannelsToTier([], hardware.channelTier, true);
-
-  return {
-    id,
-    title: `${device.model} — Live`,
-    kind: "live",
-    dirty: false,
-    recordedSampleRate: hardware.sampleRateHz,
-    recordedSampleCount: 0,
-    triggerSample: null,
-    memoryBytes: 0,
-    hardware,
-    channels,
-    groups: [],
-    analyzers: [],
-    glitches: [],
-    glitchRule: { mode: "runt_ratio", ratio: 0.2 },
-    glitchScope: "non_clock",
-    cursorsEnabled: false,
-    snapEnabled: true,
-    cursorA: { sample: 0 },
-    cursorB: { sample: 0 },
-    markers: [],
-    viewport: { startSample: 0, endSample: 1000 },
-    zoomHistory: [],
-    zoomFuture: [],
-  };
-}
-
-async function hydrateCaptureTab(params: {
-  id: string;
-  title: string;
-  kind: "live" | "file" | "demo";
-  deviceId?: string;
-  channelCount: 8 | 16;
-  sampleRate: number;
-  sampleCount: number;
-  mode?: "stream" | "buffer";
-  rleEnabled?: boolean;
-  voltageThresholdV?: number;
-}): Promise<CaptureTab> {
-  const cap = await runBackendCapture({
-    sessionId: params.id,
-    device: params.deviceId ?? "demo:default",
-    channelCount: params.channelCount,
-    sampleRate: params.sampleRate,
-    sampleCount: params.sampleCount,
-    mode: params.mode,
-    rleEnabled: params.rleEnabled,
-    voltageThresholdV: params.voltageThresholdV,
-  });
-
-  const channels: ChannelConfig[] = cap.channels.map((c) => {
-    const meta = groupForChannel(c.index);
-    return {
-      index: c.index,
-      name: c.name,
-      color: meta.color,
-      visible: c.index < 12, // Keep 12 active visible by default on 16ch; D12..D15 idle toggleable
-      groupId: meta.groupId,
-      initialLevel: c.initialLevel,
-      finalLevel: c.finalLevel,
-      edgeCount: c.edgeCount,
-      stuckLevel: c.stuckLevel,
-    };
-  });
-
-  // Run native decoders (UART=D0, SPI=D1..D4, I2C=D5..D6) matching demo generator
-  const uartRes = await runNativeDecoder(params.id, "an-uart", "uart", { rx: 0 }, { baud: 115200 });
-  const spiRes = await runNativeDecoder(
-    params.id,
-    "an-spi",
-    "spi",
-    { clk: 1, mosi: 2, miso: 3, cs: 4 },
-    { cpol: 0, cpha: 0 }
-  );
-  const i2cRes = await runNativeDecoder(params.id, "an-i2c", "i2c", { scl: 5, sda: 6 }, {});
-
-  // Run starter JS HLAs (W25Q Flash on SPI, TMP102 on I2C)
-  const w25qRes = await runScriptDecoder({
-    sessionId: params.id,
-    analyzerId: "an-w25q",
-    source: W25Q_FLASH_HLA_SOURCE,
-    channels: {},
-    options: {},
-    inputChannels: { clk: 1, mosi: 2, miso: 3, cs: 4 },
-    inputOptions: { cpol: 0, cpha: 0 },
-    upstreamFrames: spiRes.frames,
-  });
-
-  const tmpRes = await runScriptDecoder({
-    sessionId: params.id,
-    analyzerId: "an-tmp102",
-    source: TMP102_HLA_SOURCE,
-    channels: {},
-    options: {},
-    inputChannels: { scl: 5, sda: 6 },
-    inputOptions: {},
-    upstreamFrames: i2cRes.frames,
-  });
-
-  const analyzers: AnalyzerInstance[] = [
-    {
-      id: "an-uart",
-      decoderId: "uart",
-      name: "UART0",
-      kind: "native",
-      enabled: true,
-      expanded: true,
-      radix: "ascii",
-      channels: { rx: 0 },
-      options: { baud: 115200 },
-      elapsedMs: uartRes.elapsedMs,
-      frames: uartRes.frames,
-      rowLabels: ["UART0 Bytes"],
-    },
-    {
-      id: "an-spi",
-      decoderId: "spi",
-      name: "SPI0",
-      kind: "native",
-      enabled: true,
-      expanded: true,
-      radix: "hex",
-      channels: { clk: 1, mosi: 2, miso: 3, cs: 4 },
-      options: { cpol: 0, cpha: 0 },
-      elapsedMs: spiRes.elapsedMs,
-      frames: spiRes.frames,
-      rowLabels: ["SPI0 MOSI", "SPI0 MISO"],
-    },
-    {
-      id: "an-w25q",
-      decoderId: "w25q-flash-hla",
-      name: "W25Q Flash [HLA]",
-      kind: "js_hla",
-      parentId: "an-spi",
-      enabled: true,
-      expanded: true,
-      radix: "hex",
-      channels: {},
-      options: {},
-      source: W25Q_FLASH_HLA_SOURCE,
-      fileName: "w25q_flash_hla.js",
-      watching: true,
-      elapsedMs: w25qRes.elapsedMs,
-      logs: w25qRes.logs,
-      diagnostic: w25qRes.diagnostic,
-      lastGoodFrames: w25qRes.frames,
-      frames: w25qRes.frames,
-      rowLabels: ["W25Q Flash [HLA]"],
-    },
-    {
-      id: "an-i2c",
-      decoderId: "i2c",
-      name: "I2C0",
-      kind: "native",
-      enabled: true,
-      expanded: true,
-      radix: "hex",
-      channels: { scl: 5, sda: 6 },
-      options: {},
-      elapsedMs: i2cRes.elapsedMs,
-      frames: i2cRes.frames,
-      rowLabels: ["I2C0"],
-    },
-    {
-      id: "an-tmp102",
-      decoderId: "tmp102-hla",
-      name: "TMP102 [JS HLA]",
-      kind: "js_hla",
-      parentId: "an-i2c",
-      enabled: true,
-      expanded: true,
-      radix: "hex",
-      channels: {},
-      options: {},
-      source: TMP102_HLA_SOURCE,
-      fileName: "tmp102_hla.js",
-      watching: true,
-      elapsedMs: tmpRes.elapsedMs,
-      logs: tmpRes.logs,
-      diagnostic: tmpRes.diagnostic,
-      lastGoodFrames: tmpRes.frames,
-      frames: tmpRes.frames,
-      rowLabels: ["TMP102 [JS HLA]"],
-    },
-  ];
-
-  const glitchRule: GlitchRule = { mode: "runt_ratio", ratio: 0.2 };
-  const glitchScope = "non_clock" as const;
-  const glitches = await findGlitches(
-    params.id,
-    selectGlitchChannels(channels, glitchScope),
-    glitchRule,
-    cap.sampleRate
-  );
-
-  // Frame initial viewport tightly around the trigger + active protocol bursts
-  const origin = cap.triggerSample ?? 0;
-  const initStart = Math.max(0, origin - 160);
-  const initEnd = Math.min(cap.sampleCount, origin + 1850);
-  const curA = origin + 35;
-  const curB = origin + 307;
-
-  return {
-    id: params.id,
-    title: params.title,
-    kind: params.kind,
-    dirty: false,
-    recordedSampleRate: cap.sampleRate,
-    recordedSampleCount: cap.sampleCount,
-    triggerSample: cap.triggerSample,
-    memoryBytes: cap.memoryBytes,
-    rleRatio: undefined,
-    hardware: {
-      deviceId: params.deviceId ?? "demo:default",
-      deviceName: "Demo Simulator",
-      channelTier: params.channelCount,
-      sampleRateHz: cap.sampleRate,
-      sampleCount: cap.sampleCount,
-      continuous: false,
-      vthVolts: 1.65,
-      vthLabel: "3.3V CMOS",
-      acqMode: "stream",
-      runMode: "single",
-      trigger: {
-        enabled: true,
-        preTriggerPercent: 10,
-        stages: [
-          {
-            id: "S1",
-            logic: "AND",
-            repeatCount: 1,
-            conditions: { 4: "F" },
-          },
-        ],
-      },
-    },
-    channels,
-    groups: defaultGroups(params.channelCount),
-    analyzers,
-    glitches,
-    glitchRule,
-    glitchScope,
-    cursorsEnabled: true,
-    snapEnabled: true,
-    cursorA: { sample: curA, snappedChannel: 4, snappedEdge: "F" },
-    cursorB: { sample: curB, snappedChannel: 4, snappedEdge: "R" },
-    markers: [
-      { id: "m-1", label: "M1", sample: origin + 30, color: "#0ea5e9" },
-      { id: "m-2", label: "M2", sample: origin + 640, color: "#10b981" },
-    ],
-    viewport: { startSample: initStart, endSample: initEnd },
-    zoomHistory: [],
-    zoomFuture: [],
-  };
-}
-
-function pathBasename(p: string): string {
-  const parts = p.split(/[\\/]/);
-  return parts[parts.length - 1] || p;
-}
-
-interface SavedSessionPayload {
-  schema?: string;
-  title?: string;
-  triggerSample?: number | null;
-  channels?: { index: number; name?: string; color?: string; visible?: boolean }[];
-  analyzers?: {
-    id: string;
-    decoderId: string;
-    name: string;
-    kind: "native" | "js_protocol" | "js_hla";
-    parentId?: string;
-    enabled?: boolean;
-    radix?: RadixFormat;
-    channels?: Record<string, number>;
-    options?: Record<string, unknown>;
-    source?: string;
-    fileName?: string;
-    filePath?: string;
-  }[];
-  markers?: { id: string; label: string; sample: number; channel?: number; color: string }[];
-  cursors?: { a?: number; b?: number };
-}
-
-async function hydrateLoadedSrFromSummary(
-  id: string,
-  title: string,
-  filePath: string | undefined,
-  cap: CaptureSummaryResult & { sessionJson?: string | null }
-): Promise<{ tab: CaptureTab; restoredSession: boolean }> {
-  let saved: SavedSessionPayload | null = null;
-  if (cap.sessionJson) {
-    try {
-      saved = JSON.parse(cap.sessionJson) as SavedSessionPayload;
-    } catch {
-      saved = null;
-    }
-  }
-
-  const savedChannels = new Map(
-    (saved?.channels ?? []).map((c) => [c.index, c])
-  );
-
-  const channels: ChannelConfig[] = cap.channels.map((c) => {
-    const ov = savedChannels.get(c.index);
-    const trimmedSaved = ov?.name?.trim();
-    const trimmedMeta = c.name?.trim();
-    return {
-      index: c.index,
-      name: trimmedSaved || trimmedMeta || `D${c.index}`,
-      color: ov?.color ?? SIGNAL_PALETTE[c.index % SIGNAL_PALETTE.length],
-      visible: ov?.visible ?? true,
-      groupId: null,
-      initialLevel: c.initialLevel,
-      finalLevel: c.finalLevel,
-      edgeCount: c.edgeCount,
-      stuckLevel: c.stuckLevel,
-    };
-  });
-
-  const analyzers: AnalyzerInstance[] = [];
-  if (saved?.analyzers && saved.analyzers.length > 0) {
-    // 1. Run native decoders first so stacked HLAs receive upstream frames.
-    const nativeFramesById = new Map<string, { frames: DecodedFrame[]; channels: Record<string, number>; options: Record<string, unknown> }>();
-    for (const a of saved.analyzers) {
-      if (a.kind !== "native") continue;
-      const chMap = a.channels ?? {};
-      const opts = a.options ?? {};
-      try {
-        const res = await runNativeDecoder(id, a.id, a.decoderId, chMap, opts);
-        nativeFramesById.set(a.id, { frames: res.frames, channels: chMap, options: opts });
-        analyzers.push({
-          id: a.id,
-          decoderId: a.decoderId,
-          name: a.name,
-          kind: "native",
-          enabled: a.enabled ?? true,
-          expanded: true,
-          radix: a.radix ?? (a.decoderId === "uart" ? "ascii" : "hex"),
-          channels: chMap,
-          options: opts,
-          elapsedMs: res.elapsedMs,
-          frames: res.frames,
-          rowLabels:
-            a.decoderId === "spi"
-              ? [`${a.name} MOSI`, `${a.name} MISO`]
-              : [a.name],
-        });
-      } catch {
-        // Keep decoder entry disabled if channel indices don't match this file.
-      }
-    }
-
-    // 2. Run JS decoders / HLAs.
-    for (const a of saved.analyzers) {
-      if (a.kind === "native") continue;
-      const parentInfo = a.parentId ? nativeFramesById.get(a.parentId) : undefined;
-      const source = a.source ?? "";
-      const res = await runScriptDecoder({
-        sessionId: id,
-        analyzerId: a.id,
-        source,
-        channels: a.channels ?? {},
-        options: a.options ?? {},
-        inputChannels: parentInfo?.channels ?? {},
-        inputOptions: parentInfo?.options ?? {},
-        upstreamFrames: parentInfo?.frames ?? [],
-      });
-      analyzers.push({
-        id: a.id,
-        decoderId: a.decoderId,
-        name: a.name,
-        kind: a.kind,
-        parentId: a.parentId,
-        enabled: a.enabled ?? true,
-        expanded: true,
-        radix: a.radix ?? "hex",
-        channels: a.channels ?? {},
-        options: a.options ?? {},
-        source,
-        fileName: a.fileName,
-        filePath: a.filePath,
-        watching: false,
-        elapsedMs: res.elapsedMs,
-        logs: res.logs,
-        diagnostic: res.diagnostic,
-        lastGoodFrames: res.frames,
-        frames: res.frames,
-        rowLabels: [a.name],
-      });
-    }
-  }
-
-  const glitchRule: GlitchRule = { mode: "runt_ratio", ratio: 0.2 };
-  const glitchScope = "non_clock" as const;
-  // Populated asynchronously after the tab opens so huge captures render immediately
-  const glitches: GlitchPulse[] = [];
-
-  const span = Math.max(1, cap.sampleCount);
-  const curA = Math.min(span, Math.max(0, saved?.cursors?.a ?? Math.floor(span * 0.15)));
-  const curB = Math.min(span, Math.max(0, saved?.cursors?.b ?? Math.floor(span * 0.35)));
-  const restoredTriggerSample: number | null =
-    cap.triggerSample != null
-      ? cap.triggerSample
-      : typeof saved?.triggerSample === "number" && Number.isFinite(saved.triggerSample)
-        ? Math.max(0, Math.min(cap.sampleCount, saved.triggerSample))
-        : null;
-
-  return {
-    restoredSession: saved !== null,
-    tab: {
-      id,
-      title,
-      kind: "file",
-      filePath,
-      dirty: false,
-      recordedSampleRate: cap.sampleRate,
-      recordedSampleCount: cap.sampleCount,
-      triggerSample: restoredTriggerSample,
-      memoryBytes: cap.memoryBytes,
-      hardware: {
-        deviceId: "file",
-        deviceName: "Offline Archive",
-        channelTier: channels.length > 8 ? 16 : 8,
-        sampleRateHz: cap.sampleRate,
-        sampleCount: cap.sampleCount,
-        continuous: false,
-        vthVolts: 1.65,
-        vthLabel: "3.3V CMOS",
-        acqMode: "stream",
-        runMode: "single",
-        trigger: {
-          enabled: false,
-          preTriggerPercent: 10,
-          stages: [{ id: "S1", logic: "AND", repeatCount: 1, conditions: {} }],
-        },
-      },
-      channels,
-      groups: [],
-      analyzers,
-      glitches,
-      glitchRule,
-      glitchScope,
-      cursorsEnabled: true,
-      snapEnabled: true,
-      cursorA: { sample: curA },
-      cursorB: { sample: curB },
-      markers: saved?.markers ?? [],
-      viewport: { startSample: 0, endSample: Math.max(1, cap.sampleCount) },
-      zoomHistory: [],
-      zoomFuture: [],
-    },
-  };
-}
-
-async function hydrateLoadedSrTab(
-  id: string,
-  path: string
-): Promise<{ tab: CaptureTab; restoredSession: boolean }> {
-  const cap = await loadSrFile(id, path);
-  return hydrateLoadedSrFromSummary(id, pathBasename(path), path, cap);
-}
-
-async function hydrateLoadedSrBytes(
-  id: string,
-  fileName: string,
-  bytes: Uint8Array,
-  onProgress?: (ev: SrLoadProgressEvent) => void
-): Promise<{ tab: CaptureTab; restoredSession: boolean }> {
-  const cap = await loadSrBytes(id, bytes, onProgress);
-  return hydrateLoadedSrFromSummary(id, fileName, undefined, cap);
 }
 
 interface SrLoadingState {
@@ -805,8 +246,30 @@ export function App() {
     }
     return "dark";
   });
-  const [tabs, setTabs] = useState<CaptureTab[]>([]);
-  const [activeTabId, setActiveTabId] = useState<string>("");
+  // Tab/session state lives in a pure reducer (state/tabsStore.ts); every change goes
+  // through `openTab` / `updateTab` / `dispatchTabs`.
+  const [tabsState, dispatchTabs] = useReducer(tabsReducer, EMPTY_TABS_STATE);
+  const tabs = tabsState.tabs;
+  const activeTabId = tabsState.activeTabId;
+  const updateTab = useCallback(
+    (id: string, update: (tab: CaptureTab) => CaptureTab) =>
+      dispatchTabs({ type: "tab_updated", id, update }),
+    []
+  );
+  const openTab = useCallback(
+    (tab: CaptureTab) => dispatchTabs({ type: "tab_opened", tab }),
+    []
+  );
+  const setActiveTabId = useCallback(
+    (id: string) => dispatchTabs({ type: "tab_selected", id }),
+    []
+  );
+  // The browser-only preview opens one demo capture; the desktop app starts empty.
+  const [booting, setBooting] = useState<boolean>(() => !isTauriRuntime());
+  const [pendingCloseTabId, setPendingCloseTabId] = useState<string | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
+  // Filled in on every render (below) so palette entries always call current handlers.
+  const paletteActionsRef = useRef<PaletteActions | null>(null);
   const [gutterWidth, setGutterWidth] = useState<number>(() =>
     readPersistedNumber("bus-badger-gutter-width", 216, 140, 420)
   );
@@ -867,26 +330,8 @@ export function App() {
 
   const [mcpTargetTabId, setMcpTargetTabId] = useState<string>("");
   const [mcpAllowLiveCapture, setMcpAllowLiveCapture] = useState<boolean>(false);
-  const [mcpLog, setMcpLog] = useState<McpActivityEntry[]>([
-    {
-      id: "mcp-1",
-      timestamp: "14:22:08",
-      tool: "load_script_decoder",
-      summary: "Loaded tmp102_hla.js on I2C0 → 2 temperature frames (25.5 °C, 25.6 °C)",
-      elapsedMs: 1.8,
-      status: "ok",
-      scriptId: "an-tmp102",
-    },
-    {
-      id: "mcp-2",
-      timestamp: "14:21:44",
-      tool: "inspect_edges",
-      summary: "Scanned D8 PWM_OUT → detected 3 runt pulses (1.0 µs)",
-      elapsedMs: 0.6,
-      status: "ok",
-      jumpSample: 41000,
-    },
-  ]);
+  // Only real activity reported by the desktop backend ever enters this log.
+  const [mcpLog, setMcpLog] = useState<McpActivityEntry[]>([]);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const captureTimerRef = useRef<number | null>(null);
@@ -898,7 +343,7 @@ export function App() {
   const pendingDemoCompletionRef = useRef<(() => void) | null>(null);
   const lastStandaloneRevRef = useRef<number>(0);
   const standaloneSourceForcedRef = useRef<boolean>(false);
-  const nextTabNumberRef = useRef<number>(3);
+  const nextTabNumberRef = useRef<number>(isTauriRuntime() ? 1 : 2);
   const repeatActiveRef = useRef<boolean>(false);
   const forceRestartRef = useRef<boolean>(false);
   const jsDebounceRef = useRef<number | null>(null);
@@ -920,17 +365,23 @@ export function App() {
     stop: () => {},
   });
 
-  const notify = useCallback((msg: string, opts?: { reportTelemetry?: boolean }) => {
-    setToast(msg);
-    if (
-      opts?.reportTelemetry !== false &&
-      /failed|error|timed out|overflow|invalid|unknown/i.test(msg)
-    ) {
-      logFrontendEvent("ui.toast", msg, "ERROR");
-    }
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
-  }, []);
+  const notify = useCallback(
+    (msg: string, opts?: { reportTelemetry?: boolean; durationMs?: number }) => {
+      setToast(msg);
+      if (
+        opts?.reportTelemetry !== false &&
+        /failed|error|timed out|overflow|invalid|unknown/i.test(msg)
+      ) {
+        logFrontendEvent("ui.toast", msg, "ERROR");
+      }
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = window.setTimeout(
+        () => setToast(null),
+        opts?.durationMs ?? 2600
+      );
+    },
+    []
+  );
 
   // Sync theme attribute to <html> BEFORE child canvas useEffects read CSS custom properties
   useLayoutEffect(() => {
@@ -1073,36 +524,33 @@ export function App() {
     }
   }, [latestCrash, notify]);
 
-  // Bootstrap initial tabs (Live 16ch DSLogic Plus + Offline 8ch demo_mixed.sr)
+  // Startup document. The desktop app opens with no tabs (see <EmptyWorkspace />): it
+  // never invents a capture. The browser-only preview has no hardware or file dialogs,
+  // so it opens one clearly labelled demo capture to have something to show.
   useEffect(() => {
+    if (isTauriRuntime()) return;
     let cancelled = false;
     (async () => {
-      const liveTab = await hydrateCaptureTab({
-        id: "tab-demo-1",
-        title: "Demo — Mixed Bus",
-        kind: "demo",
-        deviceId: "demo:default",
-        channelCount: 16,
-        sampleRate: 1_000_000,
-        sampleCount: 40_000,
-      });
-      const fileTab = await hydrateCaptureTab({
-        id: "tab-file-1",
-        title: "demo_mixed.sr",
-        kind: "file",
-        deviceId: "demo:default",
-        channelCount: 8,
-        sampleRate: 1_000_000,
-        sampleCount: 40_000,
-      });
-      if (cancelled) return;
-      setTabs([liveTab, fileTab]);
-      setActiveTabId(initialParams.get("tab") === "file" ? fileTab.id : liveTab.id);
+      try {
+        const demoTab = await createDemoTab({
+          id: "tab-demo-1",
+          title: "Demo — Mixed Bus",
+          channelCount: 16,
+          sampleRate: 1_000_000,
+          sampleCount: 40_000,
+        });
+        if (cancelled) return;
+        openTab(demoTab);
+      } catch {
+        // Fall through to the empty workspace; the user can still open a file.
+      } finally {
+        if (!cancelled) setBooting(false);
+      }
     })();
     return () => {
       cancelled = true;
     };
-  }, [initialParams]);
+  }, [openTab]);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null,
@@ -1169,45 +617,19 @@ export function App() {
     }
   }, [tabs, mcpTargetTabId, activeTabId]);
 
+  const activeTabIdResolved = activeTab?.id ?? "";
   const updateActiveTab = useCallback(
     (updater: (prev: CaptureTab) => CaptureTab) => {
-      setTabs((prev) =>
-        prev.map((t) => (t.id === (activeTab?.id ?? "") ? updater(t) : t))
-      );
+      if (activeTabIdResolved) updateTab(activeTabIdResolved, updater);
     },
-    [activeTab?.id]
+    [activeTabIdResolved, updateTab]
   );
 
   const jumpToSampleInTab = useCallback(
     (tabId: string, sample: number, desiredSpan?: number) => {
-      setTabs((prev) =>
-        prev.map((t) => {
-          if (t.id !== tabId) return t;
-          const curSpan = t.viewport.endSample - t.viewport.startSample;
-          const span = Math.max(80, Math.min(t.recordedSampleCount, desiredSpan ?? curSpan));
-          let start = sample - span / 2;
-          let end = sample + span / 2;
-          if (start < 0) {
-            end -= start;
-            start = 0;
-          }
-          if (end > t.recordedSampleCount) {
-            start -= end - t.recordedSampleCount;
-            end = t.recordedSampleCount;
-          }
-          return {
-            ...t,
-            zoomHistory: [...t.zoomHistory.slice(-24), t.viewport],
-            zoomFuture: [],
-            viewport: {
-              startSample: Math.max(0, start),
-              endSample: Math.min(t.recordedSampleCount, end),
-            },
-          };
-        })
-      );
+      updateTab(tabId, (t) => centerViewportOn(t, sample, desiredSpan));
     },
-    []
+    [updateTab]
   );
 
   const jumpToSample = useCallback(
@@ -1221,27 +643,26 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       // Escape closes overlays even when focus is inside a form control/checkbox/range.
+      if (e.key === "Escape" && pendingCloseTabId !== null) {
+        e.preventDefault();
+        setPendingCloseTabId(null);
+        return;
+      }
       if (e.key === "Escape" && (exportOpen || triggerDrawerOpen)) {
         e.preventDefault();
         setExportOpen(false);
         setTriggerDrawerOpen(false);
         return;
       }
-      const target = e.target as HTMLElement | null;
-      const inInput =
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable ||
-          target.closest(".cm-editor"));
-
-      if (inInput) return;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (isTextEntryTarget(e.target)) return;
 
       // No global shortcut leaks behind open overlays/popovers.
       if (
         exportOpen ||
         triggerDrawerOpen ||
+        paletteOpen ||
+        pendingCloseTabId !== null ||
         firmwarePrompt !== null ||
         Boolean(document.querySelector(".popover-menu"))
       ) {
@@ -1284,46 +705,20 @@ export function App() {
         setInspectorPanel((p) => (p ? null : "analyzers"));
       } else if (e.key.toLowerCase() === "f" && activeTab) {
         e.preventDefault();
-        updateActiveTab((t) => ({
-          ...t,
-          zoomHistory: [...t.zoomHistory.slice(-24), t.viewport],
-          zoomFuture: [],
-          viewport: { startSample: 0, endSample: t.recordedSampleCount },
-        }));
+        updateActiveTab(zoomToFit);
       } else if (e.key.toLowerCase() === "t" && activeTab) {
         e.preventDefault();
         if (activeTab.triggerSample !== null) jumpToSample(activeTab.triggerSample);
       } else if (e.key.toLowerCase() === "m" && activeTab) {
         e.preventDefault();
-        updateActiveTab((t) => ({
-          ...t,
-          dirty: true,
-          markers: [...t.markers, createNextMarker(t.markers, t.cursorA.sample)],
-        }));
+        const now = Date.now();
+        updateActiveTab((t) => addMarker(t, t.cursorA.sample, now));
       } else if (e.altKey && e.key === "ArrowLeft") {
         e.preventDefault();
-        updateActiveTab((t) => {
-          if (t.zoomHistory.length === 0) return t;
-          const prev = t.zoomHistory[t.zoomHistory.length - 1];
-          return {
-            ...t,
-            zoomHistory: t.zoomHistory.slice(0, -1),
-            zoomFuture: [t.viewport, ...t.zoomFuture.slice(0, 24)],
-            viewport: prev,
-          };
-        });
+        updateActiveTab(zoomBack);
       } else if (e.altKey && e.key === "ArrowRight") {
         e.preventDefault();
-        updateActiveTab((t) => {
-          if (t.zoomFuture.length === 0) return t;
-          const next = t.zoomFuture[0];
-          return {
-            ...t,
-            zoomHistory: [...t.zoomHistory.slice(-24), t.viewport],
-            zoomFuture: t.zoomFuture.slice(1),
-            viewport: next,
-          };
-        });
+        updateActiveTab(zoomForward);
       } else if (e.key === "Escape") {
         setExportOpen(false);
         setTriggerDrawerOpen(false);
@@ -1331,64 +726,43 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeTab, updateActiveTab, jumpToSample, exportOpen, triggerDrawerOpen, firmwarePrompt]);
+  }, [
+    activeTab,
+    updateActiveTab,
+    jumpToSample,
+    exportOpen,
+    triggerDrawerOpen,
+    paletteOpen,
+    firmwarePrompt,
+    pendingCloseTabId,
+  ]);
 
-  // Execute a JS analyzer against its upstream frames (or raw channels)
+  // Run one JS analyzer (and everything stacked on it) on the tab's current capture.
+  // The script receives the frames of the parent chain configured in the UI — a native
+  // decoder, a JS protocol decoder or another HLA — identically in the desktop backend
+  // and the browser preview runtime.
   const executeJsAnalyzer = useCallback(
     async (tabSnapshot: CaptureTab, analyzerId: string, overrideSource?: string) => {
-      const target = tabSnapshot.analyzers.find((a) => a.id === analyzerId);
-      if (!target) return;
-      const parent = target.parentId
-        ? tabSnapshot.analyzers.find((a) => a.id === target.parentId)
-        : undefined;
-      const source = overrideSource ?? target.source ?? "";
-
-      const res = await runScriptDecoder({
-        sessionId: tabSnapshot.id,
-        analyzerId: target.id,
-        source,
-        channels: target.channels,
-        options: target.options,
-        inputChannels: parent?.channels ?? {},
-        inputOptions: parent?.options ?? {},
-        upstreamFrames: parent?.frames ?? [],
-      });
-
-      setTabs((prev) =>
-        prev.map((t) => {
-          if (t.id !== tabSnapshot.id) return t;
-          return {
-            ...t,
-            dirty: true,
-            analyzers: t.analyzers.map((a) => {
-              if (a.id !== analyzerId) return a;
-              return {
-                ...a,
-                source,
-                elapsedMs: res.elapsedMs,
-                logs: res.logs,
-                diagnostic: res.diagnostic,
-                frames: res.ok ? res.frames : a.lastGoodFrames ?? a.frames,
-                lastGoodFrames: res.ok ? res.frames : a.lastGoodFrames,
-              };
-            }),
-          };
-        })
+      const stack = tabSnapshot.analyzers.map((a) =>
+        a.id === analyzerId && overrideSource !== undefined
+          ? { ...a, source: overrideSource }
+          : a
       );
+      if (!stack.some((a) => a.id === analyzerId)) return;
+      const ids = withDescendantIds(stack, analyzerId);
+      const { analyzers: results } = await rerunAnalyzers(tabSnapshot.id, stack, {
+        freshData: false,
+        only: ids,
+      });
+      updateTab(tabSnapshot.id, (t) => applyAnalyzerResults(t, results, ids));
     },
-    []
+    [updateTab]
   );
 
   const handleUpdateJsSource = useCallback(
     (analyzerId: string, source: string) => {
       if (!activeTab) return;
-      updateActiveTab((t) => ({
-        ...t,
-        dirty: true,
-        analyzers: t.analyzers.map((a) =>
-          a.id === analyzerId ? { ...a, source } : a
-        ),
-      }));
+      updateActiveTab((t) => patchAnalyzer(t, analyzerId, { source }));
       if (autoRunJs) {
         if (jsDebounceRef.current) window.clearTimeout(jsDebounceRef.current);
         jsDebounceRef.current = window.setTimeout(() => {
@@ -1448,11 +822,11 @@ export function App() {
         ),
       };
       standaloneSourceForcedRef.current = true;
-      setTabs((prev) => prev.map((t) => (t.id === activeTab.id ? updatedTab : t)));
+      updateTab(activeTab.id, (t) => patchAnalyzer(t, targetId, updatedAnalyzer));
       void executeJsAnalyzer(updatedTab, targetId, tpl.source);
       notify(`Loaded template: ${tpl.name}`);
     },
-    [activeTab, activeJsAnalyzerId, executeJsAnalyzer, notify]
+    [activeTab, activeJsAnalyzerId, executeJsAnalyzer, notify, updateTab]
   );
 
   const scheduleBackgroundGlitchScan = useCallback((tab: CaptureTab) => {
@@ -1460,14 +834,12 @@ export function App() {
     if (chs.length === 0) return;
     void findGlitches(tab.id, chs, tab.glitchRule, tab.recordedSampleRate)
       .then((glitches) => {
-        setTabs((prev) =>
-          prev.map((t) => (t.id === tab.id ? { ...t, glitches } : t))
-        );
+        updateTab(tab.id, (t) => setGlitches(t, glitches));
       })
       .catch(() => {
         // Non-fatal: tab remains usable even if background glitch scan fails.
       });
-  }, []);
+  }, [updateTab]);
 
   // Subscribe to Tauri .sr archive decompression & pyramid indexing progress events
   useEffect(() => {
@@ -1511,22 +883,28 @@ export function App() {
         percent: 2,
       });
       try {
-        const { tab, restoredSession } = await hydrateLoadedSrTab(id, path);
-        setTabs((prev) => [...prev, tab]);
-        setActiveTabId(tab.id);
+        const { tab, restoredSession, warnings } = await hydrateLoadedSrTab(id, path);
+        openTab(tab);
+        // File problems (assumed sample rate, skipped analog channels, ...) describe the
+        // user's own file, so they are shown but never forwarded as app errors.
         notify(
-          restoredSession
-            ? `Opened ${tab.title} (restored bus-badger-session.json)`
-            : `Opened ${tab.title} (${tab.recordedSampleCount.toLocaleString()} samples, ${tab.channels.length} ch)`
+          appendWarnings(
+            restoredSession
+              ? `Opened ${tab.title} (restored bus-badger-session.json)`
+              : `Opened ${tab.title} (${tab.recordedSampleCount.toLocaleString()} samples, ${tab.channels.length} ch)`,
+            warnings
+          ),
+          { reportTelemetry: false, durationMs: toastDurationMs(null, warnings) }
         );
         scheduleBackgroundGlitchScan(tab);
       } catch (err) {
+        void closeSession(id).catch(() => {});
         notify(`Open .sr failed: ${String(err)}`);
       } finally {
         setLoadingSr((prev) => (prev?.sessionId === id ? null : prev));
       }
     },
-    [notify, scheduleBackgroundGlitchScan]
+    [notify, openTab, scheduleBackgroundGlitchScan]
   );
 
   const handleOpenSrFileObject = useCallback(
@@ -1542,7 +920,7 @@ export function App() {
       });
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
-        const { tab, restoredSession } = await hydrateLoadedSrBytes(id, file.name, bytes, (ev) => {
+        const { tab, restoredSession, warnings } = await hydrateLoadedSrBytes(id, file.name, bytes, (ev) => {
           setLoadingSr((prev) =>
             prev && prev.sessionId === id
               ? {
@@ -1555,21 +933,27 @@ export function App() {
               : prev
           );
         });
-        setTabs((prev) => [...prev, tab]);
-        setActiveTabId(tab.id);
+        openTab(tab);
+        // File problems (assumed sample rate, skipped analog channels, ...) describe the
+        // user's own file, so they are shown but never forwarded as app errors.
         notify(
-          restoredSession
-            ? `Opened ${tab.title} (restored bus-badger-session.json)`
-            : `Opened ${tab.title} (${tab.recordedSampleCount.toLocaleString()} samples, ${tab.channels.length} ch)`
+          appendWarnings(
+            restoredSession
+              ? `Opened ${tab.title} (restored bus-badger-session.json)`
+              : `Opened ${tab.title} (${tab.recordedSampleCount.toLocaleString()} samples, ${tab.channels.length} ch)`,
+            warnings
+          ),
+          { reportTelemetry: false, durationMs: toastDurationMs(null, warnings) }
         );
         scheduleBackgroundGlitchScan(tab);
       } catch (err) {
+        void closeSession(id).catch(() => {});
         notify(`Open ${file.name} failed: ${String(err)}`);
       } finally {
         setLoadingSr((prev) => (prev?.sessionId === id ? null : prev));
       }
     },
-    [notify, scheduleBackgroundGlitchScan]
+    [notify, openTab, scheduleBackgroundGlitchScan]
   );
 
   const handleOpenSrFile = useCallback(async () => {
@@ -1623,18 +1007,12 @@ export function App() {
   useEffect(() => {
     const onOpenKey = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "o") return;
-      const target = e.target as HTMLElement | null;
-      const inInput =
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable ||
-          target.closest(".cm-editor"));
-      if (inInput) return;
+      if (isTextEntryTarget(e.target)) return;
       if (
         exportOpen ||
         triggerDrawerOpen ||
+        paletteOpen ||
+        pendingCloseTabId !== null ||
         firmwarePrompt !== null ||
         Boolean(document.querySelector(".popover-menu"))
       ) {
@@ -1645,66 +1023,127 @@ export function App() {
     };
     window.addEventListener("keydown", onOpenKey);
     return () => window.removeEventListener("keydown", onOpenKey);
-  }, [handleOpenSrFile, exportOpen, triggerDrawerOpen, firmwarePrompt]);
+  }, [
+    handleOpenSrFile,
+    exportOpen,
+    triggerDrawerOpen,
+    paletteOpen,
+    firmwarePrompt,
+    pendingCloseTabId,
+  ]);
 
-  const handleSaveSrFile = useCallback(async () => {
-    if (!activeTab) return;
-    const sessionJson = serializeSessionJson(activeTab);
-    if (!isTauriRuntime()) {
-      const safeTitle = activeTab.title.replace(/[^a-z0-9_-]/gi, "_");
-      const cap = getSyntheticCapture(activeTab.id);
-      if (cap) {
-        const bytes = buildSrArchiveBytes({
-          sampleRate: cap.sampleRate || activeTab.recordedSampleRate,
-          sampleCount: cap.sampleCount || activeTab.recordedSampleCount,
-          channelNames:
-            cap.channelNames.length > 0
-              ? cap.channelNames
-              : activeTab.channels.map((c) => c.name),
-          planes: cap.planes,
-          sessionJson,
-        });
-        const blob = new Blob([bytes], { type: "application/zip" });
+  // Save one tab's capture + session sidecar. Resolves true when it was written (or
+  // downloaded, in the browser preview) and false when the user cancelled or it failed.
+  const saveTab = useCallback(
+    async (tab: CaptureTab): Promise<boolean> => {
+      if (!isTauriRuntime()) {
+        const sessionJson = serializeSessionJson(tab);
+        const safeTitle = tab.title.replace(/[^a-z0-9_-]/gi, "_");
+        const cap = getSyntheticCapture(tab.id);
+        if (cap) {
+          const bytes = buildSrArchiveBytes({
+            sampleRate: cap.sampleRate || tab.recordedSampleRate,
+            sampleCount: cap.sampleCount || tab.recordedSampleCount,
+            channelNames:
+              cap.channelNames.length > 0 ? cap.channelNames : tab.channels.map((c) => c.name),
+            planes: cap.planes,
+            sessionJson,
+          });
+          const blob = new Blob([bytes], { type: "application/zip" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `${safeTitle}.sr`;
+          a.click();
+          URL.revokeObjectURL(url);
+          updateTab(tab.id, (t) => markSaved(t));
+          notify(`Saved ${safeTitle}.sr with embedded bus-badger-session.json`);
+          return true;
+        }
+        const blob = new Blob([sessionJson], { type: "application/json" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = `${safeTitle}.sr`;
+        a.download = `${safeTitle}.bus-badger-session.json`;
         a.click();
         URL.revokeObjectURL(url);
-        updateActiveTab((t) => ({ ...t, dirty: false }));
-        notify(`Saved ${safeTitle}.sr with embedded bus-badger-session.json`);
+        updateTab(tab.id, (t) => markSaved(t));
+        notify("Exported session JSON (no synthetic capture buffer for this session)");
+        return true;
+      }
+      try {
+        const defaultName = tab.title.endsWith(".sr")
+          ? tab.title
+          : `${tab.title.replace(/[^a-z0-9_-]/gi, "_")}.sr`;
+        const targetPath = tab.filePath ?? (await pickSavePath(defaultName, "sr"));
+        if (!targetPath) return false;
+        // Serialized after the destination is known so decoder script paths can be
+        // stored relative to the capture file.
+        const sessionJson = serializeSessionJson(tab, { captureFilePath: targetPath });
+        await saveSrFile(tab.id, targetPath, sessionJson);
+        updateTab(tab.id, (t) =>
+          markSaved(t, {
+            filePath: targetPath,
+            title: t.kind === "file" ? pathBasename(targetPath) : t.title,
+          })
+        );
+        notify(`Saved ${pathBasename(targetPath)} with embedded bus-badger-session.json`);
+        return true;
+      } catch (err) {
+        notify(`Save .sr failed: ${String(err)}`);
+        return false;
+      }
+    },
+    [notify, updateTab]
+  );
+
+  const handleSaveSrFile = useCallback(async () => {
+    if (activeTab) await saveTab(activeTab);
+  }, [activeTab, saveTab]);
+
+  // Cmd/Ctrl+K command palette, Cmd/Ctrl+S save, and tab switching
+  // (Ctrl+Tab, Ctrl+PageUp/PageDown, Cmd/Ctrl+1…9).
+  useEffect(() => {
+    const onShortcut = (e: KeyboardEvent) => {
+      const shortcut = globalShortcut(e);
+      if (!shortcut) return;
+      // The script editor has its own bindings for these keys.
+      if (e.target instanceof HTMLElement && e.target.closest(".cm-editor")) return;
+
+      if (paletteOpen) {
+        // Swallow them while the palette is up; Cmd/Ctrl+K closes it again.
+        e.preventDefault();
+        if (shortcut.type === "palette") setPaletteOpen(false);
         return;
       }
-      const blob = new Blob([sessionJson], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${safeTitle}.bus-badger-session.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      updateActiveTab((t) => ({ ...t, dirty: false }));
-      notify("Exported session JSON (no synthetic capture buffer for this session)");
-      return;
-    }
-    try {
-      const defaultName = activeTab.title.endsWith(".sr")
-        ? activeTab.title
-        : `${activeTab.title.replace(/[^a-z0-9_-]/gi, "_")}.sr`;
-      const targetPath =
-        activeTab.filePath ?? (await pickSavePath(defaultName, "sr"));
-      if (!targetPath) return;
-      await saveSrFile(activeTab.id, targetPath, sessionJson);
-      updateActiveTab((t) => ({
-        ...t,
-        filePath: targetPath,
-        title: t.kind === "file" ? pathBasename(targetPath) : t.title,
-        dirty: false,
-      }));
-      notify(`Saved ${pathBasename(targetPath)} with embedded bus-badger-session.json`);
-    } catch (err) {
-      notify(`Save .sr failed: ${String(err)}`);
-    }
-  }, [activeTab, notify, updateActiveTab]);
+      // Never act behind a dialog, drawer or open menu.
+      const blocked =
+        triggerDrawerOpen ||
+        Boolean(document.querySelector(".modal-backdrop")) ||
+        Boolean(document.querySelector(".popover-menu"));
+
+      if (shortcut.type === "save") {
+        // Always claim the key so the webview never offers to "save the page".
+        e.preventDefault();
+        if (!blocked) void handleSaveSrFile();
+        return;
+      }
+      if (blocked) return;
+      e.preventDefault();
+      if (shortcut.type === "palette") {
+        setPaletteOpen(true);
+        return;
+      }
+      const ids = tabsRef.current.map((t) => t.id);
+      const nextId =
+        shortcut.type === "cycle_tab"
+          ? cycleTabId(ids, activeTabIdResolved, shortcut.direction)
+          : (ids[shortcut.index] ?? null);
+      if (nextId && nextId !== activeTabIdResolved) setActiveTabId(nextId);
+    };
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
+  }, [activeTabIdResolved, handleSaveSrFile, paletteOpen, setActiveTabId, triggerDrawerOpen]);
 
   const handleExportCapture = useCallback(
     async (format: "vcd" | "csv") => {
@@ -1737,44 +1176,37 @@ export function App() {
       try {
         const path = await pickOpenJsPath();
         if (!path) return;
-        const source = await watchJsFile(analyzerId, path);
+        // Watchers belong to the tab's session, so closing the tab stops them.
+        const source = await watchJsFile(activeTab.id, analyzerId, path);
         const fileName = pathBasename(path);
-        const updatedTab: CaptureTab = {
-          ...activeTab,
-          dirty: true,
-          analyzers: activeTab.analyzers.map((a) =>
-            a.id === analyzerId
-              ? { ...a, filePath: path, fileName, watching: true, source }
-              : a
-          ),
-        };
-        setTabs((prev) => prev.map((t) => (t.id === activeTab.id ? updatedTab : t)));
+        const patch = { filePath: path, fileName, watching: true, source };
+        const updatedTab = patchAnalyzer(activeTab, analyzerId, patch);
+        updateTab(activeTab.id, (t) => patchAnalyzer(t, analyzerId, patch));
         await executeJsAnalyzer(updatedTab, analyzerId, source);
         notify(`Watching ${fileName} — external IDE saves will live-reload`);
       } catch (err) {
         notify(`Open/watch .js failed: ${String(err)}`);
       }
     },
-    [activeTab, executeJsAnalyzer, notify]
+    [activeTab, executeJsAnalyzer, notify, updateTab]
   );
 
   const handleUnwatchJsFile = useCallback(
     async (analyzerId: string) => {
-      await unwatchJsFile(analyzerId);
-      updateActiveTab((t) => ({
-        ...t,
-        analyzers: t.analyzers.map((a) =>
-          a.id === analyzerId ? { ...a, watching: false } : a
-        ),
-      }));
+      if (!activeTab) return;
+      await unwatchJsFile(activeTab.id, analyzerId);
+      updateTab(activeTab.id, (t) =>
+        patchAnalyzer(t, analyzerId, { watching: false }, { dirty: false })
+      );
       notify("Stopped watching external .js file");
     },
-    [notify, updateActiveTab]
+    [activeTab, notify, updateTab]
   );
 
   const handleSaveJsFile = useCallback(
     async (analyzerId: string) => {
       if (!activeTab) return;
+      const tabId = activeTab.id;
       const target = activeTab.analyzers.find((a) => a.id === analyzerId);
       if (!target) return;
       const source = target.source ?? "";
@@ -1793,53 +1225,52 @@ export function App() {
       }
 
       try {
-        const dest = target.filePath ?? (await pickSavePath(defaultName, "js"));
+        let dest = target.filePath ?? (await pickSavePath(defaultName, "js"));
         if (!dest) return;
-        await writeTextFile(dest, source);
-        const fileName = pathBasename(dest);
-        if (!target.watching || target.filePath !== dest) {
-          await watchJsFile(analyzerId, dest);
+        try {
+          await writeTextFile(dest, source);
+        } catch (err) {
+          // A path remembered from a session file was never picked by the user in this
+          // run, so the backend refuses to write it. Ask where to save instead.
+          if (!target.filePath || !isPathNotAllowedError(err)) throw err;
+          const picked = await pickSavePath(defaultName, "js");
+          if (!picked) return;
+          dest = picked;
+          await writeTextFile(dest, source);
         }
-        updateActiveTab((t) => ({
-          ...t,
-          analyzers: t.analyzers.map((a) =>
-            a.id === analyzerId
-              ? { ...a, filePath: dest, fileName, watching: true }
-              : a
-          ),
-        }));
+        const fileName = pathBasename(dest);
+        const savedPath = dest;
+        if (!target.watching || target.filePath !== savedPath) {
+          await watchJsFile(tabId, analyzerId, savedPath);
+        }
+        updateTab(tabId, (t) =>
+          patchAnalyzer(t, analyzerId, { filePath: savedPath, fileName, watching: true })
+        );
         notify(`Saved & watching ${fileName}`);
       } catch (err) {
         notify(`Save .js failed: ${String(err)}`);
       }
     },
-    [activeTab, notify, updateActiveTab]
+    [activeTab, notify, updateTab]
   );
 
   // Subscribe to Tauri external JS file watcher hot-reload events
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
-    onJsFileChanged(({ analyzerId, path, source }) => {
+    onJsFileChanged(({ sessionId, analyzerId, path, source }) => {
       if (disposed) return;
-      const ownerTab = tabsRef.current.find((t) =>
-        t.analyzers.some((a) => a.id === analyzerId)
-      );
+      // Analyzer ids repeat across tabs (every demo tab has `an-tmp102`), so the event
+      // is routed by the session that registered the watcher.
+      const ownerTab = tabsRef.current.find((t) => t.id === sessionId);
       if (!ownerTab) return;
       const existing = ownerTab.analyzers.find((a) => a.id === analyzerId);
       if (!existing || existing.source === source) return;
       const fileName = pathBasename(path);
-      const patchedTab: CaptureTab = {
-        ...ownerTab,
-        analyzers: ownerTab.analyzers.map((a) =>
-          a.id === analyzerId
-            ? { ...a, filePath: path, fileName, watching: true, source }
-            : a
-        ),
-      };
+      const patch = { filePath: path, fileName, watching: true, source };
       standaloneSourceForcedRef.current = true;
-      setTabs((prev) => prev.map((t) => (t.id === ownerTab.id ? patchedTab : t)));
-      void executeJsAnalyzer(patchedTab, analyzerId, source);
+      updateTab(ownerTab.id, (t) => patchAnalyzer(t, analyzerId, patch));
+      void executeJsAnalyzer(patchAnalyzer(ownerTab, analyzerId, patch), analyzerId, source);
       notify(`Hot-reloaded ${fileName} from disk`);
     })
       .then((fn) => {
@@ -1851,7 +1282,7 @@ export function App() {
       disposed = true;
       if (unlisten) unlisten();
     };
-  }, [executeJsAnalyzer, notify]);
+  }, [executeJsAnalyzer, notify, updateTab]);
 
   // Stream live MCP-to-Desktop activity events from bus-badger-mcp into the MCP Control Center
   useEffect(() => {
@@ -2095,24 +1526,10 @@ export function App() {
         (ev.phase === "streaming" || ev.phase === "downloading") &&
         ev.samplesCaptured > 0
       ) {
-        setTabs((prev) =>
-          prev.map((t) => {
-            if (t.id !== ev.sessionId) return t;
-            const chCount = Math.max(1, t.hardware.channelTier);
-            return {
-              ...t,
-              recordedSampleRate: ev.sampleRate || t.recordedSampleRate,
-              recordedSampleCount: ev.samplesCaptured,
-              memoryBytes:
-                ev.memoryBytes > 0
-                  ? ev.memoryBytes
-                  : Math.ceil(ev.samplesCaptured / 8) * chCount,
-              diskBytes: ev.diskBytes,
-              compressionRatio: ev.compressionRatio,
-              viewport: { startSample: 0, endSample: Math.max(1, ev.samplesCaptured) },
-            };
-          })
-        );
+        // Only the capture in flight may drive the live preview; a late event must not
+        // overwrite a tab that was already restored after a failed capture.
+        if (capturingTabIdRef.current !== ev.sessionId) return;
+        updateTab(ev.sessionId, (t) => applyCaptureProgress(t, ev));
       }
     })
       .then((fn) => {
@@ -2124,7 +1541,7 @@ export function App() {
       disposed = true;
       if (unlisten) unlisten();
     };
-  }, []);
+  }, [updateTab]);
 
   useEffect(() => {
     refreshHostMemory();
@@ -2133,7 +1550,7 @@ export function App() {
         setAvailableDevices(found);
         const hw = found.find((d) => d.driver_id !== "demo");
         if (hw) {
-          notify(`Hardware detected: ${hw.model} — select it from the device menu to capture`);
+          notify(`Hardware detected: ${hw.model} — open a New Live Hardware Capture to use it`);
         }
       })
       .catch(() => {});
@@ -2141,6 +1558,18 @@ export function App() {
 
   const handleSelectDevice = useCallback(
     (dev: BackendDeviceInfo) => {
+      const current = tabsRef.current.find((t) => t.id === activeTabIdResolved);
+      if (
+        current &&
+        dev.driver_id !== "demo" &&
+        dev.id !== current.hardware.deviceId &&
+        isDemoDeviceId(current.hardware.deviceId)
+      ) {
+        // The demo decoder stack is dropped below; stop any file watchers it owned.
+        for (const a of current.analyzers) {
+          if (a.watching) void unwatchJsFile(current.id, a.id);
+        }
+      }
       updateActiveTab((t) => {
         // Re-selecting the already-active device must not mutate settings
         // (sanitize would 1024-align the depth, drifting it e.g. 40k -> 40.96k).
@@ -2190,28 +1619,23 @@ export function App() {
               ? {
                   ...t.hardware.trigger,
                   enabled: false,
-                  stages: [{ id: "S1", logic: "AND", repeatCount: 1, conditions: {} }],
+                  stages: [emptyTriggerStage()],
                 }
               : t.hardware.trigger,
           },
           dev,
           { hostMemoryBudgetBytes: effectiveBudgetForTab(t) }
         );
-        return {
-          ...t,
-          kind: isReal ? "live" : "demo",
-          title: isReal ? `${dev.model} — Live` : "Demo — Mixed Bus",
-          channels: isReal
-            ? syncChannelsToTier(t.channels, sanitizedHw.channelTier, switchingFromDemo)
-            : t.channels,
-          groups: switchingFromDemo ? [] : t.groups,
-          analyzers: switchingFromDemo ? [] : t.analyzers,
+        return switchDevice(t, {
           hardware: sanitizedHw,
-        };
+          isReal,
+          title: isReal ? `${dev.model} — Live` : "Demo — Mixed Bus",
+          switchingFromDemo,
+        });
       });
       notify(`Selected ${dev.model} (${dev.driver_id})`);
     },
-    [effectiveBudgetForTab, notify, updateActiveTab]
+    [activeTabIdResolved, effectiveBudgetForTab, notify, updateActiveTab]
   );
 
   // Handlers
@@ -2263,29 +1687,25 @@ export function App() {
         diskBytes: 0,
         compressionRatio: 1.0,
       });
-      const wasDemoTab = targetTab.groups.length > 0 && targetTab.channels[0]?.name === "UART_RX";
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.id === targetTab.id
-            ? {
-                ...t,
-                hardware: hw,
-                channels: syncChannelsToTier(t.channels, hw.channelTier, wasDemoTab),
-                groups: wasDemoTab ? [] : t.groups,
-                analyzers: wasDemoTab ? [] : t.analyzers,
-                glitches: [],
-                markers: [],
-                triggerSample: null,
-              }
-            : t
-        )
-      );
+      // The tab as it was before this capture: if the capture fails or is cancelled
+      // before producing data the backend keeps the previous capture, and this snapshot
+      // puts its markers, glitches, trigger position and viewport back.
+      const preCaptureSnapshot = targetTab;
+      updateTab(targetTab.id, (t) => beginHardwareCapture(t, hw));
 
       void (async () => {
         let shouldRepeat = false;
+        // True once the backend has replaced the capture; from then on the previous
+        // capture is gone and must not be "restored" on a later error.
+        let committed = false;
         try {
           const enabledChannels = Array.from({ length: hw.channelTier }, (_, idx) => idx);
-          const triggerSpec = toBackendTriggerSpec(hw.trigger, runMode, hw.channelTier);
+          const triggerSpec = toBackendTriggerSpec(
+            hw.trigger,
+            runMode,
+            hw.channelTier,
+            getMaxTriggerStages(matchedDevice)
+          );
           const cap = await runBackendCapture({
             sessionId: targetTab.id,
             device: hw.deviceId,
@@ -2299,125 +1719,71 @@ export function App() {
             enabledChannels,
             trigger: triggerSpec,
           });
+          committed = true;
+          // Adopt the new samples right away, with the old capture's decoded frames
+          // cleared, so the tab never shows old annotations over new data — even if
+          // decoding below is slow or goes wrong.
+          const withoutStaleFrames = (t: CaptureTab) =>
+            applyHardwareCaptureResult(
+              t,
+              cap,
+              hw,
+              t.analyzers.map((an) => (an.frames.length > 0 ? { ...an, frames: [] } : an))
+            );
+          const latest = tabsRef.current.find((t) => t.id === targetTab.id);
+          updateTab(targetTab.id, withoutStaleFrames);
 
-          // Preserve user channel renames/colors; show all channels in the selected tier (e.g. all 16 when 16ch selected).
-          const prevByIdx = new Map(targetTab.channels.map((c) => [c.index, c]));
-          const channels: ChannelConfig[] = cap.channels.map((c) => {
-            const prev = wasDemoTab ? undefined : prevByIdx.get(c.index);
-            return {
-              index: c.index,
-              name: prev?.name || c.name || `D${c.index}`,
-              color: prev?.color ?? SIGNAL_PALETTE[c.index % SIGNAL_PALETTE.length],
-              visible: c.index < hw.channelTier,
-              groupId: null,
-              initialLevel: c.initialLevel,
-              finalLevel: c.finalLevel,
-              edgeCount: c.edgeCount,
-              stuckLevel: c.stuckLevel,
-            };
-          });
-
-          // Re-run user's active decoders on the freshly captured hardware data (drop starter demo decoders if switching from demo)
-          const baseAnalyzers = wasDemoTab ? [] : targetTab.analyzers;
-          const nativeResults = new Map<string, { frames: DecodedFrame[]; elapsedMs: number }>();
-          for (const a of baseAnalyzers) {
-            if (a.kind !== "native" || !a.enabled) continue;
-            try {
-              const res = await runNativeDecoder(
-                targetTab.id,
-                a.id,
-                a.decoderId,
-                a.channels,
-                normalizeNativeOptions(a.decoderId, a.options)
-              );
-              nativeResults.set(a.id, res);
-            } catch {
-              nativeResults.set(a.id, { frames: [], elapsedMs: 0 });
+          // Re-run the user's decoder stack (including edits made while capturing) on
+          // the freshly captured data, then fold the results in without touching the
+          // view the user may already have moved.
+          if (latest) {
+            const nextTab = withoutStaleFrames(latest);
+            const { analyzers: decoded } = await rerunAnalyzers(targetTab.id, latest.analyzers, {
+              freshData: true,
+            });
+            updateTab(targetTab.id, (t) => applyAnalyzerResults(t, decoded));
+            scheduleBackgroundGlitchScan(nextTab);
+            shouldRepeat = repeatActiveRef.current;
+            const totalEdges = nextTab.channels.reduce((acc, c) => acc + c.edgeCount, 0);
+            const summaryMsg = `${cap.sampleCount.toLocaleString()} Sa @ ${(cap.sampleRate / 1e6).toFixed(2)} MHz on ${hw.deviceName} (${totalEdges.toLocaleString()} edges)`;
+            notify(
+              appendWarnings(captureToastMessage(cap.stopReason, summaryMsg), cap.warnings),
+              { durationMs: toastDurationMs(cap.stopReason, cap.warnings) }
+            );
+            // A capture cut short by a USB or device fault must not silently re-arm.
+            if (isCaptureFault(cap.stopReason)) {
+              shouldRepeat = false;
+              repeatActiveRef.current = false;
             }
-          }
-          const updatedAnalyzers: AnalyzerInstance[] = [];
-          for (const a of baseAnalyzers) {
-            if (a.kind === "native") {
-              const res = nativeResults.get(a.id);
-              updatedAnalyzers.push(
-                res ? { ...a, frames: res.frames, elapsedMs: res.elapsedMs } : a
-              );
-            } else if (a.enabled && a.source) {
-              const parent = a.parentId
-                ? updatedAnalyzers.find((p) => p.id === a.parentId)
-                : undefined;
-              const jsRes = await runScriptDecoder({
-                sessionId: targetTab.id,
-                analyzerId: a.id,
-                source: a.source,
-                channels: a.channels,
-                options: a.options,
-                inputChannels: parent?.channels ?? {},
-                inputOptions: parent?.options ?? {},
-                upstreamFrames: parent?.frames ?? [],
-              });
-              updatedAnalyzers.push({
-                ...a,
-                elapsedMs: jsRes.elapsedMs,
-                logs: jsRes.logs,
-                diagnostic: jsRes.diagnostic,
-                frames: jsRes.ok ? jsRes.frames : [],
-                lastGoodFrames: jsRes.ok ? jsRes.frames : a.lastGoodFrames,
-              });
-            } else {
-              updatedAnalyzers.push(a);
-            }
-          }
-
-          const totalEdges = channels.reduce((acc, c) => acc + c.edgeCount, 0);
-          const nextTab: CaptureTab = {
-            ...targetTab,
-            hardware: hw,
-            kind: "live",
-            dirty: true,
-            recordedSampleRate: cap.sampleRate,
-            recordedSampleCount: cap.sampleCount,
-            triggerSample: cap.triggerSample,
-            memoryBytes: cap.memoryBytes,
-            diskBytes: cap.diskBytes ?? 0,
-            compressionRatio: cap.compressionRatio ?? 1.0,
-            channels,
-            groups: [],
-            analyzers: updatedAnalyzers,
-            glitches: [],
-            markers: [],
-            viewport: { startSample: 0, endSample: Math.max(1, cap.sampleCount) },
-            zoomHistory: [],
-            zoomFuture: [],
-          };
-
-          setTabs((prev) => prev.map((t) => (t.id === targetTab.id ? nextTab : t)));
-          scheduleBackgroundGlitchScan(nextTab);
-          shouldRepeat = repeatActiveRef.current;
-          const summaryMsg = `${cap.sampleCount.toLocaleString()} Sa @ ${(cap.sampleRate / 1e6).toFixed(2)} MHz on ${hw.deviceName} (${totalEdges.toLocaleString()} edges)`;
-          if (cap.stopReason === "disk_limit") {
-            notify(`Disk spool limit reached — saved ${summaryMsg}`);
-          } else if (cap.stopReason === "memory_limit") {
-            notify(`Host RAM limit reached — saved ${summaryMsg}`);
-          } else if (cap.stopReason === "user_stopped") {
-            notify(`Stopped — kept ${summaryMsg}`);
-          } else if (cap.stopReason === "hardware_limit") {
-            notify(`Hardware sample counter limit reached — saved ${summaryMsg}`);
-          } else {
-            notify(`Captured ${summaryMsg}`);
           }
         } catch (err) {
           const fwReq = parseFirmwareRequiredError(err);
           const msg = String(err);
           repeatActiveRef.current = false;
-          if (fwReq) {
+          const tabStillOpen = tabsRef.current.some((t) => t.id === targetTab.id);
+          if (!committed) {
+            // No new data was committed: show the previous capture again, markers included.
+            updateTab(targetTab.id, (t) => restoreAfterFailedCapture(t, preCaptureSnapshot));
+          }
+          if (!tabStillOpen) {
+            // The tab was closed mid-capture; its session is already released.
+          } else if (fwReq) {
             setFirmwarePrompt({ payload: fwReq, retryMode: runMode });
           } else if (/Capture cancelled by user/i.test(msg)) {
             if (!forceRestartRef.current) {
               notify("Capture stopped");
             }
           } else {
-            notify(`Hardware capture failed: ${msg}`, { reportTelemetry: false });
+            const kept =
+              !committed && preCaptureSnapshot.recordedSampleCount > 0
+                ? " — previous capture kept"
+                : "";
+            notify(
+              committed
+                ? `Captured, but decoding failed: ${msg}`
+                : `Hardware capture failed: ${msg}${kept}`,
+              { reportTelemetry: false }
+            );
           }
         } finally {
           const doForceRestart = forceRestartRef.current;
@@ -2471,11 +1837,9 @@ export function App() {
     demoProgressTimerRef.current = window.setInterval(updateDemoProgress, 40);
     const completeDemoCapture = async () => {
       try {
-        const fresh = await hydrateCaptureTab({
+        const fresh = await createDemoTab({
           id: targetTab.id,
           title: targetTab.title,
-          kind: "demo",
-          deviceId: "demo:default",
           channelCount: targetTab.hardware.channelTier <= 8 ? 8 : 16,
           sampleRate: targetTab.hardware.sampleRateHz,
           sampleCount: cappedSamples,
@@ -2483,91 +1847,20 @@ export function App() {
           rleEnabled: targetTab.hardware.acqMode === "buffer_rle",
           voltageThresholdV: targetTab.hardware.vthVolts,
         });
+        const latestT = tabsRef.current.find((x) => x.id === targetTab.id);
+        if (!latestT) {
+          // The tab was closed while the simulated capture ran: release what it created.
+          void closeSession(targetTab.id).catch(() => {});
+          return;
+        }
         // Preserve the user's analyzer stack (added/edited/configured/deleted,
         // enabled/radix/channels/options/source/fileName/watching) and re-run it
         // against the freshly generated data instead of discarding it for fresh defaults.
-        const latestT = tabsRef.current.find((x) => x.id === targetTab.id) ?? targetTab;
-        const nativeResults = new Map<string, { frames: DecodedFrame[]; elapsedMs: number }>();
-        for (const a of latestT.analyzers) {
-          if (a.kind !== "native" || !a.enabled) continue;
-          try {
-            const res = await runNativeDecoder(
-              targetTab.id,
-              a.id,
-              a.decoderId,
-              a.channels,
-              normalizeNativeOptions(a.decoderId, a.options)
-            );
-            nativeResults.set(a.id, res);
-          } catch {
-            nativeResults.set(a.id, { frames: [], elapsedMs: 0 });
-          }
-        }
-        const updatedAnalyzers: AnalyzerInstance[] = [];
-        for (const a of latestT.analyzers) {
-          if (a.kind === "native") {
-            const res = nativeResults.get(a.id);
-            updatedAnalyzers.push(
-              res ? { ...a, frames: res.frames, elapsedMs: res.elapsedMs } : a
-            );
-          } else if (a.enabled && a.source) {
-            const parent = a.parentId
-              ? updatedAnalyzers.find((p) => p.id === a.parentId)
-              : undefined;
-            const jsRes = await runScriptDecoder({
-              sessionId: targetTab.id,
-              analyzerId: a.id,
-              source: a.source,
-              channels: a.channels,
-              options: a.options,
-              inputChannels: parent?.channels ?? {},
-              inputOptions: parent?.options ?? {},
-              upstreamFrames: parent?.frames ?? [],
-            });
-            updatedAnalyzers.push({
-              ...a,
-              elapsedMs: jsRes.elapsedMs,
-              logs: jsRes.logs,
-              diagnostic: jsRes.diagnostic,
-              frames: jsRes.ok ? jsRes.frames : [],
-              lastGoodFrames: jsRes.ok ? jsRes.frames : a.lastGoodFrames,
-            });
-          } else {
-            updatedAnalyzers.push(a);
-          }
-        }
-        setTabs((prev) =>
-          prev.map((t) =>
-            t.id === targetTab.id
-              ? {
-                  ...fresh,
-                  analyzers: updatedAnalyzers,
-                  // Preserve user channel names/colors/visibility/grouping across re-capture
-                  channels: fresh.channels.map((c) => {
-                    const tc = t.channels.find((x) => x.index === c.index);
-                    return {
-                      ...c,
-                      name: tc?.name ?? c.name,
-                      color: tc?.color ?? c.color,
-                      visible: tc?.visible ?? c.visible,
-                      groupId: tc?.groupId ?? c.groupId,
-                    };
-                  }),
-                  groups: fresh.groups.map((g) => {
-                    const tg = t.groups.find((x) => x.id === g.id);
-                    return tg ? { ...g, collapsed: tg.collapsed } : g;
-                  }),
-                  markers: [],
-                  cursorsEnabled: t.cursorsEnabled,
-                  snapEnabled: t.snapEnabled,
-                  // Sync the depth pill to what was actually recorded (demo cap) so it
-                  // does not stay stuck on a phantom "pending" requested depth
-                  hardware: { ...t.hardware, sampleCount: fresh.recordedSampleCount },
-                  recordedSampleRate: fresh.recordedSampleRate,
-                  recordedSampleCount: fresh.recordedSampleCount,
-                }
-              : t
-          )
+        const { analyzers: decoded } = await rerunAnalyzers(targetTab.id, latestT.analyzers, {
+          freshData: true,
+        });
+        updateTab(targetTab.id, (t) =>
+          applyDemoCaptureResult(t, fresh, mergeRunResults(t.analyzers, decoded))
         );
         const capNote =
           cappedSamples < requestedSamples
@@ -2581,7 +1874,9 @@ export function App() {
           `Captured ${fresh.recordedSampleCount.toLocaleString()} samples on ${targetTab.hardware.deviceName}${capNote}${visNote}`
         );
       } catch (err) {
-        notify(`Capture failed: ${String(err)}`);
+        if (tabsRef.current.some((t) => t.id === targetTab.id)) {
+          notify(`Capture failed: ${String(err)}`);
+        }
       } finally {
         if (demoProgressTimerRef.current) {
           window.clearInterval(demoProgressTimerRef.current);
@@ -2678,7 +1973,7 @@ export function App() {
     stop: handleStopCapture,
   };
 
-  const handleNewTab = async (kind: "live" | "demo" | "file", customTitle?: string) => {
+  const handleNewTab = async (kind: "live" | "demo", customTitle?: string) => {
     const id = `tab-${kind}-${Date.now()}`;
     if (kind === "live") {
       // Refresh USB devices so newly plugged hardware is picked up automatically
@@ -2690,52 +1985,90 @@ export function App() {
         // use cached list
       }
       const realHw = devices.find((d) => d.driver_id !== "demo");
-      if (realHw) {
-        const hwTab = createReadyHardwareTab({ id, device: realHw });
-        if (customTitle) hwTab.title = customTitle;
-        setTabs((prev) => [...prev, hwTab]);
-        setActiveTabId(hwTab.id);
-        notify(`Opened live session for ${realHw.model} — press Single to capture`);
+      if (!realHw) {
+        // Never substitute simulated data for a hardware session.
+        notify(
+          "No USB logic analyzer detected — connect one and try again, or open the demo capture"
+        );
         return;
       }
-      notify("No USB logic analyzer detected — opened Demo Simulator tab");
+      const hwTab = createReadyHardwareTab({ id, device: realHw });
+      if (customTitle) hwTab.title = customTitle;
+      openTab(hwTab);
+      notify(`Opened live session for ${realHw.model} — press Single to capture`);
+      return;
     }
 
     const nextTabNumber = nextTabNumberRef.current++;
-    const next = await hydrateCaptureTab({
-      id,
-      title:
-        customTitle ??
-        (kind === "file" ? `capture_${nextTabNumber}.sr` : `Demo Capture ${nextTabNumber}`),
-      kind: kind === "file" ? "file" : "demo",
-      deviceId: "demo:default",
-      channelCount: 8,
-      sampleRate: 1_000_000,
-      sampleCount: 40_000,
-    });
-    setTabs((prev) => [...prev, next]);
-    setActiveTabId(next.id);
-    notify(`Opened ${next.title}`);
+    try {
+      const next = await createDemoTab({
+        id,
+        title: customTitle ?? `Demo Capture ${nextTabNumber}`,
+        channelCount: 8,
+        sampleRate: 1_000_000,
+        sampleCount: 40_000,
+      });
+      openTab(next);
+      notify(`Opened ${next.title} (simulated signals)`);
+    } catch (err) {
+      void closeSession(id).catch(() => {});
+      notify(`Could not open the demo capture: ${String(err)}`);
+    }
   };
 
-  const handleCloseTab = (id: string) => {
-    if (tabs.length <= 1) {
-      notify("At least one capture tab must remain open");
-      return;
+  // Close a tab and release everything it owns: backend capture buffers, cached decoder
+  // output, an in-flight capture and the tab's JS file watchers (`close_session`).
+  const performCloseTab = (id: string) => {
+    const closing = tabsRef.current.find((t) => t.id === id);
+    if (capturingTabIdRef.current === id) {
+      repeatActiveRef.current = false;
+      forceRestartRef.current = false;
+      if (captureTimerRef.current) {
+        window.clearTimeout(captureTimerRef.current);
+        captureTimerRef.current = null;
+      }
+      if (repeatTimerRef.current) {
+        window.clearTimeout(repeatTimerRef.current);
+        repeatTimerRef.current = null;
+      }
+      if (demoProgressTimerRef.current) {
+        window.clearInterval(demoProgressTimerRef.current);
+        demoProgressTimerRef.current = null;
+      }
+      pendingDemoCompletionRef.current = null;
+      if (!closing || isDemoDeviceId(closing.hardware.deviceId)) {
+        // A simulated capture is only a timer; nothing else will reset these flags.
+        isCapturingRef.current = false;
+        capturingTabIdRef.current = null;
+        setCapturingTabId(null);
+        setCaptureProgress(null);
+        setIsCapturing(false);
+      }
+      // A hardware capture is cancelled by close_session; its pending request then
+      // rejects and resets the capture flags in handleStartCapture's `finally`.
     }
     setTabUiStateById((prev) => {
       const copy = { ...prev };
       delete copy[id];
       return copy;
     });
-    setTabs((prev) => {
-      const closedIdx = prev.findIndex((t) => t.id === id);
-      const next = prev.filter((t) => t.id !== id);
-      if (activeTabId === id && next.length > 0) {
-        setActiveTabId(next[Math.min(closedIdx, next.length - 1)].id);
-      }
-      return next;
+    setPendingCloseTabId((cur) => (cur === id ? null : cur));
+    dispatchTabs({ type: "tab_closed", id });
+    void closeSession(id).catch((err: unknown) => {
+      logFrontendEvent("tab.close", `close_session failed: ${String(err)}`, "ERROR");
     });
+  };
+
+  const handleCloseTab = (id: string) => {
+    const tab = tabsRef.current.find((t) => t.id === id);
+    if (!tab) return;
+    // Unsaved work (a hardware capture, or edits to markers/decoders/scripts/channels
+    // since the last save) or a capture still running: ask before discarding it.
+    if (tab.dirty || capturingTabIdRef.current === id) {
+      setPendingCloseTabId(id);
+      return;
+    }
+    performCloseTab(id);
   };
 
   const handleUpdateGlitchConfig = async (
@@ -2745,12 +2078,7 @@ export function App() {
     if (!activeTab) return;
     const chs = selectGlitchChannels(activeTab.channels, scope);
     const list = await findGlitches(activeTab.id, chs, rule, activeTab.recordedSampleRate);
-    updateActiveTab((t) => ({
-      ...t,
-      glitchRule: rule,
-      glitchScope: scope,
-      glitches: list,
-    }));
+    updateActiveTab((t) => setGlitches(t, list, { rule, scope }));
     setActiveGlitchIndex(list.length > 0 ? 0 : -1);
     notify(`Glitch scan found ${list.length} pulse(s)`);
   };
@@ -2789,9 +2117,10 @@ export function App() {
   };
 
   const handleAddAnalyzer = async (
-    kind: "uart" | "spi" | "i2c" | "can" | "onewire" | "js_hla" | "js_protocol"
+    kind: "uart" | "spi" | "i2c" | "can" | "onewire" | "i2s" | "swd" | "js_hla" | "js_protocol"
   ) => {
     if (!activeTab) return;
+    const tabId = activeTab.id;
     if (kind === "js_hla" || kind === "js_protocol") {
       const tpl =
         kind === "js_hla"
@@ -2811,25 +2140,24 @@ export function App() {
         enabled: true,
         expanded: true,
         radix: "hex",
-        channels: kind === "js_protocol" ? { sig: 7 } : {},
+        channels:
+          kind === "js_protocol"
+            ? { sig: Math.min(7, Math.max(0, activeTab.channels.length - 1)) }
+            : {},
         options: kind === "js_protocol" ? { max_us: 2.0 } : {},
         source: tpl.source,
         fileName: tpl.fileName,
-        watching: true,
+        // An in-memory script: it is only "watching" once a file is opened or saved.
+        watching: false,
         frames: [],
         logs: [],
         rowLabels: [tpl.name],
       };
-      const updated: CaptureTab = {
-        ...activeTab,
-        dirty: true,
-        analyzers: [...activeTab.analyzers, newAn],
-      };
-      setTabs((prev) => prev.map((t) => (t.id === activeTab.id ? updated : t)));
+      updateTab(tabId, (t) => addAnalyzer(t, newAn));
       setActiveJsAnalyzerId(newId);
       setWorkbenchOpen(true);
       setWorkbenchTab("js_studio");
-      await executeJsAnalyzer(updated, newId, tpl.source);
+      await executeJsAnalyzer(addAnalyzer(activeTab, newAn), newId, tpl.source);
       notify(`Added ${tpl.name} and opened in JS Studio`);
       return;
     }
@@ -2837,14 +2165,15 @@ export function App() {
     const newId = `an-${kind}-${Date.now()}`;
     const channels = pickDefaultDecoderChannels(kind, activeTab.channels);
     const options = getDefaultDecoderOptions(kind);
-    const labelMap: Record<"uart" | "spi" | "i2c" | "can" | "onewire", string> = {
+    const labelMap: Record<"uart" | "spi" | "i2c" | "can" | "onewire" | "i2s" | "swd", string> = {
       uart: "UART",
       spi: "SPI",
       i2c: "I2C",
       can: "CAN",
       onewire: "1-Wire",
+      i2s: "I2S",
+      swd: "SWD",
     };
-    const tabId = activeTab.id;
     const newAn: AnalyzerInstance = {
       id: newId,
       decoderId: kind,
@@ -2857,43 +2186,30 @@ export function App() {
       options,
       elapsedMs: 0,
       frames: [],
-      rowLabels:
-        kind === "spi"
-          ? ["SPI MOSI", "SPI MISO"]
-          : [labelMap[kind]],
+      rowLabels: getNativeRowLabels(kind, labelMap[kind]),
     };
-    setTabs((prev) =>
-      prev.map((t) =>
-        t.id === tabId
-          ? { ...t, dirty: true, analyzers: [...t.analyzers, newAn] }
-          : t
-      )
-    );
+    updateTab(tabId, (t) => addAnalyzer(t, newAn));
     setInspectorPanel("analyzers");
     setNewlyAddedAnalyzerId(newId);
     setDecodingAnalyzerId(newId);
 
     try {
-      const res = await runNativeDecoder(tabId, newId, kind, channels, options);
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.id === tabId
-            ? {
-                ...t,
-                analyzers: t.analyzers.map((a) =>
-                  a.id === newId
-                    ? { ...a, frames: res.frames, elapsedMs: res.elapsedMs }
-                    : a
-                ),
-              }
-            : t
-        )
-      );
-      notify(
-        `Added ${labelMap[kind]} decoder (${res.frames.length.toLocaleString()} frames) — adjust pins in right panel`
-      );
-    } catch (err) {
-      notify(`${labelMap[kind]} decode error: ${String(err)}`);
+      const outcome = await runAnalyzer(tabId, [...activeTab.analyzers, newAn], newAn, {
+        freshData: false,
+      });
+      if (outcome.cancelled) return;
+      updateTab(tabId, (t) => applyAnalyzerResults(t, [outcome.analyzer], new Set([newId])));
+      if (outcome.error) {
+        notify(`${labelMap[kind]} decode error: ${outcome.error}`);
+      } else if (outcome.truncated) {
+        notify(
+          `Added ${labelMap[kind]} decoder (first ${outcome.analyzer.frames.length.toLocaleString()} frames — display limit reached)`
+        );
+      } else {
+        notify(
+          `Added ${labelMap[kind]} decoder (${outcome.analyzer.frames.length.toLocaleString()} frames) — adjust pins in right panel`
+        );
+      }
     } finally {
       setDecodingAnalyzerId((cur) => (cur === newId ? null : cur));
     }
@@ -2909,86 +2225,36 @@ export function App() {
     if (!target || target.kind !== "native") return;
 
     const tabId = activeTab.id;
-    const nextOptions = normalizeNativeOptions(target.decoderId, rawNextOptions);
-    const childHlas = activeTab.analyzers.filter((c) => c.parentId === id && c.kind !== "native");
+    const patch = {
+      channels: nextChannels,
+      options: normalizeNativeOptions(target.decoderId, rawNextOptions),
+    };
 
     // Optimistically reflect pin & option changes immediately in the config UI
-    setTabs((prev) =>
-      prev.map((t) =>
-        t.id === tabId
-          ? {
-              ...t,
-              dirty: true,
-              analyzers: t.analyzers.map((a) =>
-                a.id === id ? { ...a, channels: nextChannels, options: nextOptions } : a
-              ),
-            }
-          : t
-      )
-    );
+    updateTab(tabId, (t) => patchAnalyzer(t, id, patch));
     setDecodingAnalyzerId(id);
 
     try {
-      const res = await runNativeDecoder(
+      // Re-decode this analyzer, then everything stacked on it (at any depth).
+      const stack = patchAnalyzer(activeTab, id, patch).analyzers;
+      const ids = withDescendantIds(stack, id);
+      const { analyzers: results, errors, cancelledIds, truncated } = await rerunAnalyzers(
         tabId,
-        target.id,
-        target.decoderId,
-        nextChannels,
-        nextOptions
+        stack,
+        {
+          freshData: false,
+          only: ids,
+        }
       );
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.id === tabId
-            ? {
-                ...t,
-                analyzers: t.analyzers.map((a) =>
-                  a.id === id
-                    ? {
-                        ...a,
-                        channels: nextChannels,
-                        options: nextOptions,
-                        frames: res.frames,
-                        elapsedMs: res.elapsedMs,
-                      }
-                    : a
-                ),
-              }
-            : t
-        )
-      );
-
-      // Re-run any stacked child JS HLAs with the updated upstream frames
-      for (const child of childHlas) {
-        const hlaRes = await runScriptDecoder({
-          sessionId: tabId,
-          analyzerId: child.id,
-          source: child.source ?? "",
-          channels: child.channels,
-          options: child.options,
-          inputChannels: nextChannels,
-          inputOptions: nextOptions,
-          upstreamFrames: res.frames,
-        });
-        setTabs((prev) =>
-          prev.map((t) =>
-            t.id === tabId
-              ? {
-                  ...t,
-                  analyzers: t.analyzers.map((a) =>
-                    a.id === child.id
-                      ? {
-                          ...a,
-                          elapsedMs: hlaRes.elapsedMs,
-                          logs: hlaRes.logs,
-                          diagnostic: hlaRes.diagnostic,
-                          frames: hlaRes.ok ? hlaRes.frames : a.lastGoodFrames ?? a.frames,
-                          lastGoodFrames: hlaRes.ok ? hlaRes.frames : a.lastGoodFrames,
-                        }
-                      : a
-                  ),
-                }
-              : t
-          )
+      const idsToApply = new Set([...ids].filter((aid) => !cancelledIds.has(aid)));
+      if (idsToApply.size > 0) {
+        updateTab(tabId, (t) => applyAnalyzerResults(t, results, idsToApply));
+      }
+      if (errors.length > 0) {
+        notify(`Decoder config error: ${errors[0].message}`);
+      } else if (truncated.length > 0) {
+        notify(
+          `${truncated[0].name} output capped at ${truncated[0].frameCount.toLocaleString()} frames`
         );
       }
     } catch (err) {
@@ -2998,6 +2264,59 @@ export function App() {
     }
   };
 
+  const handleCancelDecode = (analyzerId: string) => {
+    if (!activeTab) return;
+    void cancelDecode(activeTab.id, analyzerId);
+    setDecodingAnalyzerId((cur) => (cur === analyzerId ? null : cur));
+  };
+
+  const handleToggleAnalyzerEnabled = (id: string) => {
+    if (!activeTab) return;
+    const target = activeTab.analyzers.find((a) => a.id === id);
+    if (!target) return;
+    const enabled = !target.enabled;
+    if (!enabled) {
+      void cancelDecode(activeTab.id, id);
+    }
+    updateTab(activeTab.id, (t) => setAnalyzerEnabled(t, id, enabled));
+    if (enabled && target.frames.length === 0) {
+      // Disabled analyzers are skipped when new data arrives, so decode on enable.
+      void executeJsAnalyzer(setAnalyzerEnabled(activeTab, id, true), id);
+    }
+  };
+
+  const handleDeleteAnalyzer = (id: string) => {
+    if (!activeTab) return;
+    const removedIds = analyzerTreeIds(activeTab, id);
+    for (const rid of removedIds) {
+      void cancelDecode(activeTab.id, rid);
+    }
+    for (const a of activeTab.analyzers) {
+      if (removedIds.has(a.id) && a.watching) void unwatchJsFile(activeTab.id, a.id);
+    }
+    if (activeJsAnalyzerId && removedIds.has(activeJsAnalyzerId)) {
+      setActiveJsAnalyzerId(null);
+    }
+    updateTab(activeTab.id, (t) => removeAnalyzerTree(t, id));
+    if (removedIds.size > 1) {
+      notify(`Deleted analyzer and ${removedIds.size - 1} stacked decoder(s)`);
+    }
+  };
+
+  // Re-stack a JS HLA on another decoder; the new chain is decoded immediately.
+  const handleSetAnalyzerParent = (id: string, parentId: string | undefined) => {
+    if (!activeTab) return;
+    const updated = setAnalyzerParent(activeTab, id, parentId);
+    if (updated === activeTab) return;
+    updateTab(activeTab.id, (t) => setAnalyzerParent(t, id, parentId));
+    void executeJsAnalyzer(updated, id);
+  };
+
+  const handleAddMarkerAtCursorA = () => {
+    const now = Date.now();
+    updateActiveTab((t) => addMarker(t, t.cursorA.sample, now));
+  };
+
   const handleChangeDock = (nextDock: WorkbenchDock) => {
     setWorkbenchDock(nextDock);
     if (nextDock === "right" && window.innerWidth < 1280 && inspectorPanel !== null) {
@@ -3005,52 +2324,287 @@ export function App() {
     }
   };
 
-  if (!activeTab) {
-    return (
+  const pendingCloseTab =
+    pendingCloseTabId !== null ? (tabs.find((t) => t.id === pendingCloseTabId) ?? null) : null;
+
+  const shellDropHandlers = {
+    onDragOver: (e: React.DragEvent) => {
+      e.preventDefault();
+      setDragOverFile(true);
+    },
+    onDragLeave: () => setDragOverFile(false),
+    onDrop: (e: React.DragEvent) => {
+      e.preventDefault();
+      setDragOverFile(false);
+      const file = e.dataTransfer.files?.[0];
+      if (file) {
+        if (file.name.toLowerCase().endsWith(".sr")) {
+          void handleOpenSrFileObject(file);
+        } else {
+          notify(`Unsupported drop file ${file.name} — drop a .sr capture archive`);
+        }
+      }
+    },
+  };
+
+  // Hidden local file picker for browser fallback Open .sr
+  const srFileInput = (
+    <input
+      ref={fileInputRef}
+      type="file"
+      accept=".sr"
+      style={{ display: "none" }}
+      onChange={(e) => {
+        const file = e.target.files?.[0];
+        if (file) void handleOpenSrFileObject(file);
+        e.target.value = "";
+      }}
+    />
+  );
+
+  const toggleTheme = () =>
+    setTheme((prev) => {
+      const next = prev === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+      return next;
+    });
+
+  // Keyboard navigation while the waveform has focus (see utils/keyboard.ts).
+  const handleWaveformKeyAction = (action: WaveformKeyAction) => {
+    updateActiveTab((t) => {
+      switch (action.type) {
+        case "pan":
+          return panViewport(t, action.fraction);
+        case "zoom":
+          return zoomViewport(t, action.factor);
+        case "jump":
+          return jumpViewportTo(t, action.to);
+        case "nudge":
+          return nudgeCursor(t, action.cursor, action.delta);
+      }
+    });
+  };
+
+  paletteActionsRef.current = {
+    openFile: () => void handleOpenSrFile(),
+    save: () => void handleSaveSrFile(),
+    startCapture: () => handleStartCapture(),
+    stopCapture: () => handleStopCapture(),
+    newLive: () => void handleNewTab("live"),
+    openDemo: () => void handleNewTab("demo"),
+    openExport: () => setExportOpen(true),
+    addDecoder: (kind) => void handleAddAnalyzer(kind),
+    toggleTheme,
+    zoomToFit: () => updateActiveTab(zoomToFit),
+    addMarker: handleAddMarkerAtCursorA,
+    openTriggerMatrix: () => setTriggerDrawerOpen(true),
+    toggleWorkbench: () => setWorkbenchOpen((v) => !v),
+    closeTab: handleCloseTab,
+    selectTab: setActiveTabId,
+    jumpToSample: (sample) => jumpToSample(sample),
+    selectGlitch: handleSelectGlitch,
+  };
+
+  const commandPalette = paletteOpen && (
+    <CommandPaletteHost
+      tabs={tabs}
+      activeTab={activeTab}
+      isCapturing={isCapturing}
+      theme={theme}
+      actionsRef={paletteActionsRef}
+      onSelectFrame={handleSelectFrame}
+      onClose={() => setPaletteOpen(false)}
+    />
+  );
+
+  // Pending crash recovery banner (non-intrusive, dismissible)
+  const crashBanner = pendingCrashes.length > 0 && !crashBannerDismissed && latestCrash && (
+    <div className="crash-recovery-banner" role="status">
+      <span className="crash-recovery-banner-text">
+        <strong style={{ color: "var(--text-primary)" }}>
+          Previous crash detected ({pendingCrashes.length} pending):
+        </strong>{" "}
+        {latestCrash.source}: {latestCrash.message.slice(0, 160)}
+        {latestCrash.message.length > 160 ? "…" : ""}
+      </span>
+      {activeTab && (
+        <button
+          type="button"
+          className="btn-chip outlined"
+          onClick={() => setDiagnosticsOpen(true)}
+        >
+          Export &amp; Report Bug
+        </button>
+      )}
+      {telemetryStatus?.effective_enabled && !latestCrash.telemetry_sent && (
+        <button
+          type="button"
+          className="btn-chip outlined"
+          onClick={() => void handleSendCrashReport()}
+        >
+          Send Report
+        </button>
+      )}
+      <button type="button" className="btn-chip" onClick={() => void handleDismissCrashBanner()}>
+        Dismiss
+      </button>
+    </div>
+  );
+
+  // .sr Archive Load Progress Bar + Floating Status Card
+  const srLoadOverlay = loadingSr && (
+    <>
       <div
-        className="app-shell"
-        style={{ alignItems: "center", justifyContent: "center", fontSize: 13, color: "var(--text-secondary)" }}
+        className="sr-load-bar"
+        role="progressbar"
+        aria-label={`Loading ${loadingSr.fileName}`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(loadingSr.percent)}
       >
-        Initializing Bus Badger logic analyzer engine…
+        <div
+          className="sr-load-bar-fill"
+          style={{ width: `${Math.max(2, Math.min(100, loadingSr.percent))}%` }}
+        />
+      </div>
+      <div className="sr-load-card" role="status" aria-live="polite">
+        <span className="sr-load-spinner" aria-hidden="true" />
+        <div className="sr-load-card-body">
+          <div className="sr-load-card-title">
+            <span>Loading {loadingSr.fileName}</span>
+            <span className="mono">{Math.round(loadingSr.percent)}%</span>
+          </div>
+          <div className="sr-load-card-sub">
+            {loadingSr.phase === "opening"
+              ? "Opening capture archive…"
+              : loadingSr.phase === "reading"
+                ? "Reading archive metadata…"
+                : loadingSr.phase === "decompressing"
+                  ? loadingSr.chunksTotal > 0
+                    ? `Decompressing chunks (${loadingSr.chunksDone} / ${loadingSr.chunksTotal})…`
+                    : "Decompressing capture chunks…"
+                  : loadingSr.phase === "indexing"
+                    ? "Building waveform index…"
+                    : "Finalizing capture…"}
+          </div>
+          <div className="sr-load-card-track">
+            <div
+              className="sr-load-card-fill"
+              style={{ width: `${Math.max(2, Math.min(100, loadingSr.percent))}%` }}
+            />
+          </div>
+        </div>
+      </div>
+    </>
+  );
+
+  // TELEMETRY CONSENT MODAL (first-run opt-in / settings info)
+  const telemetryModal = telemetryModalMode !== null && telemetryStatus !== null && (
+    <TelemetryConsentModal
+      status={telemetryStatus}
+      mode={telemetryModalMode}
+      onDecide={(decision) => void handleTelemetryDecision(decision)}
+      onClose={() => setTelemetryModalMode(null)}
+    />
+  );
+
+  // DRAG-AND-DROP .SR OVERLAY
+  const dropOverlay = dragOverFile && (
+    <div
+      className="modal-backdrop"
+      style={{ pointerEvents: "none", border: "2px dashed var(--accent)" }}
+    >
+      <div className="modal-panel" style={{ width: 340, padding: 24, textAlign: "center" }}>
+        <strong style={{ fontSize: 14 }}>Drop .sr Capture Archive to Open</strong>
+        <span style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 6 }}>
+          Opens in a new read-only archive tab with embedded session support.
+        </span>
+      </div>
+    </div>
+  );
+
+  // TOAST FEEDBACK
+  const toastBanner = toast && (
+    <div className="toast-banner" role="status">
+      <span className="status-dot ok" />
+      <span>{toast}</span>
+    </div>
+  );
+
+  // Unsaved-changes confirmation before a tab is closed
+  const closeConfirmModal = pendingCloseTab && (
+    <CloseTabConfirmModal
+      tabTitle={pendingCloseTab.title}
+      capturing={capturingTabId === pendingCloseTab.id}
+      unsaved={pendingCloseTab.dirty}
+      onCancel={() => setPendingCloseTabId(null)}
+      onDiscard={() => performCloseTab(pendingCloseTab.id)}
+      onSaveAndClose={() => {
+        const closingId = pendingCloseTab.id;
+        void saveTab(pendingCloseTab).then((saved) => {
+          if (saved) performCloseTab(closingId);
+        });
+      }}
+    />
+  );
+
+  if (!activeTab) {
+    if (booting) {
+      return (
+        <div
+          className="app-shell"
+          style={{ alignItems: "center", justifyContent: "center", fontSize: 13, color: "var(--text-secondary)" }}
+        >
+          Initializing Bus Badger logic analyzer engine…
+        </div>
+      );
+    }
+    // Honest empty state: nothing is open until the user opens, captures or asks for the demo.
+    return (
+      <div className="app-shell" {...shellDropHandlers}>
+        {srFileInput}
+        <TopTabBar
+          tabs={tabs}
+          activeTabId=""
+          theme={theme}
+          onSelectTab={setActiveTabId}
+          onCloseTab={handleCloseTab}
+          onNewLiveTab={() => void handleNewTab("live")}
+          onNewDemoTab={() => void handleNewTab("demo")}
+          onOpenSrFile={() => void handleOpenSrFile()}
+          onOpenExport={() => notify("Nothing to export yet — open or capture a session first")}
+          onOpenDiagnostics={() =>
+            notify("Open or capture a session first to export diagnostics")
+          }
+          onToggleTheme={toggleTheme}
+        />
+        {crashBanner}
+        {srLoadOverlay}
+        <EmptyWorkspace
+          isDesktop={isTauriRuntime()}
+          detectedHardware={availableDevices
+            .filter((d) => d.driver_id !== "demo")
+            .map((d) => d.model)}
+          onOpenFile={() => void handleOpenSrFile()}
+          onNewLive={() => void handleNewTab("live")}
+          onOpenDemo={() => void handleNewTab("demo")}
+        />
+        {commandPalette}
+        {telemetryModal}
+        {dropOverlay}
+        {toastBanner}
       </div>
     );
   }
 
   const cliCommand = buildCliCommand(activeTab);
+  const activeDevice =
+    availableDevices.find((d) => d.id === activeTab.hardware.deviceId) ?? null;
+  const maxTriggerStages = getMaxTriggerStages(activeDevice);
 
   return (
-    <div
-      className="app-shell"
-      onDragOver={(e) => {
-        e.preventDefault();
-        setDragOverFile(true);
-      }}
-      onDragLeave={() => setDragOverFile(false)}
-      onDrop={(e) => {
-        e.preventDefault();
-        setDragOverFile(false);
-        const file = e.dataTransfer.files?.[0];
-        if (file) {
-          if (file.name.toLowerCase().endsWith(".sr")) {
-            void handleOpenSrFileObject(file);
-          } else {
-            notify(`Unsupported drop file ${file.name} — drop a .sr capture archive`);
-          }
-        }
-      }}
-    >
-      {/* Hidden local file picker for browser fallback Open .sr */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept=".sr"
-        style={{ display: "none" }}
-        onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) void handleOpenSrFileObject(file);
-          e.target.value = "";
-        }}
-      />
+    <div className="app-shell" {...shellDropHandlers}>
+      {srFileInput}
 
       {/* Hidden local JS script picker for browser fallback */}
       <input
@@ -3063,19 +2617,9 @@ export function App() {
           const analyzerId = pendingJsAnalyzerIdRef.current;
           if (file && analyzerId && activeTab) {
             void file.text().then((source) => {
-              const updatedTab: CaptureTab = {
-                ...activeTab,
-                dirty: true,
-                analyzers: activeTab.analyzers.map((a) =>
-                  a.id === analyzerId
-                    ? { ...a, fileName: file.name, source }
-                    : a
-                ),
-              };
-              setTabs((prev) =>
-                prev.map((t) => (t.id === activeTab.id ? updatedTab : t))
-              );
-              void executeJsAnalyzer(updatedTab, analyzerId, source);
+              const patch = { fileName: file.name, source };
+              updateTab(activeTab.id, (t) => patchAnalyzer(t, analyzerId, patch));
+              void executeJsAnalyzer(patchAnalyzer(activeTab, analyzerId, patch), analyzerId, source);
               notify(`Loaded ${file.name} into JS Studio`);
             });
           }
@@ -3095,97 +2639,11 @@ export function App() {
         onOpenSrFile={() => void handleOpenSrFile()}
         onOpenExport={() => setExportOpen(true)}
         onOpenDiagnostics={() => setDiagnosticsOpen(true)}
-        onToggleTheme={() =>
-          setTheme((prev) => {
-            const next = prev === "dark" ? "light" : "dark";
-            document.documentElement.setAttribute("data-theme", next);
-            return next;
-          })
-        }
+        onToggleTheme={toggleTheme}
       />
 
-      {/* Pending crash recovery banner (non-intrusive, dismissible) */}
-      {pendingCrashes.length > 0 && !crashBannerDismissed && latestCrash && (
-        <div className="crash-recovery-banner" role="status">
-          <span className="crash-recovery-banner-text">
-            <strong style={{ color: "var(--text-primary)" }}>
-              Previous crash detected ({pendingCrashes.length} pending):
-            </strong>{" "}
-            {latestCrash.source}: {latestCrash.message.slice(0, 160)}
-            {latestCrash.message.length > 160 ? "…" : ""}
-          </span>
-          <button
-            type="button"
-            className="btn-chip outlined"
-            onClick={() => setDiagnosticsOpen(true)}
-          >
-            Export &amp; Report Bug
-          </button>
-          {telemetryStatus?.effective_enabled && !latestCrash.telemetry_sent && (
-            <button
-              type="button"
-              className="btn-chip outlined"
-              onClick={() => void handleSendCrashReport()}
-            >
-              Send Report
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn-chip"
-            onClick={() => void handleDismissCrashBanner()}
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
-
-      {/* .sr Archive Load Progress Bar + Floating Status Card */}
-      {loadingSr && (
-        <>
-          <div
-            className="sr-load-bar"
-            role="progressbar"
-            aria-label={`Loading ${loadingSr.fileName}`}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={Math.round(loadingSr.percent)}
-          >
-            <div
-              className="sr-load-bar-fill"
-              style={{ width: `${Math.max(2, Math.min(100, loadingSr.percent))}%` }}
-            />
-          </div>
-          <div className="sr-load-card" role="status" aria-live="polite">
-            <span className="sr-load-spinner" aria-hidden="true" />
-            <div className="sr-load-card-body">
-              <div className="sr-load-card-title">
-                <span>Loading {loadingSr.fileName}</span>
-                <span className="mono">{Math.round(loadingSr.percent)}%</span>
-              </div>
-              <div className="sr-load-card-sub">
-                {loadingSr.phase === "opening"
-                  ? "Opening capture archive…"
-                  : loadingSr.phase === "reading"
-                    ? "Reading archive metadata…"
-                    : loadingSr.phase === "decompressing"
-                      ? loadingSr.chunksTotal > 0
-                        ? `Decompressing chunks (${loadingSr.chunksDone} / ${loadingSr.chunksTotal})…`
-                        : "Decompressing capture chunks…"
-                      : loadingSr.phase === "indexing"
-                        ? "Building waveform index…"
-                        : "Finalizing capture…"}
-              </div>
-              <div className="sr-load-card-track">
-                <div
-                  className="sr-load-card-fill"
-                  style={{ width: `${Math.max(2, Math.min(100, loadingSr.percent))}%` }}
-                />
-              </div>
-            </div>
-          </div>
-        </>
-      )}
+      {crashBanner}
+      {srLoadOverlay}
 
       {/* ROW 2: Tab-Scoped Contextual Hardware / Offline Archive Bar */}
       <ContextualBar
@@ -3212,39 +2670,11 @@ export function App() {
                 patch.sampleRateHz !== undefined ? t.hardware.sampleRateHz : undefined,
               hostMemoryBudgetBytes: effectiveBudgetForTab(t),
             });
-            const nextChannels =
-              nextHw.channelTier !== t.hardware.channelTier
-                ? syncChannelsToTier(t.channels, nextHw.channelTier, false)
-                : t.channels;
-            return {
-              ...t,
-              hardware: nextHw,
-              channels: nextChannels,
-            };
+            return applyHardwareSettings(t, nextHw);
           })
         }
-        onToggleTriggerEnabled={() =>
-          updateActiveTab((t) => ({
-            ...t,
-            hardware: {
-              ...t.hardware,
-              trigger: { ...t.hardware.trigger, enabled: !t.hardware.trigger.enabled },
-            },
-          }))
-        }
-        onClearTrigger={() =>
-          updateActiveTab((t) => ({
-            ...t,
-            hardware: {
-              ...t.hardware,
-              trigger: {
-                ...t.hardware.trigger,
-                enabled: false,
-                stages: [{ id: "S1", logic: "AND", repeatCount: 1, conditions: {} }],
-              },
-            },
-          }))
-        }
+        onToggleTriggerEnabled={() => updateActiveTab(toggleTriggerEnabled)}
+        onClearTrigger={() => updateActiveTab(clearTrigger)}
         onStartCapture={handleStartCapture}
         onStopCapture={handleStopCapture}
         onForceTrigger={handleForceTrigger}
@@ -3253,17 +2683,14 @@ export function App() {
         onReCaptureLive={() => void handleNewTab("live")}
       />
 
-      {/* Expandable 16-Stage Hardware Trigger Matrix Drawer */}
+      {/* Expandable Hardware Trigger Matrix Drawer (stage limit comes from the device) */}
       {triggerDrawerOpen && activeTab.kind !== "file" && (
         <TriggerMatrixDrawer
           channels={activeTab.channels.slice(0, activeTab.hardware.channelTier)}
           trigger={activeTab.hardware.trigger}
-          onChange={(nextTrig) =>
-            updateActiveTab((t) => ({
-              ...t,
-              hardware: { ...t.hardware, trigger: nextTrig },
-            }))
-          }
+          maxStages={maxTriggerStages}
+          deviceName={activeTab.hardware.deviceName}
+          onChange={(nextTrig) => updateActiveTab((t) => setTriggerConfig(t, nextTrig))}
           onClose={() => setTriggerDrawerOpen(false)}
         />
       )}
@@ -3282,45 +2709,17 @@ export function App() {
             onChannelFilterChange={setChannelFilter}
             onToggleCompactRows={() => setCompactRows((v) => !v)}
             onToggleChannelVisible={(chIdx) =>
-              updateActiveTab((t) => ({
-                ...t,
-                dirty: true,
-                channels: t.channels.map((c) =>
-                  c.index === chIdx ? { ...c, visible: !c.visible } : c
-                ),
-              }))
+              updateActiveTab((t) => toggleChannelVisible(t, chIdx))
             }
-            onShowAllChannels={() =>
-              updateActiveTab((t) => ({
-                ...t,
-                channels: t.channels.map((c) => ({ ...c, visible: true })),
-              }))
-            }
-            onHideIdleChannels={() =>
-              updateActiveTab((t) => ({
-                ...t,
-                channels: t.channels.map((c) => ({ ...c, visible: c.edgeCount > 0 })),
-              }))
-            }
+            onShowAllChannels={() => updateActiveTab(showAllChannels)}
+            onHideIdleChannels={() => updateActiveTab(hideIdleChannels)}
             onViewportChange={(start, end, record) =>
-              updateActiveTab((t) => ({
-                ...t,
-                zoomHistory: record ? [...t.zoomHistory.slice(-24), t.viewport] : t.zoomHistory,
-                zoomFuture: record ? [] : t.zoomFuture,
-                viewport: { startSample: start, endSample: end },
-              }))
+              updateActiveTab((t) => setViewport(t, start, end, Boolean(record)))
             }
             onJumpToTrigger={() => {
               if (activeTab.triggerSample !== null) jumpToSample(activeTab.triggerSample);
             }}
-            onZoomFit={() =>
-              updateActiveTab((t) => ({
-                ...t,
-                zoomHistory: [...t.zoomHistory.slice(-24), t.viewport],
-                zoomFuture: [],
-                viewport: { startSample: 0, endSample: t.recordedSampleCount },
-              }))
-            }
+            onZoomFit={() => updateActiveTab(zoomToFit)}
             onZoomOneToOne={() => {
               const mid = (activeTab.viewport.startSample + activeTab.viewport.endSample) / 2;
               jumpToSample(
@@ -3328,22 +2727,9 @@ export function App() {
                 Math.max(80, Math.round(canvasRef.current?.clientWidth || 900))
               );
             }}
-            onToggleCursors={() =>
-              updateActiveTab((t) => {
-                if (t.cursorsEnabled) return { ...t, cursorsEnabled: false };
-                const visSpan = Math.max(1, t.viewport.endSample - t.viewport.startSample);
-                const maxS = Math.max(0, t.recordedSampleCount);
-                const clampS = (s: number) => Math.max(0, Math.min(maxS, Math.round(s)));
-                return {
-                  ...t,
-                  cursorsEnabled: true,
-                  cursorA: { sample: clampS(t.viewport.startSample + visSpan * 0.25) },
-                  cursorB: { sample: clampS(t.viewport.startSample + visSpan * 0.75) },
-                };
-              })
-            }
+            onToggleCursors={() => updateActiveTab(toggleCursors)}
             onToggleSnap={() =>
-              updateActiveTab((t) => ({ ...t, snapEnabled: !t.snapEnabled }))
+              updateActiveTab(toggleSnap)
             }
             onStepGlitch={handleStepGlitch}
             onUpdateGlitchConfig={handleUpdateGlitchConfig}
@@ -3365,138 +2751,35 @@ export function App() {
             onSelectGlitch={handleSelectGlitch}
             onGutterWidthChange={setGutterWidth}
             onViewportChange={(start, end, record) =>
-              updateActiveTab((t) => ({
-                ...t,
-                zoomHistory: record ? [...t.zoomHistory.slice(-24), t.viewport] : t.zoomHistory,
-                zoomFuture: record ? [] : t.zoomFuture,
-                viewport: { startSample: start, endSample: end },
-              }))
+              updateActiveTab((t) => setViewport(t, start, end, Boolean(record)))
             }
             onMoveCursor={(which, sample, snappedChannel, snappedEdge) =>
-              updateActiveTab((t) => ({
-                ...t,
-                [which === "A" ? "cursorA" : "cursorB"]: {
-                  sample,
-                  snappedChannel,
-                  snappedEdge,
-                },
-              }))
+              updateActiveTab((t) => moveCursor(t, which, sample, snappedChannel, snappedEdge))
             }
             onToggleGroupCollapsed={(gid) =>
-              updateActiveTab((t) => ({
-                ...t,
-                groups: t.groups.map((g) =>
-                  g.id === gid ? { ...g, collapsed: !g.collapsed } : g
-                ),
-              }))
+              updateActiveTab((t) => toggleGroupCollapsed(t, gid))
             }
             onRenameChannel={(chIdx, nextName) => {
               void renameChannelBackend(activeTab.id, chIdx, nextName);
-              updateActiveTab((t) => ({
-                ...t,
-                dirty: true,
-                channels: t.channels.map((c) =>
-                  c.index === chIdx ? { ...c, name: nextName } : c
-                ),
-              }));
+              updateActiveTab((t) => renameChannel(t, chIdx, nextName));
             }}
-            onCycleChannelColor={(chIdx) =>
-              updateActiveTab((t) => ({
-                ...t,
-                dirty: true,
-                channels: t.channels.map((c) => {
-                  if (c.index !== chIdx) return c;
-                  const next =
-                    SIGNAL_PALETTE[(SIGNAL_PALETTE.indexOf(c.color) + 1) % SIGNAL_PALETTE.length];
-                  return { ...c, color: next };
-                }),
-              }))
+            onCycleChannelColor={(chIdx) => updateActiveTab((t) => cycleChannelColor(t, chIdx))}
+            onCycleChannelTrigger={(chIdx) =>
+              updateActiveTab((t) => cycleChannelTrigger(t, chIdx))
             }
-            onCycleChannelTrigger={(chIdx) => {
-              const order: TriggerCondition[] = ["X", "R", "F", "1", "0", "E"];
-              updateActiveTab((t) => {
-                const s0 = t.hardware.trigger.stages[0] ?? {
-                  id: "S1",
-                  logic: "AND" as const,
-                  repeatCount: 1,
-                  conditions: {},
-                };
-                const cur = s0.conditions[chIdx] ?? "X";
-                const next = order[(order.indexOf(cur) + 1) % order.length];
-                const nextConds = { ...s0.conditions };
-                if (next === "X") delete nextConds[chIdx];
-                else nextConds[chIdx] = next;
-                const stages = [{ ...s0, conditions: nextConds }, ...t.hardware.trigger.stages.slice(1)];
-                return {
-                  ...t,
-                  hardware: {
-                    ...t.hardware,
-                    trigger: { ...t.hardware.trigger, enabled: true, stages },
-                  },
-                };
-              });
-            }}
-            onCycleAnalyzerRadix={(analyzerId) => {
-              const order: RadixFormat[] = ["hex", "ascii", "dec", "bin"];
-              updateActiveTab((t) => ({
-                ...t,
-                dirty: true,
-                analyzers: t.analyzers.map((a) =>
-                  a.id === analyzerId
-                    ? { ...a, radix: order[(order.indexOf(a.radix) + 1) % order.length] }
-                    : a
-                ),
-              }));
-            }}
+            onCycleAnalyzerRadix={(analyzerId) =>
+              updateActiveTab((t) => cycleAnalyzerRadix(t, analyzerId))
+            }
             onSelectFrame={handleSelectFrame}
-            onZoomToCursors={() => {
-              const lo = Math.min(activeTab.cursorA.sample, activeTab.cursorB.sample);
-              const hi = Math.max(activeTab.cursorA.sample, activeTab.cursorB.sample);
-              const pad = Math.max(100, (hi - lo) * 0.12);
-              updateActiveTab((t) => ({
-                ...t,
-                zoomHistory: [...t.zoomHistory.slice(-24), t.viewport],
-                zoomFuture: [],
-                viewport: {
-                  startSample: Math.max(0, lo - pad),
-                  endSample: Math.min(t.recordedSampleCount, hi + pad),
-                },
-              }));
+            onZoomToCursors={() => updateActiveTab(zoomToCursors)}
+            onAddMarkerAtCursorA={handleAddMarkerAtCursorA}
+            onKeyboardAction={handleWaveformKeyAction}
+            onAddMarkerAtSample={(sample) => {
+              const now = Date.now();
+              updateActiveTab((t) => addMarker(t, sample, now));
             }}
-            onAddMarkerAtCursorA={() =>
-              updateActiveTab((t) => ({
-                ...t,
-                dirty: true,
-                markers: [...t.markers, createNextMarker(t.markers, t.cursorA.sample)],
-              }))
-            }
-            onAddMarkerAtSample={(sample) =>
-              updateActiveTab((t) => {
-                const clamped = Math.max(0, Math.min(t.recordedSampleCount, Math.round(sample)));
-                return {
-                  ...t,
-                  dirty: true,
-                  markers: [...t.markers, createNextMarker(t.markers, clamped)],
-                };
-              })
-            }
-            onRemoveMarker={(id) =>
-              updateActiveTab((t) => ({
-                ...t,
-                dirty: true,
-                markers: t.markers.filter((m) => m.id !== id),
-              }))
-            }
-            onMoveMarker={(id, sample) =>
-              updateActiveTab((t) => {
-                const clamped = Math.max(0, Math.min(t.recordedSampleCount, Math.round(sample)));
-                return {
-                  ...t,
-                  dirty: true,
-                  markers: t.markers.map((m) => (m.id === id ? { ...m, sample: clamped } : m)),
-                };
-              })
-            }
+            onRemoveMarker={(id) => updateActiveTab((t) => removeMarker(t, id))}
+            onMoveMarker={(id, sample) => updateActiveTab((t) => moveMarker(t, id, sample))}
             onJumpToSample={(sa) => jumpToSample(sa)}
             onEditJsAnalyzer={(id) => {
               setActiveJsAnalyzerId(id);
@@ -3609,59 +2892,30 @@ export function App() {
           onSelectPanel={setInspectorPanel}
           onSelectDevice={handleSelectDevice}
           onRescanDevices={handleRescanDevices}
-          onToggleAnalyzerEnabled={(id) =>
-            updateActiveTab((t) => ({
-              ...t,
-              dirty: true,
-              analyzers: t.analyzers.map((a) =>
-                a.id === id ? { ...a, enabled: !a.enabled } : a
-              ),
-            }))
-          }
+          onToggleAnalyzerEnabled={handleToggleAnalyzerEnabled}
           onUpdateAnalyzerConfig={handleUpdateAnalyzerConfig}
           onAddAnalyzer={handleAddAnalyzer}
-          onDeleteAnalyzer={(id) => {
-            const removedIds = new Set([
-              id,
-              ...activeTab.analyzers.filter((a) => a.parentId === id).map((a) => a.id),
-            ]);
-            for (const rid of removedIds) {
-              void unwatchJsFile(rid);
-            }
-            if (activeJsAnalyzerId && removedIds.has(activeJsAnalyzerId)) {
-              setActiveJsAnalyzerId(null);
-            }
-            updateActiveTab((t) => ({
-              ...t,
-              dirty: true,
-              analyzers: t.analyzers.filter((a) => !removedIds.has(a.id)),
-            }));
-            if (removedIds.size > 1) {
-              notify(
-                `Deleted analyzer and ${removedIds.size - 1} dependent JS HLA(s)`
-              );
-            }
-          }}
+          onDeleteAnalyzer={handleDeleteAnalyzer}
+          onCancelDecode={handleCancelDecode}
+          onSetAnalyzerParent={handleSetAnalyzerParent}
           onEditJsAnalyzer={(id) => {
             setActiveJsAnalyzerId(id);
             setWorkbenchOpen(true);
             setWorkbenchTab("js_studio");
           }}
+          maxTriggerStages={maxTriggerStages}
+          onCreateGroup={() => {
+            const id = `grp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+            updateActiveTab((t) => createGroup(t, { id }));
+          }}
+          onRenameGroup={(gid, name) => updateActiveTab((t) => renameGroup(t, gid, name))}
+          onDeleteGroup={(gid) => updateActiveTab((t) => deleteGroup(t, gid))}
+          onAssignChannelGroup={(chIdx, gid) =>
+            updateActiveTab((t) => assignChannelToGroup(t, chIdx, gid))
+          }
           onOpenTriggerDrawer={() => setTriggerDrawerOpen(true)}
-          onAddMarkerAtCursorA={() =>
-            updateActiveTab((t) => ({
-              ...t,
-              dirty: true,
-              markers: [...t.markers, createNextMarker(t.markers, t.cursorA.sample)],
-            }))
-          }
-          onRemoveMarker={(id) =>
-            updateActiveTab((t) => ({
-              ...t,
-              dirty: true,
-              markers: t.markers.filter((m) => m.id !== id),
-            }))
-          }
+          onAddMarkerAtCursorA={handleAddMarkerAtCursorA}
+          onRemoveMarker={(id) => updateActiveTab((t) => removeMarker(t, id))}
           onJumpToSample={(sa) => jumpToSample(sa, 8000)}
           onMcpJumpToSample={(sa) => {
             const targetId =
@@ -3688,30 +2942,21 @@ export function App() {
             );
           }}
           onSimulateMcpCall={() => {
-            if (isTauriRuntime()) {
-              void triggerTestMcpActivity()
-                .then((recorded) => {
-                  notify(
-                    recorded
-                      ? "Recorded live MCP tool call"
-                      : "MCP activity log unavailable — tool call not recorded"
-                  );
-                })
-                .catch((err) => notify(`Test MCP tool call failed: ${String(err)}`));
+            // Desktop only: writes a labelled self-test entry through the real activity
+            // log. The browser preview has no MCP bridge and never invents entries.
+            if (!isTauriRuntime()) {
+              notify("The MCP activity log is only available in the desktop app");
               return;
             }
-            const now = new Date().toTimeString().slice(0, 8);
-            const entry: McpActivityEntry = {
-              id: `mcp-${Date.now()}`,
-              timestamp: now,
-              tool: "run_decoder",
-              summary: `Decoded ${activeTab.analyzers.filter((a) => a.enabled).length} active analyzers on ${activeTab.title}`,
-              elapsedMs: 1.4,
-              status: "ok",
-              scriptId: activeJsAnalyzerId ?? undefined,
-            };
-            setMcpLog((prev) => [entry, ...prev.slice(0, 14)]);
-            notify("Simulated MCP tool call (browser preview)");
+            void triggerTestMcpActivity()
+              .then((recorded) => {
+                notify(
+                  recorded
+                    ? "Wrote a self-test entry to the MCP activity log"
+                    : "MCP activity log unavailable — nothing was recorded"
+                );
+              })
+              .catch((err) => notify(`MCP activity log self-test failed: ${String(err)}`));
           }}
           onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
           onToggleCompactRows={() => setCompactRows((v) => !v)}
@@ -3767,15 +3012,7 @@ export function App() {
         />
       )}
 
-      {/* TELEMETRY CONSENT MODAL (first-run opt-in / settings info) */}
-      {telemetryModalMode !== null && telemetryStatus !== null && (
-        <TelemetryConsentModal
-          status={telemetryStatus}
-          mode={telemetryModalMode}
-          onDecide={(decision) => void handleTelemetryDecision(decision)}
-          onClose={() => setTelemetryModalMode(null)}
-        />
-      )}
+      {telemetryModal}
 
       {/* DIAGNOSTICS & REPORT BUG MODAL */}
       {diagnosticsOpen && (
@@ -3807,28 +3044,10 @@ export function App() {
         />
       )}
 
-      {/* DRAG-AND-DROP .SR OVERLAY */}
-      {dragOverFile && (
-        <div
-          className="modal-backdrop"
-          style={{ pointerEvents: "none", border: "2px dashed var(--accent)" }}
-        >
-          <div className="modal-panel" style={{ width: 340, padding: 24, textAlign: "center" }}>
-            <strong style={{ fontSize: 14 }}>Drop .sr Capture Archive to Open</strong>
-            <span style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 6 }}>
-              Opens in a new read-only archive tab with embedded session support.
-            </span>
-          </div>
-        </div>
-      )}
-
-      {/* TOAST FEEDBACK */}
-      {toast && (
-        <div className="toast-banner" role="status">
-          <span className="status-dot ok" />
-          <span>{toast}</span>
-        </div>
-      )}
+      {closeConfirmModal}
+      {commandPalette}
+      {dropOverlay}
+      {toastBanner}
     </div>
   );
 }

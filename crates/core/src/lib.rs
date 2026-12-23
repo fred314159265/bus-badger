@@ -1,7 +1,9 @@
 pub mod bitplane;
+mod block_reader;
 pub mod capture;
 pub mod compactor;
 pub mod diagnostics;
+pub mod edge_cursor;
 pub mod error;
 pub mod io;
 pub mod memory;
@@ -19,12 +21,14 @@ pub use diagnostics::{
     sanitize_json_value, sanitize_session_json_for_slice, write_crash_report,
     write_diagnostic_bundle_zip, CrashReport, DiagnosticBundleInput, DiagnosticBundleResult,
 };
+pub use edge_cursor::{EdgeCursor, EdgeWindow, DEFAULT_EDGE_BATCH};
 pub use error::{CoreError, Result};
 pub use io::{
-    export_csv, export_vcd, format_sr_samplerate, load_sr, load_sr_bytes_with_session,
-    load_sr_bytes_with_session_progress, load_sr_with_session, load_sr_with_session_progress,
-    parse_sr_samplerate, save_sr, save_sr_bytes_with_session, save_sr_with_session,
-    save_sr_with_session_to_writer, SrLoadProgress,
+    export_csv, export_csv_range, export_vcd, format_sr_samplerate, load_sr,
+    load_sr_bytes_with_options, load_sr_bytes_with_session, load_sr_bytes_with_session_progress,
+    load_sr_with_options, load_sr_with_session, load_sr_with_session_progress, parse_sr_samplerate,
+    save_sr, save_sr_bytes_with_session, save_sr_with_session, save_sr_with_session_to_writer,
+    SrLoadOptions, SrLoadProgress, SrLoadWarning,
 };
 pub use memory::{
     disk_available_bytes, host_memory_info, recommended_capture_budget_bytes,
@@ -208,7 +212,7 @@ mod tests {
         let _ = std::fs::remove_file(&vcd_path);
         let _ = std::fs::remove_file(&csv_path);
 
-        assert!(vcd.contains("$timescale 1000ns $end"));
+        assert!(vcd.contains("$timescale 1us $end"));
         assert!(vcd.contains("$var wire 1 ! CLK $end"));
         assert!(vcd.contains("$var wire 1 \" DATA_0 $end"));
         assert!(vcd.contains("#0\n$dumpvars\n0!\n0\"\n$end\n"));

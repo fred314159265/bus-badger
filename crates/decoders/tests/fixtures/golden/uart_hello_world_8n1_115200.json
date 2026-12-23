@@ -1,0 +1,63 @@
+{
+  "name": "uart_hello_world_8n1_115200",
+  "decoder": "uart",
+  "capture": "uart/hello_world_8n1_115200.sr",
+  "channels": {
+    "rx": 0
+  },
+  "options": {
+    "baud": 115200
+  },
+  "oracle": {
+    "implementation": "libsigrokdecode (sigrok protocol decoders)",
+    "capture_source": "sigrok-dumps@0ad13477abc9:uart/hello_world/8n1/hello_world_8n1_115200.sr",
+    "expected_output_source": "sigrok-test@fc52cda196a4:decoder/test/uart/hello_world_8n1_115200.output",
+    "decoder_stack": "uart:tx=0:baudrate=115200:format=ascii",
+    "equivalent_sigrok_cli": "sigrok-cli -i uart/hello_world/8n1/hello_world_8n1_115200.sr -P uart:tx=0:baudrate=115200:format=ascii --protocol-decoder-samplenum -A uart",
+    "generated_by": "tools/regen_goldens.py (re-shapes the oracle dump; see README.md)"
+  },
+  "events": [
+    {"k":"data","s":5,"framing_ok":true,"v":72,"e":92},
+    {"k":"data","s":92,"framing_ok":true,"v":101,"e":179},
+    {"k":"data","s":179,"framing_ok":true,"v":108,"e":266},
+    {"k":"data","s":265,"framing_ok":true,"v":108,"e":352},
+    {"k":"data","s":352,"framing_ok":true,"v":111,"e":439},
+    {"k":"data","s":439,"framing_ok":true,"v":32,"e":526},
+    {"k":"data","s":526,"framing_ok":true,"v":87,"e":613},
+    {"k":"data","s":613,"framing_ok":true,"v":111,"e":700},
+    {"k":"data","s":699,"framing_ok":true,"v":114,"e":786},
+    {"k":"data","s":786,"framing_ok":true,"v":108,"e":873},
+    {"k":"data","s":873,"framing_ok":true,"v":100,"e":960},
+    {"k":"data","s":960,"framing_ok":true,"v":33,"e":1047},
+    {"k":"data","s":1047,"framing_ok":true,"v":13,"e":1134},
+    {"k":"data","s":1134,"framing_ok":true,"v":10,"e":1221},
+    {"k":"data","s":1220,"framing_ok":true,"v":72,"e":1307},
+    {"k":"data","s":1307,"framing_ok":true,"v":101,"e":1394},
+    {"k":"data","s":1394,"framing_ok":true,"v":108,"e":1481},
+    {"k":"data","s":1481,"framing_ok":true,"v":108,"e":1568},
+    {"k":"data","s":1568,"framing_ok":true,"v":111,"e":1655},
+    {"k":"data","s":1654,"framing_ok":true,"v":32,"e":1741},
+    {"k":"data","s":1741,"framing_ok":true,"v":87,"e":1828},
+    {"k":"data","s":1828,"framing_ok":true,"v":111,"e":1915},
+    {"k":"data","s":1915,"framing_ok":true,"v":114,"e":2002},
+    {"k":"data","s":2002,"framing_ok":true,"v":108,"e":2089},
+    {"k":"data","s":2088,"framing_ok":true,"v":100,"e":2175},
+    {"k":"data","s":2175,"framing_ok":true,"v":33,"e":2262},
+    {"k":"data","s":2262,"framing_ok":true,"v":13,"e":2349},
+    {"k":"data","s":2349,"framing_ok":true,"v":10,"e":2436},
+    {"k":"data","s":2436,"framing_ok":true,"v":72,"e":2523},
+    {"k":"data","s":2522,"framing_ok":true,"v":101,"e":2609},
+    {"k":"data","s":2609,"framing_ok":true,"v":108,"e":2696},
+    {"k":"data","s":2696,"framing_ok":true,"v":108,"e":2783},
+    {"k":"data","s":2783,"framing_ok":true,"v":111,"e":2870},
+    {"k":"data","s":2870,"framing_ok":true,"v":32,"e":2957},
+    {"k":"data","s":2956,"framing_ok":true,"v":87,"e":3043},
+    {"k":"data","s":3043,"framing_ok":true,"v":111,"e":3130},
+    {"k":"data","s":3130,"framing_ok":true,"v":114,"e":3217},
+    {"k":"data","s":3217,"framing_ok":true,"v":108,"e":3304},
+    {"k":"data","s":3304,"framing_ok":true,"v":100,"e":3391},
+    {"k":"data","s":3390,"framing_ok":true,"v":33,"e":3477},
+    {"k":"data","s":3477,"framing_ok":true,"v":13,"e":3564},
+    {"k":"data","s":3564,"framing_ok":true,"v":10,"e":3651}
+  ]
+}

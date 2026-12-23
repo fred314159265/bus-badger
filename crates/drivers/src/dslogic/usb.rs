@@ -7,7 +7,9 @@
 //! behavioral hardware simulator without physical hardware attached.
 
 use crate::dslogic::profiles::{load_bitstream, lookup_profile, DsLogicProfile, DS_VENDOR_ID};
-use crate::usb_common::claim_usb_interface;
+use crate::usb_common::{
+    access_fix, claim_usb_interface, probe_usb_access, usb_access_error, UsbTarget,
+};
 use crate::dslogic::protocol::{
     encode_ctl_rd_pre, encode_ctl_wr, CrossDataStreamDecoder, DsLogicCapturePlan, DslSetting,
     TriggerPosHeader, BM_FORCE_RDY, BM_FPGA_DONE, BM_FPGA_INIT_B, BM_GPIF_DONE, BM_LED_GREEN,
@@ -25,9 +27,12 @@ use bus_badger_core::{
     CompactorConfig, CoreError, BITPLANE_CHUNK_WORDS,
 };
 use bus_badger_driver_api::{
-    CaptureProgress, CaptureProgressCallback, DeviceInfo, DriverError, Result,
+    stop_reason, AccessStatus, CaptureProgress, CaptureProgressCallback, DeviceDiagnostic,
+    DeviceInfo, DriverError, Result,
 };
-use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient};
+use nusb::transfer::{
+    Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient, TransferError,
+};
 use nusb::{Endpoint, Interface, Speed};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -45,37 +50,85 @@ pub fn format_device_id(vid: u16, pid: u16, bus_id: &str, address: u8) -> String
     format!("dslogic:{vid:04x}:{pid:04x}:{bus_id}-addr{address}")
 }
 
-/// Provide a clear, actionable platform-specific hint if USB open/claim fails.
-pub fn format_usb_open_hint(pid: u16, err: &dyn std::fmt::Display) -> String {
-    #[cfg(target_os = "windows")]
+fn usb_target(profile: &DsLogicProfile) -> UsbTarget<'_> {
+    UsbTarget {
+        label: profile.model,
+        vid: profile.vid,
+        pid: profile.pid,
+    }
+}
+
+/// Fix text for a DSLogic FPGA bitstream that cannot be loaded on this host.
+pub(crate) fn bitstream_fix(filename: &str) -> String {
+    format!(
+        "Put `{filename}` in `$BUS_BADGER_FIRMWARE_DIR` or `./firmware/dslogic/`, or install an official Bus Badger build (those bundle the DSLogic bitstreams)."
+    )
+}
+
+/// Non-destructively check whether the scanned DSLogic `device` could be opened right now:
+/// open + claim interface + release, then confirm its FPGA bitstream is available on this
+/// host. No vendor requests are sent and no bitstream is uploaded.
+pub async fn probe_dslogic_access(device: &DeviceInfo) -> DeviceDiagnostic {
+    let listed = match nusb::list_devices().await {
+        Ok(iter) => iter,
+        Err(e) => {
+            return DeviceDiagnostic::failed(
+                device,
+                AccessStatus::Other,
+                format!("USB device enumeration failed: {e}"),
+                access_fix(
+                    AccessStatus::Other,
+                    UsbTarget {
+                        label: &device.model,
+                        vid: DS_VENDOR_ID,
+                        pid: 0,
+                    },
+                    std::env::consts::OS,
+                ),
+            )
+        }
+    };
+    let found = listed.into_iter().find_map(|dev| {
+        let profile = lookup_profile(dev.vendor_id(), dev.product_id())?;
+        let id = format_device_id(
+            dev.vendor_id(),
+            dev.product_id(),
+            dev.bus_id(),
+            dev.device_address(),
+        );
+        (id == device.id).then_some((dev, profile))
+    });
+    let Some((usb_dev, profile)) = found else {
+        return DeviceDiagnostic::failed(
+            device,
+            AccessStatus::Other,
+            "the device disappeared between the scan and the access check",
+            "Replug the analyzer and run doctor again.",
+        );
+    };
+    if let Err((status, message, fix)) =
+        probe_usb_access(&usb_dev, USB_INTERFACE, usb_target(profile)).await
     {
+        return DeviceDiagnostic::failed(device, status, message, fix);
+    }
+    if let Err(e) = load_bitstream(profile.fpga_bitstream) {
+        return DeviceDiagnostic::failed(
+            device,
+            AccessStatus::FirmwareMissing,
+            format!(
+                "the device opened, but its FPGA bitstream `{}` is not available: {e}",
+                profile.fpga_bitstream
+            ),
+            bitstream_fix(profile.fpga_bitstream),
+        );
+    }
+    DeviceDiagnostic::ok(
+        device,
         format!(
-            "failed to open DSLogic (VID:PID 2A0E:{pid:04X}): {err}. \
-             On Windows, `nusb` requires the WinUSB driver bound to this USB device. \
-             If DSView's legacy libusbK/libusb-win32 driver is installed or no driver is bound, \
-             use Zadig (https://zadig.akeo.ie) to bind WinUSB to VID 2A0E / PID {pid:04X}."
-        )
-    }
-    #[cfg(target_os = "linux")]
-    {
-        format!(
-            "failed to open DSLogic (VID:PID 2A0E:{pid:04X}): {err}. \
-             On Linux, ensure a udev rule grants user access, e.g.: \
-             SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"2a0e\", MODE=\"0666\"."
-        )
-    }
-    #[cfg(target_os = "macos")]
-    {
-        format!(
-            "failed to open DSLogic (VID:PID 2A0E:{pid:04X}): {err}. \
-             On macOS, ensure no other app (such as DSView, PulseView, or sigrok-cli) \
-             currently has the device open, and try unplugging/replugging it if the error persists."
-        )
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    {
-        format!("failed to open DSLogic (VID:PID 2A0E:{pid:04X}): {err}")
-    }
+            "opened and claimed USB interface {USB_INTERFACE}; FPGA bitstream `{}` is available",
+            profile.fpga_bitstream
+        ),
+    )
 }
 
 /// Enumerate all connected DSLogic U2Basic / Plus devices via `nusb`.
@@ -132,7 +185,10 @@ pub async fn scan_dslogic_devices() -> Result<Vec<DeviceInfo>> {
 pub enum BulkInEvent {
     Data(Vec<u8>),
     Timeout,
+    /// The transfer failed for a reason other than the device going away.
     Error(String),
+    /// The device was unplugged (or reset off the bus) while the transfer was pending.
+    Disconnected(String),
 }
 
 /// Low-level USB transport abstraction implemented by [`NusbTransport`] (production)
@@ -224,6 +280,9 @@ impl DslTransport for NusbTransport {
         match tokio::time::timeout(timeout, self.ep_in.next_complete()).await {
             Ok(completion) => match completion.into_result() {
                 Ok(buf) => BulkInEvent::Data(buf.into_vec()),
+                Err(TransferError::Disconnected) => {
+                    BulkInEvent::Disconnected(TransferError::Disconnected.to_string())
+                }
                 Err(e) => BulkInEvent::Error(e.to_string()),
             },
             Err(_) => BulkInEvent::Timeout,
@@ -243,6 +302,8 @@ impl DslTransport for NusbTransport {
 pub struct DsLogicController<T: DslTransport> {
     profile: &'static DsLogicProfile,
     transport: T,
+    /// Non-fatal notes about the most recent capture (see `take_capture_warnings`).
+    capture_warnings: Vec<String>,
 }
 
 /// Concrete production USB handle backed by `nusb`.
@@ -292,11 +353,11 @@ impl DsLogicUsbHandle {
         let device = usb_info
             .open()
             .await
-            .map_err(|e| DriverError::Hardware(format_usb_open_hint(profile.pid, &e)))?;
+            .map_err(|e| usb_access_error(usb_target(profile), "open", &e))?;
 
         let interface = claim_usb_interface(&device, USB_INTERFACE)
             .await
-            .map_err(|e| DriverError::Hardware(format_usb_open_hint(profile.pid, &e)))?;
+            .map_err(|e| usb_access_error(usb_target(profile), "claim", &e))?;
 
         let ep_out = interface.endpoint::<Bulk, Out>(EP_BULK_OUT).map_err(|e| {
             DriverError::Hardware(format!(
@@ -335,7 +396,16 @@ impl DsLogicUsbHandle {
 
 impl<T: DslTransport> DsLogicController<T> {
     pub fn new(profile: &'static DsLogicProfile, transport: T) -> Self {
-        Self { profile, transport }
+        Self {
+            profile,
+            transport,
+            capture_warnings: Vec::new(),
+        }
+    }
+
+    /// Drain the non-fatal notes recorded by the most recent capture on this handle.
+    pub fn take_capture_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.capture_warnings)
     }
 
     pub fn profile(&self) -> &'static DsLogicProfile {
@@ -663,6 +733,7 @@ impl<T: DslTransport> DsLogicController<T> {
         cancel: Option<Arc<AtomicBool>>,
         on_progress: Option<CaptureProgressCallback>,
     ) -> Result<CaptureStore> {
+        self.capture_warnings.clear();
         let is_cancelled = || {
             cancel
                 .as_ref()
@@ -791,7 +862,7 @@ impl<T: DslTransport> DsLogicController<T> {
                         last_wait_emit = Instant::now();
                     }
                 }
-                BulkInEvent::Error(e) => {
+                BulkInEvent::Error(e) | BulkInEvent::Disconnected(e) => {
                     self.abort_and_drain().await;
                     return Err(DriverError::Hardware(format!(
                         "DSLogic Bulk IN header transfer failed: {e}"
@@ -831,7 +902,22 @@ impl<T: DslTransport> DsLogicController<T> {
         // never reserve multi-gigabyte heaps upfront.
         fresh_store.try_reserve_samples(target_samples.min((BITPLANE_CHUNK_WORDS as u64) * 64))?;
         if header.trigger_hit() {
-            fresh_store.set_trigger_sample(Some(header.real_pos as u64));
+            // `real_pos` comes straight off the wire; never publish a trigger marker that
+            // points outside the capture it belongs to.
+            let real_pos = header.real_pos as u64;
+            if real_pos < target_samples {
+                fresh_store.set_trigger_sample(Some(real_pos));
+            } else {
+                warn!(
+                    real_pos,
+                    target_samples,
+                    "DSLogic trigger header reported a trigger position outside the capture; ignoring it"
+                );
+                self.capture_warnings.push(format!(
+                    "The device reported a trigger position ({real_pos}) outside the \
+                     {target_samples}-sample capture, so no trigger marker was recorded."
+                ));
+            }
         }
 
         // If a shared live_store was provided, publish the freshly initialized store into it
@@ -869,6 +955,11 @@ impl<T: DslTransport> DsLogicController<T> {
         let mut stopped_early = false;
         let mut stopped_by_memory_limit = false;
         let mut stopped_by_disk_limit = false;
+        // Set when the transport fails after samples have already been stored: the partial
+        // capture is returned with this stop code instead of being thrown away.
+        let mut fault: Option<(&'static str, String)> = None;
+        let samples_stored =
+            |store: &Arc<RwLock<CaptureStore>>| store.read().map(|g| g.sample_count()).unwrap_or(0);
 
         while !decoder.is_complete() {
             if is_cancelled() {
@@ -914,23 +1005,45 @@ impl<T: DslTransport> DsLogicController<T> {
                     } else {
                         false
                     };
-                    self.abort_and_drain().await;
-                    if overflow {
-                        return Err(DriverError::Hardware(
-                            "DSLogic USB stream overflow (host could not keep up; lower sample rate, reduce enabled channels, or use --mode buffer)".into(),
-                        ));
+                    let (code, detail) = if overflow {
+                        (
+                            stop_reason::STREAM_OVERFLOW,
+                            "DSLogic USB stream overflow (host could not keep up; lower sample rate, reduce enabled channels, or use --mode buffer)".to_string(),
+                        )
+                    } else {
+                        (
+                            stop_reason::USB_TIMEOUT,
+                            format!(
+                                "DSLogic data transfer timed out after receiving {}/{} bytes",
+                                decoder.received_bytes(),
+                                target_bytes
+                            ),
+                        )
+                    };
+                    if samples_stored(&shared_store) == 0 {
+                        self.abort_and_drain().await;
+                        return Err(DriverError::Hardware(detail));
                     }
-                    return Err(DriverError::Hardware(format!(
-                        "DSLogic data transfer timed out after receiving {}/{} bytes",
-                        decoder.received_bytes(),
-                        target_bytes
-                    )));
+                    fault = Some((code, detail));
+                    break;
                 }
                 BulkInEvent::Error(e) => {
-                    self.abort_and_drain().await;
-                    return Err(DriverError::Hardware(format!(
-                        "DSLogic Bulk IN data transfer failed: {e}"
-                    )));
+                    let detail = format!("DSLogic Bulk IN data transfer failed: {e}");
+                    if samples_stored(&shared_store) == 0 {
+                        self.abort_and_drain().await;
+                        return Err(DriverError::Hardware(detail));
+                    }
+                    fault = Some((stop_reason::USB_ERROR, detail));
+                    break;
+                }
+                BulkInEvent::Disconnected(e) => {
+                    let detail = format!("DSLogic was disconnected during the capture: {e}");
+                    if samples_stored(&shared_store) == 0 {
+                        self.abort_and_drain().await;
+                        return Err(DriverError::Hardware(detail));
+                    }
+                    fault = Some((stop_reason::DEVICE_DISCONNECTED, detail));
+                    break;
                 }
             };
 
@@ -1014,7 +1127,7 @@ impl<T: DslTransport> DsLogicController<T> {
         }
 
         // 8. Clean shutdown: abort or finish GPIF, drain compactor, build pyramids, return CaptureStore.
-        if stopped_early || stopped_by_memory_limit || stopped_by_disk_limit {
+        if stopped_early || stopped_by_memory_limit || stopped_by_disk_limit || fault.is_some() {
             self.abort_and_drain().await;
         } else {
             self.finish_and_drain().await;
@@ -1038,18 +1151,47 @@ impl<T: DslTransport> DsLogicController<T> {
         {
             return Err(DriverError::Hardware("Capture cancelled by user".into()));
         }
-        let stop_reason = if stopped_by_disk_limit {
-            Some("disk_limit")
+        let stop_code = if let Some((code, detail)) = fault {
+            warn!(
+                stop_reason = code,
+                samples = final_store.sample_count(),
+                target_samples,
+                "{detail}; returning the partial capture"
+            );
+            self.capture_warnings.push(format!(
+                "Capture ended early with {} of {} samples: {detail}.",
+                final_store.sample_count(),
+                if plan.continuous {
+                    "an open-ended number of".to_string()
+                } else {
+                    target_samples.to_string()
+                }
+            ));
+            Some(code)
+        } else if stopped_by_disk_limit {
+            Some(stop_reason::DISK_LIMIT)
         } else if stopped_by_memory_limit {
-            Some("memory_limit")
+            Some(stop_reason::MEMORY_LIMIT)
         } else if stopped_early {
-            Some("user_stopped")
+            Some(stop_reason::USER_STOPPED)
         } else if plan.continuous {
-            Some("hardware_limit")
+            Some(stop_reason::HARDWARE_LIMIT)
         } else {
             None
         };
-        final_store.set_stop_reason(stop_reason);
+        final_store.set_stop_reason(stop_code);
+        // A capture that stopped before reaching the trigger position must not keep a
+        // trigger marker beyond its last sample.
+        if final_store
+            .trigger_sample()
+            .is_some_and(|t| t >= final_store.sample_count())
+        {
+            final_store.set_trigger_sample(None);
+            self.capture_warnings.push(
+                "The capture stopped before the trigger position, so no trigger marker was recorded."
+                    .to_string(),
+            );
+        }
         emit_progress(
             "finalizing",
             final_store.sample_count(),
@@ -1065,7 +1207,7 @@ impl<T: DslTransport> DsLogicController<T> {
         while self.transport.pending_bulk_in() > 0 {
             match self.transport.next_bulk_in(Duration::from_millis(500)).await {
                 BulkInEvent::Timeout => break,
-                BulkInEvent::Data(_) | BulkInEvent::Error(_) => {}
+                BulkInEvent::Data(_) | BulkInEvent::Error(_) | BulkInEvent::Disconnected(_) => {}
             }
         }
         let _ = self.ctl_wr(DSL_CTL_STOP, 0, &[]).await;

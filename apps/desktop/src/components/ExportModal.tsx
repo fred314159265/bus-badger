@@ -1,44 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { Camera, Check, Copy, Download, FileCode2, FileSpreadsheet, FileText, Waves, X } from "lucide-react";
-import { isTauriRuntime, pickSavePath, writeTextFile } from "../backend/api";
+import { saveGeneratedFile } from "../backend/api";
+import { serializeSessionJson } from "../utils/sessionFile";
 import {
   formatDuration,
   formatSampleRate,
   type CaptureTab,
 } from "../types/studio";
 
-export function serializeSessionJson(tab: CaptureTab): string {
-  const payload = {
-    schema: "bus-badger-session/v1",
-    title: tab.title,
-    sampleRate: tab.recordedSampleRate,
-    sampleCount: tab.recordedSampleCount,
-    triggerSample: tab.triggerSample,
-    channels: tab.channels.map((c) => ({
-      index: c.index,
-      name: c.name,
-      color: c.color,
-      visible: c.visible,
-    })),
-    analyzers: tab.analyzers.map((a) => ({
-      id: a.id,
-      decoderId: a.decoderId,
-      name: a.name,
-      kind: a.kind,
-      parentId: a.parentId,
-      enabled: a.enabled,
-      radix: a.radix,
-      channels: a.channels,
-      options: a.options,
-      source: a.source,
-      fileName: a.fileName,
-      filePath: a.filePath,
-    })),
-    markers: tab.markers,
-    cursors: { a: tab.cursorA.sample, b: tab.cursorB.sample },
-  };
-  return JSON.stringify(payload, null, 2);
-}
+// Re-exported so existing imports keep working; the sidecar format lives in utils/sessionFile.
+export { serializeSessionJson };
 
 interface ExportModalProps {
   tab: CaptureTab;
@@ -196,36 +167,48 @@ export function ExportModal({
       h - 10
     );
 
-    const url = out.toDataURL("image/png");
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${tab.title.replace(/[^a-z0-9_-]/gi, "_")}_snapshot.png`;
-    a.click();
-    onNotify(`Exported annotated PNG (${lightSnapshot ? "Light for GitHub" : "Current theme"})`);
+    const defaultName = `${tab.title.replace(/[^a-z0-9_-]/gi, "_")}_snapshot.png`;
+    const framing = lightSnapshot ? "Light for GitHub" : "Current theme";
+    void (async () => {
+      try {
+        const blob = await new Promise<Blob | null>((resolve) =>
+          out.toBlob(resolve, "image/png")
+        );
+        if (!blob) {
+          onNotify("PNG export failed: the snapshot could not be encoded");
+          return;
+        }
+        const res = await saveGeneratedFile({
+          defaultName,
+          kind: "png",
+          mime: "image/png",
+          data: new Uint8Array(await blob.arrayBuffer()),
+        });
+        if (res.status === "cancelled") return;
+        onNotify(`Exported annotated PNG (${framing})`);
+      } catch (err) {
+        onNotify(`PNG export failed: ${String(err)}`);
+      }
+    })();
   };
 
   const exportSessionJson = async () => {
-    const json = serializeSessionJson(tab);
     const defaultName = `${tab.title.replace(/[^a-z0-9_-]/gi, "_")}.bus-badger-session.json`;
-    if (isTauriRuntime()) {
-      try {
-        const dest = await pickSavePath(defaultName, "json");
-        if (!dest) return;
-        await writeTextFile(dest, json);
-        onNotify(`Saved session metadata to ${dest}`);
-      } catch (err) {
-        onNotify(`Save session JSON failed: ${String(err)}`);
+    try {
+      const res = await saveGeneratedFile({
+        defaultName,
+        kind: "json",
+        mime: "application/json",
+        data: serializeSessionJson(tab),
+      });
+      if (res.status === "saved") {
+        onNotify(`Saved session metadata to ${res.path}`);
+      } else if (res.status === "downloaded") {
+        onNotify("Exported lossless Bus Badger session metadata");
       }
-      return;
+    } catch (err) {
+      onNotify(`Save session JSON failed: ${String(err)}`);
     }
-    const blob = new Blob([json], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = defaultName;
-    a.click();
-    URL.revokeObjectURL(url);
-    onNotify("Exported lossless Bus Badger session metadata");
   };
 
   const copyCli = async () => {
@@ -298,7 +281,7 @@ export function ExportModal({
             </div>
             <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
               <button type="button" className="btn-primary" onClick={exportPng}>
-                <Download size={12} /> Download Annotated PNG
+                <Download size={12} /> Save Annotated PNG
               </button>
             </div>
           </div>

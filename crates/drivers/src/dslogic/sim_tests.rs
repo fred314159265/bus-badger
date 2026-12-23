@@ -1323,3 +1323,190 @@ async fn sim_continuous_mode_validation_memory_limit_and_user_cancel() {
 }
 
 
+
+// ── Partial captures survive a late transport failure ─────────────────────────
+
+/// Run a 2-channel, 8192-sample stream capture whose Bulk IN script is: trigger header,
+/// `good_packets` 512-byte data packets (2048 samples each), then `tail`.
+async fn run_stream_capture_with_tail(
+    good_packets: usize,
+    tail: Vec<BulkInEvent>,
+    sys_overflow: bool,
+    header: Vec<u8>,
+) -> (
+    Result<bus_badger_core::CaptureStore>,
+    MockDsLogicTransport,
+    Vec<String>,
+    Vec<u64>,
+) {
+    let profile = lookup_profile(DS_VENDOR_ID, 0x0029).unwrap();
+    let cfg = CaptureConfig {
+        sample_rate: 20_000_000,
+        sample_count: 8192,
+        mode: CaptureMode::Stream,
+        enabled_channels: vec![0, 1],
+        ..CaptureConfig::default()
+    };
+    let plan = DsLogicCapturePlan::build(profile, &cfg).unwrap();
+    assert_eq!(plan.actual_samples, 8192);
+
+    // 32 words per channel per packet -> 2 * 32 * 8 = 512 bytes = 2048 samples.
+    let ch0: Vec<u64> = (0..32).map(|i| 0x0123_4567_89AB_CDEF ^ (i as u64)).collect();
+    let ch1: Vec<u64> = (0..32).map(|i| 0xF0F0_0F0F_AAAA_5555 ^ ((i as u64) << 16)).collect();
+    let packet = encode_cross_data(&[ch0.clone(), ch1]);
+    assert_eq!(packet.len(), 512);
+
+    let mut script = VecDeque::new();
+    script.push_back(BulkInEvent::Data(header));
+    for _ in 0..good_packets {
+        script.push_back(BulkInEvent::Data(packet.clone()));
+    }
+    script.extend(tail);
+
+    let sim = MockDsLogicTransport::new(SimState {
+        fpga_done: true,
+        sys_overflow,
+        bulk_in_script: script,
+        ..SimState::default()
+    });
+    let mut ctrl = DsLogicController::new(profile, sim.clone());
+    ctrl.initialize_hardware().await.unwrap();
+    let res = ctrl.run_capture(&plan).await;
+    let warnings = ctrl.take_capture_warnings();
+    (res, sim, warnings, ch0)
+}
+
+fn assert_partial_capture(
+    res: Result<bus_badger_core::CaptureStore>,
+    sim: &MockDsLogicTransport,
+    expected_stop: &str,
+    expected_samples: u64,
+    ch0: &[u64],
+) {
+    let store = res.unwrap_or_else(|e| {
+        panic!("a late failure must not discard acquired samples, got error: {e}")
+    });
+    assert_eq!(store.stop_reason(), Some(expected_stop));
+    assert_eq!(store.sample_count(), expected_samples);
+    // The samples acquired before the failure are intact, not zero-filled.
+    for idx in [0u64, 1, 63, 64, 1000, expected_samples - 1] {
+        let word = &ch0[((idx % 2048) / 64) as usize];
+        assert_eq!(store.sample_at(0, idx).unwrap(), ((word >> (idx % 64)) & 1) as u8);
+    }
+    let s = sim.state();
+    // The device is still aborted and drained so the next capture starts clean.
+    assert!(s.ctr0_writes.contains(&BM_FORCE_RDY));
+    assert_eq!(s.stop_count, 2);
+    assert!(s.cancelled);
+}
+
+#[tokio::test]
+async fn sim_mid_data_bulk_in_error_returns_partial_capture_with_usb_error_stop_reason() {
+    let header = make_trigger_header(TRIG_CHECKID, 0, 0, false);
+    let (res, sim, warnings, ch0) = run_stream_capture_with_tail(
+        2,
+        vec![BulkInEvent::Error("EP 0x86 STALL".into())],
+        false,
+        header,
+    )
+    .await;
+    assert_partial_capture(res, &sim, "usb_error", 4096, &ch0);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("EP 0x86 STALL"), "{warnings:?}");
+    assert!(warnings[0].contains("4096 of 8192"), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn sim_mid_data_timeout_returns_partial_capture_with_usb_timeout_stop_reason() {
+    let header = make_trigger_header(TRIG_CHECKID, 0, 0, false);
+    let (res, sim, warnings, ch0) =
+        run_stream_capture_with_tail(1, vec![BulkInEvent::Timeout], false, header).await;
+    assert_partial_capture(res, &sim, "usb_timeout", 2048, &ch0);
+    assert!(warnings[0].contains("timed out"), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn sim_mid_data_stream_overflow_returns_partial_capture_with_overflow_stop_reason() {
+    let header = make_trigger_header(TRIG_CHECKID, 0, 0, false);
+    let (res, sim, warnings, ch0) =
+        run_stream_capture_with_tail(3, vec![BulkInEvent::Timeout], true, header).await;
+    assert_partial_capture(res, &sim, "stream_overflow", 6144, &ch0);
+    assert!(warnings[0].contains("overflow"), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn sim_mid_data_unplug_returns_partial_capture_with_disconnected_stop_reason() {
+    let header = make_trigger_header(TRIG_CHECKID, 0, 0, false);
+    let (res, sim, warnings, ch0) = run_stream_capture_with_tail(
+        1,
+        vec![BulkInEvent::Disconnected("device disconnected".into())],
+        false,
+        header,
+    )
+    .await;
+    // BM_FORCE_RDY / STOP are still attempted (they simply fail on a real unplugged device).
+    assert_partial_capture(res, &sim, "device_disconnected", 2048, &ch0);
+    assert!(warnings[0].contains("disconnected"), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn sim_failure_before_any_sample_is_still_an_error() {
+    for tail in [
+        BulkInEvent::Error("EP 0x86 STALL".into()),
+        BulkInEvent::Disconnected("device disconnected".into()),
+        BulkInEvent::Timeout,
+    ] {
+        let header = make_trigger_header(TRIG_CHECKID, 0, 0, false);
+        let (res, sim, warnings, _) =
+            run_stream_capture_with_tail(0, vec![tail.clone()], false, header).await;
+        let err = res.err().unwrap_or_else(|| panic!("{tail:?} with no samples must be an error"));
+        assert!(matches!(err, DriverError::Hardware(_)), "{err}");
+        assert!(warnings.is_empty());
+        assert!(sim.state().ctr0_writes.contains(&BM_FORCE_RDY));
+    }
+}
+
+#[tokio::test]
+async fn sim_trigger_position_is_bounds_checked_against_the_capture() {
+    // In range: recorded as before.
+    let (res, _, warnings, _) = run_stream_capture_with_tail(
+        4,
+        vec![],
+        false,
+        make_trigger_header(TRIG_CHECKID, 8191, 0, true),
+    )
+    .await;
+    let store = res.unwrap();
+    assert_eq!(store.sample_count(), 8192);
+    assert_eq!(store.trigger_sample(), Some(8191));
+    assert_eq!(store.stop_reason(), None);
+    assert!(warnings.is_empty());
+
+    // One past the end, and a wild value off the wire: no marker, and a warning says why.
+    for bad_pos in [8192u32, u32::MAX] {
+        let (res, _, warnings, _) = run_stream_capture_with_tail(
+            4,
+            vec![],
+            false,
+            make_trigger_header(TRIG_CHECKID, bad_pos, 0, true),
+        )
+        .await;
+        let store = res.unwrap();
+        assert_eq!(store.sample_count(), 8192);
+        assert_eq!(store.trigger_sample(), None, "real_pos {bad_pos} is outside the capture");
+        assert!(warnings.iter().any(|w| w.contains("trigger position")), "{warnings:?}");
+    }
+
+    // In range for the planned capture, but the capture was cut short before reaching it.
+    let (res, _, warnings, _) = run_stream_capture_with_tail(
+        1,
+        vec![BulkInEvent::Error("EP 0x86 STALL".into())],
+        false,
+        make_trigger_header(TRIG_CHECKID, 5000, 0, true),
+    )
+    .await;
+    let store = res.unwrap();
+    assert_eq!(store.sample_count(), 2048);
+    assert_eq!(store.trigger_sample(), None);
+    assert!(warnings.iter().any(|w| w.contains("before the trigger position")), "{warnings:?}");
+}

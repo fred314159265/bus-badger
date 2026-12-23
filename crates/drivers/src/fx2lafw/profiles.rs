@@ -309,6 +309,8 @@ impl Fx2LafwProfile {
                 hardware_triggers: false,
                 max_stages: 16,
                 supports_pre_trigger_ratio: true,
+                // The FX2 has no trigger logic; `Fx2SoftTrigger` evaluates stages on the host.
+                software_triggers: true,
             },
         }
     }
