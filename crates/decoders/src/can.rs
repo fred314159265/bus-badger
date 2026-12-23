@@ -332,6 +332,18 @@ impl ProtocolDecoder for CanDecoder {
     }
 
     fn decode(&self, capture: &CaptureStore, request: &DecodeRequest) -> Result<Vec<DecodedFrame>> {
+        let frames = self.decode_frames(capture, request)?;
+        Ok(crate::registry::with_unknown_option_warnings(
+            &self.meta(),
+            capture,
+            request,
+            frames,
+        ))
+    }
+}
+
+impl CanDecoder {
+    fn decode_frames(&self, capture: &CaptureStore, request: &DecodeRequest) -> Result<Vec<DecodedFrame>> {
         let ch = request.required_channel("rx")?;
         let bitrate = request.option_u64("bitrate", 500_000)?;
         if bitrate == 0 {

@@ -1127,6 +1127,105 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn unknown_option_keys_are_reported_instead_of_silently_ignored() {
+        let reg = default_registry();
+        let store = uart_capture_from_runs(&uart_frame_runs(0x55, 1), false);
+        let good = DecodeRequest::new()
+            .with_channel("rx", 0)
+            .with_option("baud", json!(100_000));
+        // `baudrate` is a typo for `baud`; `cpol` belongs to another decoder.
+        let bad = good
+            .clone()
+            .with_option("baudrate", json!(9600))
+            .with_option("cpol", json!(1));
+
+        let expected = reg.decode("uart", &store, &good).unwrap();
+        assert_eq!(frame_types(&expected), ["data"]);
+
+        // Through the registry and through the decoder object (the path the MCP server and
+        // the desktop backend use).
+        let via_registry = reg.decode("uart", &store, &bad).unwrap();
+        let via_object = reg.get("uart").unwrap().decode(&store, &bad).unwrap();
+        assert_eq!(via_registry, via_object);
+
+        assert_eq!(frame_types(&via_registry), ["unknown_option", "unknown_option", "data"]);
+        let valid = "valid options: baud, data_bits, parity, stop_bits, bit_order, invert";
+        assert_eq!(
+            via_registry[0].label,
+            format!("Unknown option 'baudrate' ignored ({valid})")
+        );
+        assert_eq!(via_registry[1].label, format!("Unknown option 'cpol' ignored ({valid})"));
+        for warning in &via_registry[..2] {
+            assert_eq!(warning.severity, FrameSeverity::Warning);
+            assert_eq!((warning.start_sample, warning.end_sample), (0, 1));
+            assert_eq!(
+                warning.fields["valid_options"],
+                json!(["baud", "data_bits", "parity", "stop_bits", "bit_order", "invert"])
+            );
+        }
+        assert_eq!(via_registry[0].fields["option"], json!("baudrate"));
+        // The decode itself is unaffected by the unknown keys.
+        assert_eq!(&via_registry[2..], &expected[..]);
+
+        // The warning sits on the first sample of the decoded range.
+        let mut windowed = bad.clone();
+        windowed.start_sample = Some(20);
+        let frames = reg.decode("uart", &store, &windowed).unwrap();
+        assert_eq!(frames[0].frame_type, "unknown_option");
+        assert_eq!((frames[0].start_sample, frames[0].end_sample), (20, 21));
+
+        // Strict check for callers that prefer a hard failure.
+        assert!(reg.check_options("uart", &good).is_ok());
+        match reg.check_options("uart", &bad) {
+            Err(DecoderError::InvalidOption(key, message)) => {
+                assert_eq!(key, "baudrate");
+                assert_eq!(message, format!("unknown option for decoder 'uart' ({valid})"));
+            }
+            other => panic!("expected InvalidOption, got {other:?}"),
+        }
+        assert!(matches!(
+            reg.check_options("nonexistent", &good),
+            Err(DecoderError::NotFound(_))
+        ));
+        // An invalid value for a known option is still a hard error from decode.
+        assert!(matches!(
+            reg.decode("uart", &store, &bad.clone().with_option("data_bits", json!(12))),
+            Err(DecoderError::InvalidOption(_, _))
+        ));
+    }
+
+    #[test]
+    fn every_declared_option_is_accepted_by_every_decoder() {
+        // Passing each declared option with its default value must be a no-op: no
+        // `unknown_option` warning, and the same frames as passing nothing.
+        let reg = default_registry();
+        let store = synthesize_i2c_sequence();
+        for meta in reg.list() {
+            let mut bare = DecodeRequest::new();
+            for (index, channel) in meta.channels.iter().enumerate() {
+                bare = bare.with_channel(channel.id.clone(), index % 2);
+            }
+            let mut with_defaults = bare.clone();
+            for option in &meta.options {
+                with_defaults = with_defaults.with_option(option.id.clone(), option.default.clone());
+            }
+            assert!(with_defaults.unknown_option_keys(&meta).is_empty());
+            assert!(reg.check_options(&meta.id, &with_defaults).is_ok());
+
+            // Not every decoder can run on this capture (e.g. UART at the default baud rate
+            // needs a faster one); when it can, the defaults must change nothing.
+            if let Ok(frames) = reg.decode(&meta.id, &store, &bare) {
+                assert_eq!(reg.decode(&meta.id, &store, &with_defaults).unwrap(), frames, "{}", meta.id);
+                assert!(frames.iter().all(|f| f.frame_type != "unknown_option"));
+            }
+
+            let unknown = bare.clone().with_option("no_such_option", json!(1));
+            assert_eq!(unknown.unknown_option_keys(&meta), ["no_such_option"], "{}", meta.id);
+            assert!(reg.check_options(&meta.id, &unknown).is_err(), "{}", meta.id);
+        }
+    }
+
     // -------------------------------------------------------------------------
     // CAN 2.0A/B synthesis & tests
     // -------------------------------------------------------------------------

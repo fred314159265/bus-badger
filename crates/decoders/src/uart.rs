@@ -67,6 +67,18 @@ impl ProtocolDecoder for UartDecoder {
     }
 
     fn decode(&self, capture: &CaptureStore, request: &DecodeRequest) -> Result<Vec<DecodedFrame>> {
+        let frames = self.decode_frames(capture, request)?;
+        Ok(crate::registry::with_unknown_option_warnings(
+            &self.meta(),
+            capture,
+            request,
+            frames,
+        ))
+    }
+}
+
+impl UartDecoder {
+    fn decode_frames(&self, capture: &CaptureStore, request: &DecodeRequest) -> Result<Vec<DecodedFrame>> {
         let ch = request.required_channel("rx")?;
         let baud = request.option_u64("baud", 115_200)?;
         if baud == 0 {

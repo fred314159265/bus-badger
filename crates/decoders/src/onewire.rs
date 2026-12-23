@@ -90,6 +90,18 @@ impl ProtocolDecoder for OneWireDecoder {
     }
 
     fn decode(&self, capture: &CaptureStore, request: &DecodeRequest) -> Result<Vec<DecodedFrame>> {
+        let frames = self.decode_frames(capture, request)?;
+        Ok(crate::registry::with_unknown_option_warnings(
+            &self.meta(),
+            capture,
+            request,
+            frames,
+        ))
+    }
+}
+
+impl OneWireDecoder {
+    fn decode_frames(&self, capture: &CaptureStore, request: &DecodeRequest) -> Result<Vec<DecodedFrame>> {
         let ch = request.required_channel("owr")?;
         let speed = request.option_str("speed", "standard")?;
         let overdrive = match speed {

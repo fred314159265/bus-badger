@@ -80,6 +80,18 @@ impl ProtocolDecoder for SpiDecoder {
     }
 
     fn decode(&self, capture: &CaptureStore, request: &DecodeRequest) -> Result<Vec<DecodedFrame>> {
+        let frames = self.decode_frames(capture, request)?;
+        Ok(crate::registry::with_unknown_option_warnings(
+            &self.meta(),
+            capture,
+            request,
+            frames,
+        ))
+    }
+}
+
+impl SpiDecoder {
+    fn decode_frames(&self, capture: &CaptureStore, request: &DecodeRequest) -> Result<Vec<DecodedFrame>> {
         let clk_ch = request.required_channel("clk")?;
         let mosi_ch = request.optional_channel("mosi");
         let miso_ch = request.optional_channel("miso");

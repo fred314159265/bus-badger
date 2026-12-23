@@ -319,6 +319,18 @@ impl ProtocolDecoder for I2cDecoder {
     }
 
     fn decode(&self, capture: &CaptureStore, request: &DecodeRequest) -> Result<Vec<DecodedFrame>> {
+        let frames = self.decode_frames(capture, request)?;
+        Ok(crate::registry::with_unknown_option_warnings(
+            &self.meta(),
+            capture,
+            request,
+            frames,
+        ))
+    }
+}
+
+impl I2cDecoder {
+    fn decode_frames(&self, capture: &CaptureStore, request: &DecodeRequest) -> Result<Vec<DecodedFrame>> {
         let scl_ch = request.required_channel("scl")?;
         let sda_ch = request.required_channel("sda")?;
         let glitch_filter_ns = request.option_u64("glitch_filter_ns", 0)?;
