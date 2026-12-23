@@ -1,20 +1,32 @@
 use crate::block_reader::BlockReader;
 use crate::capture::{transpose_8x8, CaptureStore};
+use crate::compactor::{compact_and_spill_now, CompactorConfig};
 use crate::error::{CoreError, Result};
+use crate::memory::CaptureMemoryGuard;
 use crate::types::ChannelInfo;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const SR_CHUNK_SAMPLES: usize = 65_536;
 const BUS_BADGER_SESSION_MEMBER: &str = "bus-badger-session.json";
+/// Metadata section for capture facts sigrok has no key for. libsigrok only reads sections named
+/// `device N` and skips the rest.
+const BUS_BADGER_META_SECTION: &str = "bus-badger";
+/// Bytes decompressed at a time while loading, so one huge archive member never sits in RAM whole.
+const LOAD_BLOCK_BYTES: usize = 4 * 1024 * 1024;
+/// Loads below this size never fail because the host as a whole is short on memory.
+const SMALL_LOAD_BYTES: u64 = 128 * 1024 * 1024;
 /// Text exports flush to the file whenever their buffer reaches this size.
 const TEXT_FLUSH_BYTES: usize = 256 * 1024;
+
+/// Rate assumed (with a warning) for files that do not state one.
+const FALLBACK_SAMPLE_RATE_HZ: u64 = 1_000_000;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -105,6 +117,15 @@ pub fn save_sr_with_session_to_writer<W: Write + std::io::Seek>(
     meta.push_str(&format!("unitsize={unitsize}\n"));
     for ch in store.channels() {
         meta.push_str(&format!("probe{}={}\n", ch.index + 1, ini_value(&ch.name)));
+    }
+    if store.trigger_sample().is_some() || store.stop_reason().is_some() {
+        meta.push_str(&format!("\n[{BUS_BADGER_META_SECTION}]\n"));
+        if let Some(sample) = store.trigger_sample() {
+            meta.push_str(&format!("trigger sample={sample}\n"));
+        }
+        if let Some(reason) = store.stop_reason() {
+            meta.push_str(&format!("stop reason={}\n", ini_value(reason)));
+        }
     }
     zip.start_file("metadata", opts)?;
     zip.write_all(meta.as_bytes())?;
@@ -202,13 +223,167 @@ pub fn load_sr_with_session(path: impl AsRef<Path>) -> Result<(CaptureStore, Opt
     load_sr_with_session_progress(path, |_| {})
 }
 
+/// Something unusual about a loaded `.sr` file that did not prevent loading it.
+/// See [`CaptureStore::load_warnings`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SrLoadWarning {
+    /// The file has no usable `samplerate` (`raw` is the rejected text, if there was any), so all
+    /// times are based on an assumed rate. sigrok itself writes `0 Hz` when the rate is unknown.
+    AssumedSampleRate {
+        raw: Option<String>,
+        assumed_hz: u64,
+    },
+    /// Only logic channels are supported; this many analog channels were not loaded.
+    AnalogChannelsSkipped { count: usize },
+    /// The logic data ends in the middle of a sample; the incomplete sample was dropped.
+    IncompleteFinalSample { bytes: usize },
+}
+
+impl std::fmt::Display for SrLoadWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AssumedSampleRate { raw, assumed_hz } => {
+                match raw {
+                    Some(raw) => write!(f, "file has an invalid sample rate ('{raw}')")?,
+                    None => write!(f, "file does not state its sample rate")?,
+                }
+                write!(
+                    f,
+                    "; assuming {}, so all times and baud rates may be wrong",
+                    format_sr_samplerate(*assumed_hz)
+                )
+            }
+            Self::AnalogChannelsSkipped { count } => write!(
+                f,
+                "{count} analog channel(s) were skipped (only logic channels are supported)"
+            ),
+            Self::IncompleteFinalSample { bytes } => write!(
+                f,
+                "logic data ends in the middle of a sample; ignored the last {bytes} byte(s)"
+            ),
+        }
+    }
+}
+
+/// Memory limits applied while loading a `.sr` file.
+///
+/// Captures that fit comfortably are kept uncompressed. Larger ones are compressed in RAM and then
+/// spilled to a temporary file, like live captures; if that is not enough, loading fails with
+/// [`CoreError::OutOfMemory`].
+#[derive(Debug, Clone)]
+pub struct SrLoadOptions {
+    /// Explicit RAM limit for the capture; `None` derives one from the host's available memory.
+    pub memory_limit_bytes: Option<u64>,
+    /// Allow a temporary spool file when compression alone does not fit the limit (default `true`).
+    pub allow_disk_spool: bool,
+    /// Optional cap on the spool file; without one, 2 GiB of disk space are always left free.
+    pub max_disk_spool_bytes: Option<u64>,
+    /// Spool directory override.
+    pub spool_dir: Option<PathBuf>,
+}
+
+impl Default for SrLoadOptions {
+    fn default() -> Self {
+        Self {
+            memory_limit_bytes: None,
+            allow_disk_spool: true,
+            max_disk_spool_bytes: None,
+            spool_dir: None,
+        }
+    }
+}
+
+/// Keeps a store within its memory budget while it is being filled from a file.
+struct LoadMemoryGovernor {
+    guard: CaptureMemoryGuard,
+    explicit_limit: bool,
+    cfg: CompactorConfig,
+    disk_limit_hit: bool,
+}
+
+impl LoadMemoryGovernor {
+    fn new(opts: &SrLoadOptions) -> Self {
+        let guard = CaptureMemoryGuard::from_system(opts.memory_limit_bytes);
+        let mut cfg = CompactorConfig::for_budget(
+            guard.max_store_bytes(),
+            true,
+            opts.allow_disk_spool,
+            opts.max_disk_spool_bytes,
+        );
+        cfg.spool_dir = opts.spool_dir.clone();
+        Self {
+            guard,
+            explicit_limit: opts.memory_limit_bytes.is_some(),
+            cfg,
+            disk_limit_hit: false,
+        }
+    }
+
+    fn relieve(&mut self, store: &mut CaptureStore) {
+        if store.ram_bytes() > self.cfg.spool_trigger_ram_bytes {
+            compact_and_spill_now(store, &self.cfg, &mut self.disk_limit_hit);
+        }
+    }
+
+    fn make_room(&mut self, store: &mut CaptureStore, incoming_bytes: u64) -> Result<()> {
+        self.relieve(store);
+        let always_ok = if self.explicit_limit {
+            0
+        } else {
+            SMALL_LOAD_BYTES
+        };
+        if store.ram_bytes().saturating_add(incoming_bytes) <= always_ok
+            || self.guard.can_accept(store.ram_bytes(), incoming_bytes)
+        {
+            return Ok(());
+        }
+        // Over the limit, or the host is short on memory: move out everything that can go before
+        // giving up.
+        let squeeze = CompactorConfig {
+            spool_trigger_ram_bytes: 0,
+            spool_target_ram_bytes: 0,
+            ..self.cfg.clone()
+        };
+        compact_and_spill_now(store, &squeeze, &mut self.disk_limit_hit);
+        let ram = store.ram_bytes();
+        let limit = if self.explicit_limit {
+            self.guard.max_store_bytes()
+        } else {
+            SMALL_LOAD_BYTES
+        };
+        if ram.saturating_add(incoming_bytes) <= limit {
+            return Ok(());
+        }
+        Err(CoreError::OutOfMemory(format!(
+            "capture does not fit in memory: {} MiB in use after {} samples, limit {} MiB{}",
+            ram >> 20,
+            store.sample_count(),
+            self.guard.max_store_bytes() >> 20,
+            if self.disk_limit_hit {
+                " (temporary disk space is also exhausted)"
+            } else {
+                ""
+            }
+        )))
+    }
+}
+
 /// Load a sigrok `.sr` ZIP v2 archive with chunk-level progress callbacks (0..=80% covers reading/decompression).
 pub fn load_sr_with_session_progress<F: FnMut(SrLoadProgress)>(
     path: impl AsRef<Path>,
     on_progress: F,
 ) -> Result<(CaptureStore, Option<String>)> {
-    let file = File::open(path)?;
-    load_sr_with_session_from_reader_progress(file, on_progress)
+    load_sr_with_options(path, &SrLoadOptions::default(), on_progress)
+}
+
+/// Load a sigrok `.sr` ZIP v2 archive with explicit memory limits.
+pub fn load_sr_with_options<F: FnMut(SrLoadProgress)>(
+    path: impl AsRef<Path>,
+    opts: &SrLoadOptions,
+    on_progress: F,
+) -> Result<(CaptureStore, Option<String>)> {
+    load_sr_from_reader(File::open(path)?, opts, on_progress)
 }
 
 /// Load a sigrok `.sr` ZIP v2 archive from in-memory bytes along with any embedded session sidecar.
@@ -221,7 +396,16 @@ pub fn load_sr_bytes_with_session_progress<F: FnMut(SrLoadProgress)>(
     bytes: &[u8],
     on_progress: F,
 ) -> Result<(CaptureStore, Option<String>)> {
-    load_sr_with_session_from_reader_progress(std::io::Cursor::new(bytes), on_progress)
+    load_sr_bytes_with_options(bytes, &SrLoadOptions::default(), on_progress)
+}
+
+/// Load a sigrok `.sr` ZIP v2 archive from in-memory bytes with explicit memory limits.
+pub fn load_sr_bytes_with_options<F: FnMut(SrLoadProgress)>(
+    bytes: &[u8],
+    opts: &SrLoadOptions,
+    on_progress: F,
+) -> Result<(CaptureStore, Option<String>)> {
+    load_sr_from_reader(std::io::Cursor::new(bytes), opts, on_progress)
 }
 
 fn parse_probe_key_number(key_lower: &str) -> Option<usize> {
@@ -231,8 +415,16 @@ fn parse_probe_key_number(key_lower: &str) -> Option<usize> {
     rest.trim().parse::<usize>().ok()
 }
 
-fn load_sr_with_session_from_reader_progress<R: Read + std::io::Seek, F: FnMut(SrLoadProgress)>(
+/// Channel number of an `analog-1-<channel>-<chunk>` archive member.
+fn parse_analog_member_channel(name: &str) -> Option<usize> {
+    let (channel, chunk) = name.strip_prefix("analog-1-")?.split_once('-')?;
+    chunk.parse::<usize>().ok()?;
+    channel.parse().ok()
+}
+
+fn load_sr_from_reader<R: Read + std::io::Seek, F: FnMut(SrLoadProgress)>(
     reader: R,
+    opts: &SrLoadOptions,
     mut on_progress: F,
 ) -> Result<(CaptureStore, Option<String>)> {
     let mut archive = ZipArchive::new(reader)?;
@@ -246,12 +438,20 @@ fn load_sr_with_session_from_reader_progress<R: Read + std::io::Seek, F: FnMut(S
 
     let mut capturefile = String::from("logic-1");
     let mut total_probes: Option<usize> = None;
-    let mut sample_rate: Option<u64> = None;
+    let mut raw_sample_rate: Option<String> = None;
+    let mut total_analog = 0usize;
+    let mut analog_channels: BTreeSet<usize> = BTreeSet::new();
+    let mut trigger_sample: Option<u64> = None;
+    let mut stop_reason: Option<String> = None;
+    let mut in_own_section = false;
     let mut unitsize: Option<usize> = None;
     let mut raw_probe_names: BTreeMap<usize, String> = BTreeMap::new();
 
     for raw_line in meta_str.lines() {
         let line = raw_line.trim();
+        if let Some(section) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            in_own_section = section == BUS_BADGER_META_SECTION;
+        }
         if line.is_empty() || line.starts_with('[') || line.starts_with('#') || line.starts_with(';')
         {
             continue;
@@ -260,19 +460,32 @@ fn load_sr_with_session_from_reader_progress<R: Read + std::io::Seek, F: FnMut(S
             let key = k.trim();
             let key_lower = key.to_ascii_lowercase();
             let val = v.trim();
+            if in_own_section {
+                match key_lower.as_str() {
+                    "trigger sample" => trigger_sample = val.parse().ok(),
+                    "stop reason" if !val.is_empty() => stop_reason = Some(val.to_string()),
+                    _ => {}
+                }
+                continue;
+            }
             match key_lower.as_str() {
                 "capturefile" if !val.is_empty() => capturefile = val.to_string(),
                 "total probes" => {
                     total_probes = val.parse::<usize>().ok();
                 }
                 "samplerate" => {
-                    sample_rate = parse_sr_samplerate(val);
+                    raw_sample_rate = Some(val.to_string());
                 }
                 "unitsize" => {
                     unitsize = val.parse::<usize>().ok();
                 }
+                "total analog" => {
+                    total_analog = val.parse().unwrap_or(0);
+                }
                 _ => {
-                    if let Some(n) = parse_probe_key_number(&key_lower) {
+                    if let Some(n) = key_lower.strip_prefix("analog").and_then(|n| n.parse().ok()) {
+                        analog_channels.insert(n);
+                    } else if let Some(n) = parse_probe_key_number(&key_lower) {
                         if !val.is_empty() {
                             raw_probe_names.insert(n, val.to_string());
                         }
@@ -291,7 +504,28 @@ fn load_sr_with_session_from_reader_progress<R: Read + std::io::Seek, F: FnMut(S
         probe_names.insert(idx, name);
     }
 
-    let rate = sample_rate.unwrap_or(1_000_000);
+    analog_channels.extend(archive.file_names().filter_map(parse_analog_member_channel));
+    let analog_count = total_analog.max(analog_channels.len());
+    if analog_count > 0 && probe_names.is_empty() && total_probes.unwrap_or(0) == 0 {
+        return Err(CoreError::InvalidSrArchive(format!(
+            "file contains only analog data ({analog_count} channel(s)); only logic channels are supported"
+        )));
+    }
+
+    let mut warnings = Vec::new();
+    let rate = raw_sample_rate
+        .as_deref()
+        .and_then(parse_sr_samplerate)
+        .unwrap_or_else(|| {
+            warnings.push(SrLoadWarning::AssumedSampleRate {
+                raw: raw_sample_rate.clone(),
+                assumed_hz: FALLBACK_SAMPLE_RATE_HZ,
+            });
+            FALLBACK_SAMPLE_RATE_HZ
+        });
+    if analog_count > 0 {
+        warnings.push(SrLoadWarning::AnalogChannelsSkipped { count: analog_count });
+    }
     let num_channels = total_probes
         .or_else(|| probe_names.keys().next_back().map(|&idx| idx + 1))
         .or_else(|| unitsize.map(|u| u * 8))
@@ -300,6 +534,11 @@ fn load_sr_with_session_from_reader_progress<R: Read + std::io::Seek, F: FnMut(S
     if unit_bytes == 0 || unit_bytes > 8 {
         return Err(CoreError::InvalidSrArchive(format!(
             "unsupported unitsize {unit_bytes} (supported: 1..=8)"
+        )));
+    }
+    if num_channels > 64 {
+        return Err(CoreError::InvalidSrArchive(format!(
+            "unsupported channel count {num_channels} (maximum 64)"
         )));
     }
 
@@ -333,6 +572,15 @@ fn load_sr_with_session_from_reader_progress<R: Read + std::io::Seek, F: FnMut(S
         }
     }
     chunk_entries.sort_by_key(|(num, _, _)| *num);
+    // Skipping over a missing chunk would shift everything after it earlier in time.
+    for pair in chunk_entries.windows(2) {
+        if pair[1].0 > pair[0].0 + 1 {
+            return Err(CoreError::InvalidSrArchive(format!(
+                "missing logic data chunk '{prefix}{}'",
+                pair[0].0 + 1
+            )));
+        }
+    }
 
     let ordered_indices: Vec<(usize, u64)> = if !chunk_entries.is_empty() {
         chunk_entries
@@ -345,7 +593,9 @@ fn load_sr_with_session_from_reader_progress<R: Read + std::io::Seek, F: FnMut(S
         Vec::new()
     };
 
-    let total_uncompressed_bytes: u64 = ordered_indices.iter().map(|(_, sz)| *sz).sum();
+    let total_uncompressed_bytes = ordered_indices
+        .iter()
+        .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
     let chunks_total = ordered_indices.len();
     on_progress(SrLoadProgress {
         phase: "reading",
@@ -357,40 +607,61 @@ fn load_sr_with_session_from_reader_progress<R: Read + std::io::Seek, F: FnMut(S
     });
     store.reserve_samples(total_uncompressed_bytes / unit_bytes as u64);
 
-    let max_chunk_bytes = ordered_indices
-        .iter()
-        .map(|(_, sz)| *sz as usize)
-        .max()
-        .unwrap_or(0)
-        .min(16 * 1024 * 1024);
-    let mut raw = Vec::with_capacity(max_chunk_bytes);
+    // Whole 64-sample blocks, so every push except the last of a member takes the fast path.
+    let block_bytes = (LOAD_BLOCK_BYTES / (64 * unit_bytes) * (64 * unit_bytes)) as u64;
+    let mut governor = LoadMemoryGovernor::new(opts);
+    let mut raw = Vec::new();
     let mut bytes_processed = 0u64;
     let mut last_reported_pct = 2u8;
 
     for (idx, (entry_idx, _)) in ordered_indices.into_iter().enumerate() {
-        raw.clear();
-        archive.by_index(entry_idx)?.read_to_end(&mut raw)?;
-        store.push_interleaved_bytes(&raw, unit_bytes);
-        bytes_processed = bytes_processed.saturating_add(raw.len() as u64);
-        let chunks_done = idx + 1;
-        let pct = if total_uncompressed_bytes > 0 {
-            2 + (((bytes_processed.min(total_uncompressed_bytes) as u128) * 78)
-                / (total_uncompressed_bytes as u128)) as u8
-        } else {
-            2 + ((chunks_done * 78) / chunks_total.max(1)) as u8
-        };
-        if pct > last_reported_pct || chunks_done == 1 || chunks_done == chunks_total {
-            last_reported_pct = pct;
-            on_progress(SrLoadProgress {
-                phase: "decompressing",
-                chunks_done,
-                chunks_total,
-                bytes_processed,
-                total_bytes: total_uncompressed_bytes,
-                percent: pct.min(80),
-            });
+        let mut entry = archive.by_index(entry_idx)?;
+        let mut chunks_done = idx;
+        while chunks_done == idx {
+            raw.clear();
+            entry.by_ref().take(block_bytes).read_to_end(&mut raw)?;
+            if (raw.len() as u64) < block_bytes {
+                chunks_done += 1;
+            }
+            let incomplete = raw.len() % unit_bytes;
+            if incomplete != 0 {
+                if chunks_done < chunks_total {
+                    return Err(CoreError::InvalidSrArchive(format!(
+                        "logic data chunk {chunks_done} of {chunks_total} ends in the middle of a sample"
+                    )));
+                }
+                warnings.push(SrLoadWarning::IncompleteFinalSample { bytes: incomplete });
+            }
+            let samples = (raw.len() / unit_bytes) as u64;
+            governor.make_room(&mut store, samples.div_ceil(64) * 8 * num_channels as u64)?;
+            store.try_push_interleaved_bytes(&raw, unit_bytes)?;
+            bytes_processed = bytes_processed.saturating_add(raw.len() as u64);
+            let pct = if total_uncompressed_bytes > 0 {
+                2 + (((bytes_processed.min(total_uncompressed_bytes) as u128) * 78)
+                    / (total_uncompressed_bytes as u128)) as u8
+            } else {
+                2 + ((chunks_done * 78) / chunks_total.max(1)) as u8
+            };
+            let member_done = chunks_done > idx;
+            if pct > last_reported_pct
+                || (member_done && (chunks_done == 1 || chunks_done == chunks_total))
+            {
+                last_reported_pct = pct;
+                on_progress(SrLoadProgress {
+                    phase: "decompressing",
+                    chunks_done,
+                    chunks_total,
+                    bytes_processed,
+                    total_bytes: total_uncompressed_bytes,
+                    percent: pct.min(80),
+                });
+            }
         }
     }
+    governor.relieve(&mut store);
+    store.set_load_warnings(warnings);
+    store.set_trigger_sample(trigger_sample.filter(|&s| s < store.sample_count()));
+    store.set_stop_reason(stop_reason);
 
     let session_json = match archive.by_name(BUS_BADGER_SESSION_MEMBER) {
         Ok(mut f) => {

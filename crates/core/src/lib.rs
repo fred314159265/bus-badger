@@ -23,9 +23,10 @@ pub use diagnostics::{
 pub use error::{CoreError, Result};
 pub use io::{
     export_csv, export_csv_range, export_vcd, format_sr_samplerate, load_sr,
-    load_sr_bytes_with_session, load_sr_bytes_with_session_progress, load_sr_with_session,
-    load_sr_with_session_progress, parse_sr_samplerate, save_sr, save_sr_bytes_with_session,
-    save_sr_with_session, save_sr_with_session_to_writer, SrLoadProgress,
+    load_sr_bytes_with_options, load_sr_bytes_with_session, load_sr_bytes_with_session_progress,
+    load_sr_with_options, load_sr_with_session, load_sr_with_session_progress, parse_sr_samplerate,
+    save_sr, save_sr_bytes_with_session, save_sr_with_session, save_sr_with_session_to_writer,
+    SrLoadOptions, SrLoadProgress, SrLoadWarning,
 };
 pub use memory::{
     disk_available_bytes, host_memory_info, recommended_capture_budget_bytes,

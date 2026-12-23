@@ -1,6 +1,7 @@
 use crate::bitplane::{BitChunk, BitPlane, SpillPayload, BITPLANE_CHUNK_SHIFT, BITPLANE_CHUNK_WORDS};
 use crate::block_reader::BlockReader;
 use crate::error::{CoreError, Result};
+use crate::io::SrLoadWarning;
 use crate::memory::MIN_DISK_FREE_HEADROOM_BYTES;
 use crate::pyramid::{
     bit_at, scan_next_edge_raw, scan_prev_edge_raw, summarize_live_bin, ChannelPyramid,
@@ -37,6 +38,7 @@ pub struct CaptureStore {
     sample_count: u64,
     trigger_sample: Option<u64>,
     stop_reason: Option<String>,
+    load_warnings: Vec<SrLoadWarning>,
     channels: Vec<ChannelInfo>,
     cache: Arc<ChunkReadCache>,
     spool: Option<Arc<ChunkSpool>>,
@@ -58,6 +60,7 @@ impl Clone for CaptureStore {
             sample_count: self.sample_count,
             trigger_sample: self.trigger_sample,
             stop_reason: self.stop_reason.clone(),
+            load_warnings: self.load_warnings.clone(),
             channels: self.channels.clone(),
             cache: fresh_cache,
             spool: self.spool.clone(),
@@ -91,6 +94,7 @@ impl CaptureStore {
             sample_count: 0,
             trigger_sample: None,
             stop_reason: None,
+            load_warnings: Vec::new(),
             channels,
             cache,
             spool: None,
@@ -141,6 +145,16 @@ impl CaptureStore {
 
     pub fn set_stop_reason(&mut self, reason: Option<impl Into<String>>) {
         self.stop_reason = reason.map(Into::into);
+    }
+
+    /// Problems found while loading this capture from a file that did not prevent loading it
+    /// (assumed sample rate, skipped analog channels, ...). Show these to the user.
+    pub fn load_warnings(&self) -> &[SrLoadWarning] {
+        &self.load_warnings
+    }
+
+    pub(crate) fn set_load_warnings(&mut self, warnings: Vec<SrLoadWarning>) {
+        self.load_warnings = warnings;
     }
 
     pub(crate) fn planes(&self) -> &[BitPlane] {
@@ -885,6 +899,7 @@ impl CaptureStore {
             return CaptureStore::new(self.sample_rate, self.channels.clone());
         }
         let mut out = CaptureStore::new(self.sample_rate, self.channels.clone())?;
+        out.load_warnings = self.load_warnings.clone();
         let n_ch = self.channels.len();
         let mut reader = BlockReader::new(&self.planes);
         let (mut cur, mut next, mut block) = (vec![0; n_ch], vec![0; n_ch], vec![0; n_ch]);
