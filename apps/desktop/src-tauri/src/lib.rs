@@ -14,11 +14,12 @@ use bus_badger_decoders::{DecodeRequest, DecoderMeta, DecoderRegistry};
 use bus_badger_driver_api::{
     CaptureConfig, CaptureMode, CaptureProgress, DeviceInfo, DriverRegistry,
 };
-use bus_badger_script_runtime::{ScriptDecoder, ScriptDecoderKind, ScriptDiagnostic};
+use bus_badger_script_runtime::{ScriptDecoder, ScriptDiagnostic};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
@@ -27,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 use tokio::task::JoinHandle;
 
 const MAX_DESKTOP_LOG_BYTES: u64 = 2 * 1024 * 1024;
@@ -184,14 +186,129 @@ fn get_desktop_log_path() -> Option<String> {
     default_desktop_log_path().map(|p| p.to_string_lossy().to_string())
 }
 
+type SharedStore = Arc<RwLock<CaptureStore>>;
+
+/// Upper bound on decoded frames kept per session for parent-chain reuse. Results larger
+/// than this are simply re-decoded on demand instead of being pinned in memory.
+const FRAME_CACHE_MAX_FRAMES: usize = 2_000_000;
+
+/// Per-session cache of decoded frames keyed by a hash of the full decode recipe
+/// (decoder or script source, channel map, options and the parent recipe). Stacked
+/// analyzers look their parent's output up here instead of decoding it again.
+#[derive(Default)]
+struct FrameCache {
+    entries: HashMap<String, Arc<Vec<DecodedFrame>>>,
+    order: VecDeque<String>,
+    total_frames: usize,
+}
+
+impl FrameCache {
+    fn get(&self, key: &str) -> Option<Arc<Vec<DecodedFrame>>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, frames: Arc<Vec<DecodedFrame>>) {
+        if frames.len() > FRAME_CACHE_MAX_FRAMES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_frames = self.total_frames.saturating_sub(prev.len());
+            self.order.retain(|k| k != &key);
+        }
+        self.total_frames += frames.len();
+        self.entries.insert(key.clone(), frames);
+        self.order.push_back(key);
+        while self.total_frames > FRAME_CACHE_MAX_FRAMES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.total_frames = self.total_frames.saturating_sub(evicted.len());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Backend state for one capture tab.
+struct SessionSlot {
+    /// The capture the tab currently owns: decoders, save and export all read this.
+    committed: Option<SharedStore>,
+    /// Store being filled by an in-flight acquisition. Waveform queries switch to it as
+    /// soon as it holds samples; it only replaces `committed` when the capture succeeds.
+    live: Option<LiveCapture>,
+    /// Decoded-frame cache for `committed`. Replaced wholesale whenever `committed` is.
+    frames: Arc<Mutex<FrameCache>>,
+}
+
+#[derive(Clone)]
+struct LiveCapture {
+    store: SharedStore,
+    /// Sticky: set once the acquisition has produced samples. Drivers move the data out
+    /// of the shared store while they finalize, so "currently non-empty" is not enough to
+    /// keep the waveform on the new acquisition until it is committed.
+    has_data: Arc<AtomicBool>,
+}
+
+struct WatchEntry {
+    handle: JoinHandle<()>,
+    path: PathBuf,
+}
+
+/// Paths the user explicitly chose in a native dialog during this run. The text/binary
+/// file commands refuse everything else, so the webview cannot read or write arbitrary
+/// files even if it is tricked into asking.
+#[derive(Default)]
+struct PathGrants {
+    read: HashSet<PathBuf>,
+    write: HashSet<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathAccess {
+    Read,
+    Write,
+}
+
+/// Prefix of the error returned when a file command is called with a path the user did
+/// not pick. The frontend matches on it to fall back to a save dialog.
+const PATH_NOT_ALLOWED_PREFIX: &str = "PATH_NOT_ALLOWED:";
+
+/// Resolve a user-supplied path to the form grants are stored in: absolute, with the
+/// parent directory canonicalized (the file itself may not exist yet for a save).
+fn normalize_user_path(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err(format!("path '{}' must be absolute", path.display()));
+    }
+    if let Ok(full) = std::fs::canonicalize(path) {
+        return Ok(full);
+    }
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("path '{}' has no file name", path.display()))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("path '{}' has no parent directory", path.display()))?;
+    let parent = std::fs::canonicalize(parent)
+        .map_err(|e| format!("cannot resolve directory of '{}': {e}", path.display()))?;
+    Ok(parent.join(file_name))
+}
+
 pub struct DesktopState {
     telemetry: Arc<telemetry::TelemetryManager>,
     drivers: DriverRegistry,
     decoders: Arc<DecoderRegistry>,
-    sessions: RwLock<HashMap<String, Arc<RwLock<CaptureStore>>>>,
+    sessions: RwLock<HashMap<String, SessionSlot>>,
     scripts: Arc<Mutex<HashMap<String, ScriptDecoder>>>,
-    watchers: Mutex<HashMap<String, JoinHandle<()>>>,
+    /// JS file watchers keyed by `(session_id, analyzer_id)` so closing a tab can stop
+    /// exactly its own watchers.
+    watchers: Mutex<HashMap<(String, String), WatchEntry>>,
     active_captures: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    path_grants: Mutex<PathGrants>,
     hardware_lock: tokio::sync::Mutex<()>,
 }
 
@@ -203,6 +320,10 @@ impl Default for DesktopState {
 
 impl DesktopState {
     pub fn new() -> Self {
+        Self::with_drivers(bus_badger_drivers::default_registry())
+    }
+
+    fn with_drivers(drivers: DriverRegistry) -> Self {
         // Best-effort cleanup of any orphaned temporary spool files left behind by a prior crash.
         cleanup_stale_spool_files();
         let telemetry = TELEMETRY_MANAGER
@@ -210,34 +331,239 @@ impl DesktopState {
             .clone();
         Self {
             telemetry,
-            drivers: bus_badger_drivers::default_registry(),
+            drivers,
             decoders: Arc::new(bus_badger_decoders::default_registry()),
             sessions: RwLock::new(HashMap::new()),
             scripts: Arc::new(Mutex::new(HashMap::new())),
             watchers: Mutex::new(HashMap::new()),
             active_captures: Mutex::new(HashMap::new()),
+            path_grants: Mutex::new(PathGrants::default()),
             hardware_lock: tokio::sync::Mutex::new(()),
         }
     }
 
-    fn get_session(&self, session_id: &str) -> Result<Arc<RwLock<CaptureStore>>, String> {
+    /// The committed capture of a session (what decoders, save and export operate on).
+    fn get_session(&self, session_id: &str) -> Result<SharedStore, String> {
         let sessions = self
             .sessions
             .read()
             .map_err(|_| "session lock poisoned".to_string())?;
         sessions
             .get(session_id)
-            .cloned()
+            .and_then(|slot| slot.committed.clone())
             .ok_or_else(|| format!("unknown session '{session_id}'"))
     }
 
+    /// The committed capture together with its decoded-frame cache.
+    fn get_session_with_cache(
+        &self,
+        session_id: &str,
+    ) -> Result<(SharedStore, Arc<Mutex<FrameCache>>), String> {
+        let sessions = self
+            .sessions
+            .read()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        let slot = sessions
+            .get(session_id)
+            .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+        let store = slot
+            .committed
+            .clone()
+            .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+        Ok((store, Arc::clone(&slot.frames)))
+    }
+
+    /// The store the waveform should display: the in-flight acquisition once it has
+    /// samples, otherwise the committed capture.
+    fn get_view_session(&self, session_id: &str) -> Result<SharedStore, String> {
+        let (committed, live) = {
+            let sessions = self
+                .sessions
+                .read()
+                .map_err(|_| "session lock poisoned".to_string())?;
+            let slot = sessions
+                .get(session_id)
+                .ok_or_else(|| format!("unknown session '{session_id}'"))?;
+            (slot.committed.clone(), slot.live.clone())
+        };
+        if let Some(live) = live {
+            if !live.has_data.load(Ordering::Relaxed) {
+                let has_samples = live
+                    .store
+                    .read()
+                    .map(|s| s.sample_count() > 0)
+                    .unwrap_or(false);
+                if has_samples {
+                    live.has_data.store(true, Ordering::Relaxed);
+                }
+            }
+            if live.has_data.load(Ordering::Relaxed) || committed.is_none() {
+                return Ok(live.store);
+            }
+        }
+        committed.ok_or_else(|| format!("unknown session '{session_id}'"))
+    }
+
+    /// Install `store` as the session's capture, discarding any previous capture, any
+    /// in-flight acquisition and all cached decoder output.
     fn insert_session(&self, session_id: String, store: CaptureStore) -> Result<(), String> {
         let mut sessions = self
             .sessions
             .write()
             .map_err(|_| "session lock poisoned".to_string())?;
-        sessions.insert(session_id, Arc::new(RwLock::new(store)));
+        sessions.insert(
+            session_id,
+            SessionSlot {
+                committed: Some(Arc::new(RwLock::new(store))),
+                live: None,
+                frames: Arc::new(Mutex::new(FrameCache::default())),
+            },
+        );
         Ok(())
+    }
+
+    /// Publish `live` as the session's in-flight acquisition without touching the
+    /// capture the tab already holds.
+    fn begin_live_capture(
+        &self,
+        session_id: &str,
+        live: SharedStore,
+    ) -> Result<Arc<AtomicBool>, String> {
+        let has_data = Arc::new(AtomicBool::new(false));
+        let live = LiveCapture {
+            store: live,
+            has_data: Arc::clone(&has_data),
+        };
+        let mut sessions = self
+            .sessions
+            .write()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        match sessions.get_mut(session_id) {
+            Some(slot) => slot.live = Some(live),
+            None => {
+                sessions.insert(
+                    session_id.to_string(),
+                    SessionSlot {
+                        committed: None,
+                        live: Some(live),
+                        frames: Arc::new(Mutex::new(FrameCache::default())),
+                    },
+                );
+            }
+        }
+        Ok(has_data)
+    }
+
+    /// End the acquisition that published `live`. With `Some(store)` the new capture
+    /// replaces the committed one; with `None` the previous capture simply stays in
+    /// place. Returns `false` (and changes nothing) when the session was closed or a
+    /// newer acquisition took over in the meantime.
+    fn finish_live_capture(
+        &self,
+        session_id: &str,
+        live: &SharedStore,
+        result: Option<CaptureStore>,
+    ) -> Result<bool, String> {
+        let mut sessions = self
+            .sessions
+            .write()
+            .map_err(|_| "session lock poisoned".to_string())?;
+        let Some(slot) = sessions.get_mut(session_id) else {
+            return Ok(false);
+        };
+        let owns_slot = slot
+            .live
+            .as_ref()
+            .map(|current| Arc::ptr_eq(&current.store, live))
+            .unwrap_or(false);
+        if !owns_slot {
+            return Ok(false);
+        }
+        slot.live = None;
+        match result {
+            Some(store) => {
+                slot.committed = Some(Arc::new(RwLock::new(store)));
+                slot.frames = Arc::new(Mutex::new(FrameCache::default()));
+            }
+            None => {
+                if slot.committed.is_none() {
+                    sessions.remove(session_id);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Release everything a closed tab held: its capture stores (and their disk spool),
+    /// cached frames, any in-flight capture's cancel token, and its JS file watchers.
+    /// Returns whether the session existed.
+    pub fn close_session(&self, session_id: &str) -> bool {
+        if let Ok(mut map) = self.active_captures.lock() {
+            if let Some(flag) = map.remove(session_id) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Ok(mut watchers) = self.watchers.lock() {
+            watchers.retain(|(sid, _), entry| {
+                if sid == session_id {
+                    entry.handle.abort();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.sessions
+            .write()
+            .map(|mut sessions| sessions.remove(session_id).is_some())
+            .unwrap_or(false)
+    }
+
+    fn grant_path(&self, path: &Path, read: bool, write: bool) {
+        let Ok(normalized) = normalize_user_path(path) else {
+            return;
+        };
+        if let Ok(mut grants) = self.path_grants.lock() {
+            if read {
+                grants.read.insert(normalized.clone());
+            }
+            if write {
+                grants.write.insert(normalized);
+            }
+        }
+    }
+
+    /// Resolve `path` and confirm the user granted `access` to it through a dialog
+    /// (reads are also allowed for files currently registered with the JS watcher).
+    fn check_path(&self, path: &str, access: PathAccess) -> Result<PathBuf, String> {
+        let denied = || {
+            format!(
+                "{PATH_NOT_ALLOWED_PREFIX} '{path}' was not chosen in a file dialog during this session"
+            )
+        };
+        let normalized = normalize_user_path(Path::new(path)).map_err(|_| denied())?;
+        let granted = self
+            .path_grants
+            .lock()
+            .map(|grants| match access {
+                PathAccess::Read => grants.read.contains(&normalized),
+                PathAccess::Write => grants.write.contains(&normalized),
+            })
+            .unwrap_or(false);
+        if granted {
+            return Ok(normalized);
+        }
+        if access == PathAccess::Read {
+            let watched = self
+                .watchers
+                .lock()
+                .map(|watchers| watchers.values().any(|entry| entry.path == normalized))
+                .unwrap_or(false);
+            if watched {
+                return Ok(normalized);
+            }
+        }
+        Err(denied())
     }
 }
 
@@ -314,32 +640,80 @@ pub struct RunCaptureRequest {
     pub trigger: Option<TriggerSpec>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Decoded frames shared between the per-session cache and an IPC response without
+/// copying the vector.
+#[derive(Debug, Clone)]
+pub struct SharedFrames(Arc<Vec<DecodedFrame>>);
+
+impl Serialize for SharedFrames {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_slice().serialize(serializer)
+    }
+}
+
+impl std::ops::Deref for SharedFrames {
+    type Target = [DecodedFrame];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_slice()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct NativeDecodeResponse {
-    pub frames: Vec<DecodedFrame>,
+    pub frames: SharedFrames,
     pub elapsed_ms: f64,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamKind {
+    Native,
+    Script,
+}
+
+/// One analyzer in the parent chain the UI configured for a stacked script: either a
+/// native decoder or another script (raw JS protocol decoder or HLA) with its own parent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScriptDecodeRequest {
-    pub session_id: String,
-    pub source: String,
+pub struct UpstreamNode {
+    pub analyzer_id: String,
+    pub kind: UpstreamKind,
+    #[serde(default)]
+    pub decoder_id: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
     #[serde(default)]
     pub channels: BTreeMap<String, usize>,
     #[serde(default)]
     pub options: BTreeMap<String, Value>,
     #[serde(default)]
-    pub input_channels: BTreeMap<String, usize>,
-    #[serde(default)]
-    pub input_options: BTreeMap<String, Value>,
+    pub parent: Option<Box<UpstreamNode>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptDecodeRequest {
+    pub session_id: String,
+    /// UI id of the analyzer being run (used for stacking-cycle detection).
+    #[serde(default)]
+    pub analyzer_id: String,
+    pub source: String,
+    #[serde(default)]
+    pub channels: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub options: BTreeMap<String, Value>,
+    /// The parent analyzer chosen in the UI, with its own ancestors. `None` runs the
+    /// script with no upstream frames.
+    #[serde(default)]
+    pub parent: Option<UpstreamNode>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ScriptDecodeResponse {
     pub ok: bool,
-    pub frames: Vec<DecodedFrame>,
+    pub frames: SharedFrames,
     pub logs: Vec<String>,
-    pub upstream_frames: Vec<DecodedFrame>,
+    /// Number of frames the parent chain supplied as `ctx.frames`.
+    pub upstream_frame_count: usize,
     pub elapsed_ms: f64,
     pub diagnostic: Option<ScriptDiagnostic>,
 }
@@ -435,11 +809,43 @@ fn stop_capture(state: State<'_, DesktopState>, session_id: String) -> bool {
     }
 }
 
+type CaptureProgressSink = Arc<dyn Fn(CaptureProgressEvent) + Send + Sync>;
+
+/// Close a tab's backend session: cancels any in-flight capture, stops the tab's JS file
+/// watchers and frees its capture stores and cached decoder output.
+#[tauri::command]
+fn close_session(state: State<'_, DesktopState>, session_id: String) -> bool {
+    let existed = state.close_session(&session_id);
+    append_desktop_log(
+        "INFO",
+        "backend:close_session",
+        &format!("session={session_id} existed={existed}"),
+    );
+    existed
+}
+
 #[tauri::command]
 async fn run_capture(
     app: AppHandle,
     state: State<'_, DesktopState>,
     request: RunCaptureRequest,
+) -> Result<CaptureSessionInfo, String> {
+    let sink: CaptureProgressSink = Arc::new(move |event: CaptureProgressEvent| {
+        let _ = app.emit("capture-progress", event);
+    });
+    run_capture_core(&state, request, sink).await
+}
+
+/// Acquire a capture for `request.session_id`.
+///
+/// The acquisition fills a fresh store that is published only as the session's *live*
+/// view. The capture the tab already holds stays committed until the new one finishes,
+/// so a failed or cancelled acquisition leaves the previous capture (and everything the
+/// frontend derived from it) fully intact.
+async fn run_capture_core(
+    state: &DesktopState,
+    request: RunCaptureRequest,
+    emit_progress: CaptureProgressSink,
 ) -> Result<CaptureSessionInfo, String> {
     append_desktop_log(
         "INFO",
@@ -537,13 +943,10 @@ async fn run_capture(
     }
 
     let session_id = request.session_id.clone();
-    let cancel = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = state.active_captures.lock() {
-        map.insert(session_id.clone(), cancel.clone());
-    }
 
-    // Create and publish a shared live CaptureStore immediately so the desktop viewport
-    // can query and display incoming waveforms in real time during USB streaming.
+    // Publish a shared live CaptureStore so the desktop viewport can display incoming
+    // waveforms in real time during USB streaming. It is only the session's *live* view:
+    // the previously committed capture is untouched until this acquisition succeeds.
     let initial_ch_count = if cfg.enabled_channels.is_empty() {
         dev.info().capabilities.max_channels.max(1)
     } else {
@@ -553,44 +956,94 @@ async fn run_capture(
         CaptureStore::with_default_channels(cfg.sample_rate, initial_ch_count)
             .map_err(|e| e.to_string())?,
     ));
-    if let Ok(mut sessions) = state.sessions.write() {
-        sessions.insert(session_id.clone(), live_store.clone());
-    }
+    let live_has_data = state.begin_live_capture(&session_id, Arc::clone(&live_store))?;
 
-    let app_for_cb = app.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = state.active_captures.lock() {
+        map.insert(session_id.clone(), cancel.clone());
+    }
+    let release_cancel_token = |state: &DesktopState| {
+        if let Ok(mut map) = state.active_captures.lock() {
+            let ours = map
+                .get(&session_id)
+                .map(|flag| Arc::ptr_eq(flag, &cancel))
+                .unwrap_or(false);
+            if ours {
+                map.remove(&session_id);
+            }
+        }
+    };
+
+    let sink_for_cb = Arc::clone(&emit_progress);
     let sid_for_cb = session_id.clone();
     let progress_cb = Arc::new(move |p: CaptureProgress| {
-        let _ = app_for_cb.emit(
-            "capture-progress",
-            CaptureProgressEvent {
-                session_id: sid_for_cb.clone(),
-                phase: p.phase,
-                sample_rate: p.sample_rate,
-                samples_captured: p.samples_captured,
-                target_samples: p.target_samples,
-                percent: p.percent,
-                continuous: p.continuous,
-                memory_bytes: p.memory_bytes,
-                memory_limit_bytes: p.memory_limit_bytes,
-                disk_bytes: p.disk_bytes,
-                compression_ratio: p.compression_ratio,
-            },
-        );
+        if p.samples_captured > 0 {
+            // From here on the waveform follows the new acquisition.
+            live_has_data.store(true, Ordering::Relaxed);
+        }
+        sink_for_cb(CaptureProgressEvent {
+            session_id: sid_for_cb.clone(),
+            phase: p.phase,
+            sample_rate: p.sample_rate,
+            samples_captured: p.samples_captured,
+            target_samples: p.target_samples,
+            percent: p.percent,
+            continuous: p.continuous,
+            memory_bytes: p.memory_bytes,
+            memory_limit_bytes: p.memory_limit_bytes,
+            disk_bytes: p.disk_bytes,
+            compression_ratio: p.compression_ratio,
+        });
     });
 
     let capture_res = dev
-        .capture_streaming(&cfg, Some(live_store), cancel, Some(progress_cb))
+        .capture_streaming(
+            &cfg,
+            Some(Arc::clone(&live_store)),
+            cancel.clone(),
+            Some(progress_cb),
+        )
         .await;
 
-    if let Ok(mut map) = state.active_captures.lock() {
-        map.remove(&session_id);
-    }
+    release_cancel_token(state);
 
-    let store = capture_res.map_err(|e| {
-        let msg = e.to_string();
-        if msg.contains("Capture cancelled by user") {
-            append_desktop_log("INFO", "backend:run_capture", &msg);
-        } else {
+    let store = match capture_res {
+        Ok(store) => store,
+        Err(e) => {
+            // Drop the partial acquisition; the previous capture is still committed.
+            let _ = state.finish_live_capture(&session_id, &live_store, None);
+            let msg = e.to_string();
+            if msg.contains("Capture cancelled by user") {
+                append_desktop_log("INFO", "backend:run_capture", &msg);
+            } else {
+                append_desktop_log("ERROR", "backend:run_capture", &msg);
+                state.telemetry.enqueue_error(
+                    "backend",
+                    "backend:run_capture",
+                    "error",
+                    &msg,
+                    None,
+                    Some(driver_id),
+                );
+            }
+            return Err(msg);
+        }
+    };
+    drop(dev);
+    drop(_hw_guard);
+    let sid_for_summary = session_id.clone();
+    let finalized = tokio::task::spawn_blocking(move || {
+        let mut store = store;
+        store.build_pyramids();
+        let info = summarize_capture(sid_for_summary, &store, None);
+        (store, info)
+    })
+    .await;
+    let (store, info) = match finalized {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = state.finish_live_capture(&session_id, &live_store, None);
+            let msg = format!("capture worker failed: {e}");
             append_desktop_log("ERROR", "backend:run_capture", &msg);
             state.telemetry.enqueue_error(
                 "backend",
@@ -600,34 +1053,11 @@ async fn run_capture(
                 None,
                 Some(driver_id),
             );
+            return Err(msg);
         }
-        msg
-    })?;
-    drop(dev);
-    drop(_hw_guard);
-    let sid_for_summary = session_id.clone();
-    let (store, info) = tokio::task::spawn_blocking(move || {
-        let mut store = store;
-        store.build_pyramids();
-        let info = summarize_capture(sid_for_summary, &store, None);
-        (store, info)
-    })
-    .await
-    .map_err(|e| {
-        let msg = format!("capture worker failed: {e}");
-        append_desktop_log("ERROR", "backend:run_capture", &msg);
-        state.telemetry.enqueue_error(
-            "backend",
-            "backend:run_capture",
-            "error",
-            &msg,
-            None,
-            Some(driver_id),
-        );
-        msg
-    })?;
-    state
-        .insert_session(session_id.clone(), store)
+    };
+    let committed = state
+        .finish_live_capture(&session_id, &live_store, Some(store))
         .inspect_err(|msg| {
             append_desktop_log("ERROR", "backend:run_capture", msg);
             state.telemetry.enqueue_error(
@@ -639,22 +1069,25 @@ async fn run_capture(
                 Some(driver_id),
             );
         })?;
-    let _ = app.emit(
-        "capture-progress",
-        CaptureProgressEvent {
-            session_id,
-            phase: "done".into(),
-            sample_rate: info.sample_rate,
-            samples_captured: info.sample_count,
-            target_samples: info.sample_count,
-            percent: 100,
-            continuous: request.continuous,
-            memory_bytes: info.memory_bytes,
-            memory_limit_bytes: 0,
-            disk_bytes: info.disk_bytes,
-            compression_ratio: info.compression_ratio,
-        },
-    );
+    if !committed {
+        // The tab was closed (or a newer acquisition took over) while this one ran.
+        let msg = format!("capture for session '{session_id}' was discarded: session closed");
+        append_desktop_log("INFO", "backend:run_capture", &msg);
+        return Err(msg);
+    }
+    emit_progress(CaptureProgressEvent {
+        session_id,
+        phase: "done".into(),
+        sample_rate: info.sample_rate,
+        samples_captured: info.sample_count,
+        target_samples: info.sample_count,
+        percent: 100,
+        continuous: request.continuous,
+        memory_bytes: info.memory_bytes,
+        memory_limit_bytes: 0,
+        disk_bytes: info.disk_bytes,
+        compression_ratio: info.compression_ratio,
+    });
     Ok(info)
 }
 
@@ -780,22 +1213,41 @@ async fn load_sr_bytes(
     Ok(info)
 }
 
+/// Rename a channel in the session's committed capture.
+///
+/// Runs on a blocking worker: taking the store's write lock can wait behind a long decode
+/// or save holding the read lock, and that wait must never happen on the main thread.
 #[tauri::command]
-fn rename_channel(
+async fn rename_channel(
     state: State<'_, DesktopState>,
     session_id: String,
     channel: usize,
     name: String,
 ) -> Result<(), String> {
-    if let Ok(session) = state.get_session(&session_id) {
+    rename_channel_core(&state, session_id, channel, name).await
+}
+
+async fn rename_channel_core(
+    state: &DesktopState,
+    session_id: String,
+    channel: usize,
+    name: String,
+) -> Result<(), String> {
+    // A tab that has not captured anything yet has no backend session; the name then
+    // lives only in the frontend until the first capture.
+    let Ok(session) = state.get_session(&session_id) else {
+        return Ok(());
+    };
+    tokio::task::spawn_blocking(move || {
         let mut store = session
             .write()
             .map_err(|_| "session lock poisoned".to_string())?;
         store
             .set_channel_name(channel, name)
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("rename_channel worker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -851,7 +1303,7 @@ async fn query_waveform_bins(
     end_sample: u64,
     num_bins: usize,
 ) -> Result<Vec<u8>, String> {
-    let session = state.get_session(&session_id)?;
+    let session = state.get_view_session(&session_id)?;
     tokio::task::spawn_blocking(move || {
         let store = session
             .read()
@@ -896,7 +1348,7 @@ async fn query_waveform_bins_batch(
     end_sample: u64,
     num_bins: usize,
 ) -> Result<tauri::ipc::Response, String> {
-    let session = state.get_session(&session_id)?;
+    let session = state.get_view_session(&session_id)?;
     let payload = tokio::task::spawn_blocking(move || {
         let store = session
             .read()
@@ -917,7 +1369,7 @@ async fn query_edges(
     end_sample: u64,
     max_edges: Option<usize>,
 ) -> Result<Vec<Edge>, String> {
-    let session = state.get_session(&session_id)?;
+    let session = state.get_view_session(&session_id)?;
     tokio::task::spawn_blocking(move || {
         let store = session
             .read()
@@ -987,7 +1439,7 @@ async fn find_nearest_edge(
     sample: u64,
     tolerance: u64,
 ) -> Result<Option<NearestEdgeResult>, String> {
-    let session = state.get_session(&session_id)?;
+    let session = state.get_view_session(&session_id)?;
     tokio::task::spawn_blocking(move || {
         let store = session
             .read()
@@ -1007,7 +1459,7 @@ async fn inspect_pulse_at(
     channel: usize,
     sample: u64,
 ) -> Result<Option<PulseMeasurement>, String> {
-    let session = state.get_session(&session_id)?;
+    let session = state.get_view_session(&session_id)?;
     tokio::task::spawn_blocking(move || {
         let store = session
             .read()
@@ -1036,7 +1488,7 @@ async fn query_channel_activity(
     {
         return Ok(Vec::new());
     }
-    let session = state.get_session(&session_id)?;
+    let session = state.get_view_session(&session_id)?;
     tokio::task::spawn_blocking(move || {
         let store = session
             .read()
@@ -1057,7 +1509,7 @@ async fn find_glitches(
     mode: GlitchMode,
     max_results: usize,
 ) -> Result<Vec<GlitchPulse>, String> {
-    let session = state.get_session(&session_id)?;
+    let session = state.get_view_session(&session_id)?;
     tokio::task::spawn_blocking(move || {
         let store = session
             .read()
@@ -1076,7 +1528,7 @@ async fn channel_stats(
     session_id: String,
     channel: usize,
 ) -> Result<ChannelStats, String> {
-    let session = state.get_session(&session_id)?;
+    let session = state.get_view_session(&session_id)?;
     tokio::task::spawn_blocking(move || {
         let store = session
             .read()
@@ -1087,6 +1539,185 @@ async fn channel_stats(
     .map_err(|e| format!("channel_stats worker failed: {e}"))?
 }
 
+/// Deepest analyzer stack the backend will execute (script on script on ... on native).
+const MAX_CHAIN_DEPTH: usize = 16;
+
+/// Stable identity of one decode recipe on a given capture: same recipe, same frames.
+fn recipe_key(
+    kind: &str,
+    ident: &str,
+    channels: &BTreeMap<String, usize>,
+    options: &BTreeMap<String, Value>,
+    parent_key: Option<&str>,
+) -> String {
+    let payload = serde_json::json!({
+        "kind": kind,
+        "ident": ident,
+        "channels": channels,
+        "options": options,
+        "parent": parent_key,
+    });
+    let digest = Sha256::digest(payload.to_string().as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn upstream_key(node: &UpstreamNode) -> String {
+    match node.kind {
+        UpstreamKind::Native => recipe_key(
+            "native",
+            node.decoder_id.as_deref().unwrap_or(""),
+            &node.channels,
+            &node.options,
+            None,
+        ),
+        UpstreamKind::Script => {
+            let parent_key = node.parent.as_deref().map(upstream_key);
+            recipe_key(
+                "script",
+                node.source.as_deref().unwrap_or(""),
+                &node.channels,
+                &node.options,
+                parent_key.as_deref(),
+            )
+        }
+    }
+}
+
+/// Reject parent chains that loop back on themselves or are implausibly deep before any
+/// decoding starts. `self_id` is the analyzer at the bottom of the stack.
+fn validate_chain(self_id: &str, parent: &UpstreamNode) -> Result<(), String> {
+    let mut seen: Vec<&str> = Vec::new();
+    if !self_id.is_empty() {
+        seen.push(self_id);
+    }
+    let mut cursor = Some(parent);
+    while let Some(node) = cursor {
+        if seen.contains(&node.analyzer_id.as_str()) {
+            return Err(format!(
+                "decoder stacking cycle detected involving '{}'",
+                node.analyzer_id
+            ));
+        }
+        if seen.len() >= MAX_CHAIN_DEPTH {
+            return Err(format!(
+                "decoder stack is deeper than {MAX_CHAIN_DEPTH} levels"
+            ));
+        }
+        seen.push(node.analyzer_id.as_str());
+        cursor = node.parent.as_deref();
+    }
+    Ok(())
+}
+
+fn cache_get(cache: &Mutex<FrameCache>, key: &str) -> Option<Arc<Vec<DecodedFrame>>> {
+    cache.lock().ok().and_then(|guard| guard.get(key))
+}
+
+fn cache_put(cache: &Mutex<FrameCache>, key: String, frames: &Arc<Vec<DecodedFrame>>) {
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, Arc::clone(frames));
+    }
+}
+
+/// Produce the frames of one analyzer in a parent chain, reusing cached output and only
+/// decoding ancestors that are not already cached. The chain must already be validated.
+fn resolve_upstream(
+    store: &CaptureStore,
+    decoders: &DecoderRegistry,
+    cache: &Mutex<FrameCache>,
+    node: &UpstreamNode,
+) -> Result<Arc<Vec<DecodedFrame>>, String> {
+    let key = upstream_key(node);
+    if let Some(hit) = cache_get(cache, &key) {
+        return Ok(hit);
+    }
+    let frames = match node.kind {
+        UpstreamKind::Native => {
+            let decoder_id = node.decoder_id.as_deref().ok_or_else(|| {
+                format!(
+                    "upstream analyzer '{}' has no native decoder id",
+                    node.analyzer_id
+                )
+            })?;
+            let dec = decoders
+                .get(decoder_id)
+                .ok_or_else(|| format!("unknown upstream decoder '{decoder_id}'"))?;
+            let req = DecodeRequest {
+                channels: node.channels.clone(),
+                options: node.options.clone(),
+                start_sample: None,
+                end_sample: None,
+            };
+            dec.decode(store, &req)
+                .map_err(|e| format!("upstream decoder '{decoder_id}' failed: {e}"))?
+        }
+        UpstreamKind::Script => {
+            let source = node.source.as_deref().ok_or_else(|| {
+                format!("upstream analyzer '{}' has no script source", node.analyzer_id)
+            })?;
+            let upstream = match node.parent.as_deref() {
+                Some(parent) => Some(resolve_upstream(store, decoders, cache, parent)?),
+                None => None,
+            };
+            let script = ScriptDecoder::compile(source).map_err(|e| {
+                format!(
+                    "upstream script '{}' failed to compile: {}",
+                    node.analyzer_id,
+                    e.diagnostic().message
+                )
+            })?;
+            let input: &[DecodedFrame] = upstream.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+            script
+                .run(store, &node.channels, &node.options, input)
+                .map_err(|e| {
+                    format!(
+                        "upstream script '{}' failed: {}",
+                        node.analyzer_id,
+                        e.diagnostic().message
+                    )
+                })?
+                .frames
+        }
+    };
+    let frames = Arc::new(frames);
+    cache_put(cache, key, &frames);
+    Ok(frames)
+}
+
+fn run_native_decoder_core(
+    store: &CaptureStore,
+    decoders: &DecoderRegistry,
+    cache: &Mutex<FrameCache>,
+    decoder_id: &str,
+    channels: BTreeMap<String, usize>,
+    options: BTreeMap<String, Value>,
+) -> Result<NativeDecodeResponse, String> {
+    let t0 = Instant::now();
+    let key = recipe_key("native", decoder_id, &channels, &options, None);
+    let frames = match cache_get(cache, &key) {
+        Some(hit) => hit,
+        None => {
+            let dec = decoders
+                .get(decoder_id)
+                .ok_or_else(|| format!("unknown decoder '{decoder_id}'"))?;
+            let req = DecodeRequest {
+                channels,
+                options,
+                start_sample: None,
+                end_sample: None,
+            };
+            let frames = Arc::new(dec.decode(store, &req).map_err(|e| e.to_string())?);
+            // Stacked analyzers that name this decoder as their parent reuse these frames.
+            cache_put(cache, key, &frames);
+            frames
+        }
+    };
+    Ok(NativeDecodeResponse {
+        frames: SharedFrames(frames),
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
 #[tauri::command]
 async fn run_native_decoder(
     state: State<'_, DesktopState>,
@@ -1095,27 +1726,16 @@ async fn run_native_decoder(
     channels: BTreeMap<String, usize>,
     options: BTreeMap<String, Value>,
 ) -> Result<NativeDecodeResponse, String> {
-    let session = log_err("backend:run_native_decoder", state.get_session(&session_id))?;
+    let (session, cache) = log_err(
+        "backend:run_native_decoder",
+        state.get_session_with_cache(&session_id),
+    )?;
     let decoders = Arc::clone(&state.decoders);
     let res = tokio::task::spawn_blocking(move || {
         let store = session
             .read()
             .map_err(|_| "session lock poisoned".to_string())?;
-        let dec = decoders
-            .get(&decoder_id)
-            .ok_or_else(|| format!("unknown decoder '{decoder_id}'"))?;
-        let t0 = Instant::now();
-        let req = DecodeRequest {
-            channels,
-            options,
-            start_sample: None,
-            end_sample: None,
-        };
-        let frames = dec.decode(&store, &req).map_err(|e| e.to_string())?;
-        Ok(NativeDecodeResponse {
-            frames,
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        })
+        run_native_decoder_core(&store, &decoders, &cache, &decoder_id, channels, options)
     })
     .await
     .map_err(|e| format!("run_native_decoder worker failed: {e}"))
@@ -1123,72 +1743,114 @@ async fn run_native_decoder(
     log_err("backend:run_native_decoder", res)
 }
 
+/// Run a script decoder or HLA on top of the exact parent chain the UI configured.
+///
+/// The parent may be a native decoder, a raw JS protocol decoder or another HLA; each
+/// ancestor's frames come from the session cache when that recipe was already decoded
+/// (which is the normal case, because the UI decodes parents before their children).
+/// Returns the response plus the compiled script on success.
+fn run_script_decoder_core(
+    store: &CaptureStore,
+    decoders: &DecoderRegistry,
+    cache: &Mutex<FrameCache>,
+    request: &ScriptDecodeRequest,
+) -> (ScriptDecodeResponse, Option<ScriptDecoder>) {
+    let t0 = Instant::now();
+    let failure = |diagnostic: ScriptDiagnostic, upstream_frame_count: usize| ScriptDecodeResponse {
+        ok: false,
+        frames: SharedFrames(Arc::new(Vec::new())),
+        logs: Vec::new(),
+        upstream_frame_count,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        diagnostic: Some(diagnostic),
+    };
+
+    let script = match ScriptDecoder::compile(&request.source) {
+        Ok(s) => s,
+        Err(err) => return (failure(err.diagnostic(), 0), None),
+    };
+
+    let upstream = match request.parent.as_ref() {
+        Some(parent) => {
+            if let Err(message) = validate_chain(&request.analyzer_id, parent) {
+                let diagnostic = ScriptDiagnostic {
+                    kind: "stacking".into(),
+                    message,
+                    line: None,
+                    column: None,
+                };
+                return (failure(diagnostic, 0), None);
+            }
+            match resolve_upstream(store, decoders, cache, parent) {
+                Ok(frames) => Some(frames),
+                Err(message) => {
+                    let diagnostic = ScriptDiagnostic {
+                        kind: "upstream".into(),
+                        message,
+                        line: None,
+                        column: None,
+                    };
+                    return (failure(diagnostic, 0), None);
+                }
+            }
+        }
+        None => None,
+    };
+    let input: &[DecodedFrame] = upstream.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+    let upstream_frame_count = input.len();
+
+    match script.run(store, &request.channels, &request.options, input) {
+        Ok(out) => {
+            let frames = Arc::new(out.frames);
+            // Cache under this analyzer's own recipe so an HLA stacked on it reuses the output.
+            let parent_key = request.parent.as_ref().map(upstream_key);
+            let key = recipe_key(
+                "script",
+                &request.source,
+                &request.channels,
+                &request.options,
+                parent_key.as_deref(),
+            );
+            cache_put(cache, key, &frames);
+            (
+                ScriptDecodeResponse {
+                    ok: true,
+                    frames: SharedFrames(frames),
+                    logs: out.logs,
+                    upstream_frame_count,
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    diagnostic: None,
+                },
+                Some(script),
+            )
+        }
+        Err(err) => {
+            let mut response = failure(err.diagnostic(), upstream_frame_count);
+            response.logs = err.logs().to_vec();
+            (response, None)
+        }
+    }
+}
+
 #[tauri::command]
 async fn run_script_decoder(
     state: State<'_, DesktopState>,
     request: ScriptDecodeRequest,
 ) -> Result<ScriptDecodeResponse, String> {
-    let session = state.get_session(&request.session_id)?;
+    let (session, cache) = state.get_session_with_cache(&request.session_id)?;
     let decoders = Arc::clone(&state.decoders);
     let scripts = Arc::clone(&state.scripts);
     tokio::task::spawn_blocking(move || {
         let store = session
             .read()
             .map_err(|_| "session lock poisoned".to_string())?;
-
-        let t0 = Instant::now();
-        let script = match ScriptDecoder::compile(&request.source) {
-            Ok(s) => s,
-            Err(err) => {
-                return Ok(ScriptDecodeResponse {
-                    ok: false,
-                    frames: Vec::new(),
-                    logs: Vec::new(),
-                    upstream_frames: Vec::new(),
-                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    diagnostic: Some(err.diagnostic()),
-                });
-            }
-        };
-
-        let mut upstream_frames = Vec::new();
-        if script.meta.kind == ScriptDecoderKind::Hla {
-            if let Some(ref input_id) = script.meta.input_decoder {
-                if let Some(native) = decoders.get(input_id) {
-                    let req = DecodeRequest {
-                        channels: request.input_channels.clone(),
-                        options: request.input_options.clone(),
-                        start_sample: None,
-                        end_sample: None,
-                    };
-                    upstream_frames = native.decode(&store, &req).map_err(|e| e.to_string())?;
-                }
+        let (response, compiled) = run_script_decoder_core(&store, &decoders, &cache, &request);
+        if let Some(script) = compiled {
+            if let Ok(mut guard) = scripts.lock() {
+                guard.insert(script.meta.id.clone(), script);
             }
         }
-
-        match script.run(&store, &request.channels, &request.options, &upstream_frames) {
-            Ok(out) => {
-                if let Ok(mut guard) = scripts.lock() {
-                    guard.insert(script.meta.id.clone(), script);
-                }
-                Ok(ScriptDecodeResponse {
-                    ok: true,
-                    frames: out.frames,
-                    logs: out.logs,
-                    upstream_frames,
-                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    diagnostic: None,
-                })
-            }
-            Err(err) => Ok(ScriptDecodeResponse {
-                ok: false,
-                frames: Vec::new(),
-                logs: Vec::new(),
-                upstream_frames,
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                diagnostic: Some(err.diagnostic()),
-            }),
-        }
+        Ok(response)
     })
     .await
     .map_err(|e| format!("run_script_decoder worker failed: {e}"))?
@@ -1196,6 +1858,7 @@ async fn run_script_decoder(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsFileChangedEvent {
+    pub session_id: String,
     pub analyzer_id: String,
     pub path: String,
     pub source: String,
@@ -1250,63 +1913,233 @@ where
     })
 }
 
-#[tauri::command]
-fn read_text_file(path: String) -> Result<String, String> {
-    std::fs::read_to_string(&path).map_err(|e| format!("failed to read '{path}': {e}"))
+/// File kinds the native open dialog can be asked for.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenFileKind {
+    Sr,
+    Js,
+    Firmware,
 }
 
+/// File kinds the native save dialog can be asked for.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveFileKind {
+    Sr,
+    Vcd,
+    Csv,
+    Js,
+    Json,
+    Png,
+    Zip,
+}
+
+impl SaveFileKind {
+    fn dialog_spec(self) -> (&'static str, &'static str, &'static [&'static str]) {
+        match self {
+            SaveFileKind::Sr => ("Save SR File", "Sigrok Capture Archive", &["sr"]),
+            SaveFileKind::Vcd => ("Save VCD File", "Value Change Dump", &["vcd"]),
+            SaveFileKind::Csv => ("Save CSV File", "Comma-Separated Values", &["csv"]),
+            SaveFileKind::Js => ("Save JS File", "JavaScript Decoder", &["js", "mjs"]),
+            SaveFileKind::Json => ("Save JSON File", "JSON Document", &["json"]),
+            SaveFileKind::Png => ("Save PNG Image", "PNG Image", &["png"]),
+            SaveFileKind::Zip => ("Save Diagnostics Bundle (.zip)", "ZIP Archive", &["zip"]),
+        }
+    }
+}
+
+/// Show the native open dialog and remember the chosen file as readable. JavaScript
+/// decoders are also writable, because JS Studio saves edits back to the opened file.
 #[tauri::command]
-fn write_text_file(path: String, contents: String) -> Result<(), String> {
-    std::fs::write(&path, contents).map_err(|e| format!("failed to write '{path}': {e}"))
+async fn pick_open_path(
+    window: tauri::Window,
+    state: State<'_, DesktopState>,
+    kind: OpenFileKind,
+) -> Result<Option<String>, String> {
+    let (title, filter_name, extensions): (&str, &str, &[&str]) = match kind {
+        OpenFileKind::Sr => ("Open Sigrok Capture (.sr)", "Sigrok Capture", &["sr"]),
+        OpenFileKind::Js => (
+            "Open & Watch JavaScript Decoder",
+            "JavaScript Decoder",
+            &["js", "mjs"],
+        ),
+        OpenFileKind::Firmware => (
+            "Select FX2LAFW Firmware File (.fw, .ihx, .hex, .tar.gz)",
+            "FX2 Firmware or Archive",
+            &["fw", "ihx", "hex", "gz", "tgz"],
+        ),
+    };
+    let mut builder = window
+        .dialog()
+        .file()
+        .set_title(title)
+        .add_filter(filter_name, extensions);
+    #[cfg(desktop)]
+    {
+        builder = builder.set_parent(&window);
+    }
+    let Some(picked) = builder.blocking_pick_file() else {
+        return Ok(None);
+    };
+    let path = picked
+        .into_path()
+        .map_err(|e| format!("unsupported file location: {e}"))?;
+    state.grant_path(&path, true, kind == OpenFileKind::Js);
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+/// Show the native save dialog and remember the chosen destination as writable.
+#[tauri::command]
+async fn pick_save_path(
+    window: tauri::Window,
+    state: State<'_, DesktopState>,
+    default_name: String,
+    kind: SaveFileKind,
+) -> Result<Option<String>, String> {
+    let (title, filter_name, extensions) = kind.dialog_spec();
+    let mut builder = window
+        .dialog()
+        .file()
+        .set_title(title)
+        .set_file_name(default_name)
+        .add_filter(filter_name, extensions);
+    #[cfg(desktop)]
+    {
+        builder = builder.set_parent(&window);
+    }
+    let Some(picked) = builder.blocking_save_file() else {
+        return Ok(None);
+    };
+    let path = picked
+        .into_path()
+        .map_err(|e| format!("unsupported file location: {e}"))?;
+    // A saved decoder script is watched (read back) right after it is written.
+    state.grant_path(&path, kind == SaveFileKind::Js, true);
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+fn read_text_file_core(state: &DesktopState, path: &str) -> Result<String, String> {
+    let resolved = state.check_path(path, PathAccess::Read)?;
+    std::fs::read_to_string(&resolved).map_err(|e| format!("failed to read '{path}': {e}"))
+}
+
+fn write_text_file_core(state: &DesktopState, path: &str, contents: &str) -> Result<(), String> {
+    let resolved = state.check_path(path, PathAccess::Write)?;
+    std::fs::write(&resolved, contents).map_err(|e| format!("failed to write '{path}': {e}"))
+}
+
+fn write_binary_file_core(state: &DesktopState, path: &str, bytes: &[u8]) -> Result<(), String> {
+    let resolved = state.check_path(path, PathAccess::Write)?;
+    std::fs::write(&resolved, bytes).map_err(|e| format!("failed to write '{path}': {e}"))
+}
+
+/// Read a text file the user opened through a dialog (or that is being watched).
+#[tauri::command]
+fn read_text_file(state: State<'_, DesktopState>, path: String) -> Result<String, String> {
+    read_text_file_core(&state, &path)
+}
+
+/// Write a text file to a destination the user chose through a dialog.
+#[tauri::command]
+fn write_text_file(
+    state: State<'_, DesktopState>,
+    path: String,
+    contents: String,
+) -> Result<(), String> {
+    write_text_file_core(&state, &path, &contents)
+}
+
+/// Write raw bytes (e.g. a PNG snapshot) to a destination the user chose through a dialog.
+#[tauri::command]
+async fn write_binary_file(
+    state: State<'_, DesktopState>,
+    path: String,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    let res = write_binary_file_core(&state, &path, &bytes);
+    log_err("backend:write_binary_file", res)
+}
+
+/// Start (or restart) watching a decoder script for `(session_id, analyzer_id)` and return
+/// its current contents. The path must have been chosen through a dialog.
+fn watch_js_file_core<F>(
+    state: &DesktopState,
+    session_id: String,
+    analyzer_id: String,
+    path: &str,
+    poll_interval: Duration,
+    on_change: F,
+) -> Result<String, String>
+where
+    F: FnMut(String) + Send + 'static,
+{
+    let resolved = state.check_path(path, PathAccess::Read)?;
+    let source = std::fs::read_to_string(&resolved)
+        .map_err(|e| format!("failed to read '{path}': {e}"))?;
+
+    let mut watchers = state
+        .watchers
+        .lock()
+        .map_err(|_| "watchers lock poisoned".to_string())?;
+    let key = (session_id, analyzer_id);
+    if let Some(prev) = watchers.remove(&key) {
+        prev.handle.abort();
+    }
+    let handle = spawn_file_watcher(resolved.clone(), source.clone(), poll_interval, on_change);
+    watchers.insert(
+        key,
+        WatchEntry {
+            handle,
+            path: resolved,
+        },
+    );
+    Ok(source)
 }
 
 #[tauri::command]
 async fn watch_js_file(
     app: AppHandle,
     state: State<'_, DesktopState>,
+    session_id: String,
     analyzer_id: String,
     path: String,
 ) -> Result<String, String> {
-    let source =
-        std::fs::read_to_string(&path).map_err(|e| format!("failed to read '{path}': {e}"))?;
-
-    let mut watchers = state
-        .watchers
-        .lock()
-        .map_err(|_| "watchers lock poisoned".to_string())?;
-    if let Some(prev) = watchers.remove(&analyzer_id) {
-        prev.abort();
-    }
-
+    let sid = session_id.clone();
     let aid = analyzer_id.clone();
     let watched_path = path.clone();
-    let handle = spawn_file_watcher(
-        PathBuf::from(&path),
-        source.clone(),
+    watch_js_file_core(
+        &state,
+        session_id,
+        analyzer_id,
+        &path,
         Duration::from_millis(250),
         move |next_source| {
             let _ = app.emit(
                 "js-script-changed",
                 JsFileChangedEvent {
+                    session_id: sid.clone(),
                     analyzer_id: aid.clone(),
                     path: watched_path.clone(),
                     source: next_source,
                 },
             );
         },
-    );
-    watchers.insert(analyzer_id, handle);
-    Ok(source)
+    )
 }
 
 #[tauri::command]
-fn unwatch_js_file(state: State<'_, DesktopState>, analyzer_id: String) -> Result<(), String> {
+fn unwatch_js_file(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    analyzer_id: String,
+) -> Result<(), String> {
     let mut watchers = state
         .watchers
         .lock()
         .map_err(|_| "watchers lock poisoned".to_string())?;
-    if let Some(prev) = watchers.remove(&analyzer_id) {
-        prev.abort();
+    if let Some(prev) = watchers.remove(&(session_id, analyzer_id)) {
+        prev.handle.abort();
     }
     Ok(())
 }
@@ -1332,23 +2165,31 @@ fn set_mcp_allow_live_capture(allow: bool) -> Result<bool, String> {
     Ok(allow)
 }
 
-/// Append a genuine `get_capture_info` activity event to the shared NDJSON log so
-/// the "Test Tool Call" button exercises the live tailer end-to-end in Tauri.
+/// Label written to the shared activity log by the "Test Tool Call" button. It is
+/// deliberately not the name of a real MCP tool, and carries no capture numbers, so
+/// the entry can never be mistaken for an agent's tool call.
+const ACTIVITY_SELF_TEST_TOOL: &str = "activity_log_self_test";
+
+fn build_activity_self_test_event() -> bus_badger_mcp::McpActivityEvent {
+    let mut event = bus_badger_mcp::activity::build_activity_event(
+        ACTIVITY_SELF_TEST_TOOL,
+        &serde_json::json!({}),
+        &Ok(serde_json::json!({})),
+        0.0,
+    );
+    event.summary =
+        "Desktop self-test of the MCP activity log (not an agent tool call)".to_string();
+    event
+}
+
+/// Append a clearly labelled self-test event to the shared NDJSON log so the
+/// "Test Tool Call" button exercises the live tailer end-to-end in Tauri.
 #[tauri::command]
 fn record_test_mcp_activity() -> Result<bool, String> {
     let Some(path) = bus_badger_mcp::activity::default_activity_log_path() else {
         return Ok(false);
     };
-    let event = bus_badger_mcp::activity::build_activity_event(
-        "get_capture_info",
-        &serde_json::json!({}),
-        &Ok(serde_json::json!({
-            "sample_rate": 1_000_000u64,
-            "sample_count": 40_000u64,
-            "source": "desktop-test-tool-call",
-        })),
-        0.42,
-    );
+    let event = build_activity_self_test_event();
     bus_badger_mcp::activity::append_activity_event(&path, &event)
         .map_err(|e| format!("failed to record test MCP activity: {e}"))?;
     Ok(true)
@@ -1706,6 +2547,7 @@ pub fn run() {
             get_host_memory_info,
             run_capture,
             stop_capture,
+            close_session,
             load_sr_file,
             load_sr_bytes,
             rename_channel,
@@ -1721,8 +2563,11 @@ pub fn run() {
             channel_stats,
             run_native_decoder,
             run_script_decoder,
+            pick_open_path,
+            pick_save_path,
             read_text_file,
             write_text_file,
+            write_binary_file,
             watch_js_file,
             unwatch_js_file,
             get_recent_mcp_activity,
@@ -1864,11 +2709,12 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("decoder.js");
         let initial = "// v1\nexport const decoder = { id: 't', name: 'T', kind: 'hla', input: 'i2c', decode() {} };\n";
-        write_text_file(file.to_string_lossy().into_owned(), initial.to_string()).unwrap();
-        assert_eq!(
-            read_text_file(file.to_string_lossy().into_owned()).unwrap(),
-            initial
-        );
+        // The text-file commands only touch paths the user picked in a dialog.
+        let state = DesktopState::new();
+        state.grant_path(&file, true, true);
+        let file_str = file.to_string_lossy().into_owned();
+        write_text_file_core(&state, &file_str, initial).unwrap();
+        assert_eq!(read_text_file_core(&state, &file_str).unwrap(), initial);
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let handle = spawn_file_watcher(
@@ -1902,6 +2748,666 @@ mod tests {
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // Session lifecycle
+    // ------------------------------------------------------------------
+
+    fn small_store(samples: u64) -> CaptureStore {
+        let mut store = CaptureStore::with_default_channels(1_000_000, 2).unwrap();
+        store.fill_range(0, 0, samples, false).unwrap();
+        store.fill_range(0, samples / 4, samples / 2, true).unwrap();
+        store.fill_range(1, 0, samples, true).unwrap();
+        store.build_pyramids();
+        store
+    }
+
+    fn demo_request(session_id: &str, sample_count: u64) -> RunCaptureRequest {
+        RunCaptureRequest {
+            session_id: session_id.to_string(),
+            device: "demo:default".to_string(),
+            sample_rate: 1_000_000,
+            sample_count,
+            mode: None,
+            continuous: false,
+            memory_limit_bytes: None,
+            allow_disk_spool: None,
+            disk_spool_limit_bytes: None,
+            rle_enabled: false,
+            voltage_threshold_v: None,
+            enabled_channels: Vec::new(),
+            trigger: None,
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bus_badger_desktop_{tag}_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn close_session_frees_store_cancel_token_and_only_its_own_watchers() {
+        let state = DesktopState::new();
+        state.insert_session("tab-a".into(), small_store(400)).unwrap();
+        state.insert_session("tab-b".into(), small_store(400)).unwrap();
+        let weak_a = Arc::downgrade(&state.get_session("tab-a").unwrap());
+
+        let cancel_a = Arc::new(AtomicBool::new(false));
+        state
+            .active_captures
+            .lock()
+            .unwrap()
+            .insert("tab-a".into(), cancel_a.clone());
+
+        // Both tabs watch a script under the *same* analyzer id (starter analyzers share ids).
+        let dir = temp_dir("close_session");
+        let file = dir.join("decoder.js");
+        std::fs::write(&file, "// v1").unwrap();
+        state.grant_path(&file, true, false);
+        let file_str = file.to_string_lossy().into_owned();
+        for sid in ["tab-a", "tab-b"] {
+            watch_js_file_core(
+                &state,
+                sid.to_string(),
+                "an-tmp102".to_string(),
+                &file_str,
+                Duration::from_millis(25),
+                |_| {},
+            )
+            .unwrap();
+        }
+        assert_eq!(state.watchers.lock().unwrap().len(), 2);
+
+        assert!(state.close_session("tab-a"));
+
+        assert!(state.get_session("tab-a").is_err());
+        assert!(state.get_view_session("tab-a").is_err());
+        assert!(weak_a.upgrade().is_none(), "closed capture store must be freed");
+        assert!(cancel_a.load(Ordering::Relaxed), "in-flight capture must be cancelled");
+        assert!(!state.active_captures.lock().unwrap().contains_key("tab-a"));
+        {
+            let watchers = state.watchers.lock().unwrap();
+            assert_eq!(watchers.len(), 1);
+            assert!(watchers.contains_key(&("tab-b".to_string(), "an-tmp102".to_string())));
+        }
+        // The other tab is untouched, and closing twice is a harmless no-op.
+        assert!(state.get_session("tab-b").is_ok());
+        assert!(!state.close_session("tab-a"));
+
+        state.close_session("tab-b");
+        assert!(state.watchers.lock().unwrap().is_empty());
+        assert!(state.sessions.read().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_capture_keeps_the_previous_capture_committed() {
+        let state = DesktopState::new();
+        let sink: CaptureProgressSink = Arc::new(|_| {});
+
+        let first = run_capture_core(&state, demo_request("tab-1", 20_000), sink.clone())
+            .await
+            .unwrap();
+        assert_eq!(first.sample_count, 20_000);
+        let before = state.get_session("tab-1").unwrap();
+        let (_, cache_before) = state.get_session_with_cache("tab-1").unwrap();
+
+        // The demo generator rejects a zero-sample request after the live store is published.
+        let err = run_capture_core(&state, demo_request("tab-1", 0), sink.clone())
+            .await
+            .unwrap_err();
+        assert!(err.contains("sample_count"), "unexpected error: {err}");
+
+        let after = state.get_session("tab-1").unwrap();
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "a failed capture must not replace the committed capture"
+        );
+        assert!(Arc::ptr_eq(&after, &state.get_view_session("tab-1").unwrap()));
+        assert_eq!(after.read().unwrap().sample_count(), 20_000);
+        let (_, cache_after) = state.get_session_with_cache("tab-1").unwrap();
+        assert!(
+            Arc::ptr_eq(&cache_before, &cache_after),
+            "decoded frames of the surviving capture stay valid"
+        );
+        assert!(state.sessions.read().unwrap()["tab-1"].live.is_none());
+        assert!(state.active_captures.lock().unwrap().is_empty());
+
+        // A successful re-capture does replace it and starts a fresh frame cache.
+        let second = run_capture_core(&state, demo_request("tab-1", 30_000), sink)
+            .await
+            .unwrap();
+        assert_eq!(second.sample_count, 30_000);
+        let replaced = state.get_session("tab-1").unwrap();
+        assert!(!Arc::ptr_eq(&before, &replaced));
+        let (_, cache_new) = state.get_session_with_cache("tab-1").unwrap();
+        assert!(!Arc::ptr_eq(&cache_before, &cache_new));
+    }
+
+    #[tokio::test]
+    async fn failed_first_capture_leaves_no_session_behind() {
+        let state = DesktopState::new();
+        let sink: CaptureProgressSink = Arc::new(|_| {});
+        assert!(run_capture_core(&state, demo_request("tab-new", 0), sink)
+            .await
+            .is_err());
+        assert!(state.sessions.read().unwrap().is_empty());
+        assert!(state.active_captures.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn live_acquisition_is_previewed_then_discarded_on_failure() {
+        let state = DesktopState::new();
+        state.insert_session("tab-1".into(), small_store(400)).unwrap();
+        let committed = state.get_session("tab-1").unwrap();
+
+        let live: SharedStore = Arc::new(RwLock::new(
+            CaptureStore::with_default_channels(1_000_000, 2).unwrap(),
+        ));
+        let has_data = state.begin_live_capture("tab-1", Arc::clone(&live)).unwrap();
+
+        // Armed but nothing acquired yet: the waveform still shows the previous capture.
+        assert!(Arc::ptr_eq(&state.get_view_session("tab-1").unwrap(), &committed));
+        // Decoders / save keep operating on the committed capture throughout.
+        assert!(Arc::ptr_eq(&state.get_session("tab-1").unwrap(), &committed));
+
+        // Samples arrive: live streaming preview switches to the new acquisition.
+        live.write().unwrap().fill_range(0, 0, 64, true).unwrap();
+        assert!(Arc::ptr_eq(&state.get_view_session("tab-1").unwrap(), &live));
+        assert!(has_data.load(Ordering::Relaxed));
+
+        // Drivers move the data out of the shared store while finalizing; the view must
+        // not flip back to the old capture in that window.
+        *live.write().unwrap() = CaptureStore::with_default_channels(1_000_000, 1).unwrap();
+        assert!(Arc::ptr_eq(&state.get_view_session("tab-1").unwrap(), &live));
+        assert!(Arc::ptr_eq(&state.get_session("tab-1").unwrap(), &committed));
+
+        // The acquisition fails: previous capture is what the tab shows again.
+        assert!(state.finish_live_capture("tab-1", &live, None).unwrap());
+        assert!(Arc::ptr_eq(&state.get_view_session("tab-1").unwrap(), &committed));
+        assert_eq!(committed.read().unwrap().sample_count(), 400);
+    }
+
+    #[test]
+    fn capture_finishing_after_close_does_not_resurrect_the_session() {
+        let state = DesktopState::new();
+        let live: SharedStore = Arc::new(RwLock::new(
+            CaptureStore::with_default_channels(1_000_000, 2).unwrap(),
+        ));
+        state.begin_live_capture("tab-1", Arc::clone(&live)).unwrap();
+        assert!(state.close_session("tab-1"));
+
+        let committed = state
+            .finish_live_capture("tab-1", &live, Some(small_store(400)))
+            .unwrap();
+        assert!(!committed);
+        assert!(state.sessions.read().unwrap().is_empty());
+
+        // A stale acquisition also cannot overwrite a newer one on the same session.
+        let newer: SharedStore = Arc::new(RwLock::new(
+            CaptureStore::with_default_channels(1_000_000, 2).unwrap(),
+        ));
+        state.begin_live_capture("tab-2", Arc::clone(&live)).unwrap();
+        state.begin_live_capture("tab-2", Arc::clone(&newer)).unwrap();
+        assert!(!state
+            .finish_live_capture("tab-2", &live, Some(small_store(400)))
+            .unwrap());
+        assert!(state.get_session("tab-2").is_err());
+        assert!(state
+            .finish_live_capture("tab-2", &newer, Some(small_store(800)))
+            .unwrap());
+        assert_eq!(
+            state.get_session("tab-2").unwrap().read().unwrap().sample_count(),
+            800
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_channel_updates_committed_store_and_tolerates_missing_session() {
+        let state = DesktopState::new();
+        state.insert_session("tab-1".into(), small_store(400)).unwrap();
+        rename_channel_core(&state, "tab-1".into(), 1, "SDA".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            state.get_session("tab-1").unwrap().read().unwrap().channels()[1].name,
+            "SDA"
+        );
+        // Out-of-range channel is a real error; an unknown session is not.
+        assert!(rename_channel_core(&state, "tab-1".into(), 99, "X".into())
+            .await
+            .is_err());
+        rename_channel_core(&state, "no-such-tab".into(), 0, "X".into())
+            .await
+            .unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // Path-restricted file commands
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn file_commands_reject_paths_the_user_did_not_pick() {
+        let state = DesktopState::new();
+        let dir = temp_dir("path_grants");
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, "do not leak").unwrap();
+        let secret_str = secret.to_string_lossy().into_owned();
+        let fresh = dir.join("out.png");
+        let fresh_str = fresh.to_string_lossy().into_owned();
+
+        // Nothing was picked yet: every command refuses, and nothing is touched on disk.
+        for err in [
+            read_text_file_core(&state, &secret_str).unwrap_err(),
+            write_text_file_core(&state, &secret_str, "overwritten").unwrap_err(),
+            write_binary_file_core(&state, &fresh_str, &[1, 2, 3]).unwrap_err(),
+            watch_js_file_core(
+                &state,
+                "tab-1".into(),
+                "an-1".into(),
+                &secret_str,
+                Duration::from_millis(25),
+                |_| {},
+            )
+            .unwrap_err(),
+            read_text_file_core(&state, "relative/path.txt").unwrap_err(),
+        ] {
+            assert!(err.starts_with(PATH_NOT_ALLOWED_PREFIX), "unexpected error: {err}");
+        }
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "do not leak");
+        assert!(!fresh.exists());
+        assert!(state.watchers.lock().unwrap().is_empty());
+
+        // An open-dialog pick grants read only.
+        state.grant_path(&secret, true, false);
+        assert_eq!(read_text_file_core(&state, &secret_str).unwrap(), "do not leak");
+        assert!(write_text_file_core(&state, &secret_str, "overwritten").is_err());
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "do not leak");
+
+        // A save-dialog pick grants write to exactly that destination, even before it exists.
+        state.grant_path(&fresh, false, true);
+        write_binary_file_core(&state, &fresh_str, &[0x89, b'P', b'N', b'G']).unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), vec![0x89, b'P', b'N', b'G']);
+        assert!(read_text_file_core(&state, &fresh_str).is_err());
+        let sibling = dir.join("other.png").to_string_lossy().into_owned();
+        assert!(write_binary_file_core(&state, &sibling, &[1]).is_err());
+        // `..` tricks resolve to the real target, which was never granted.
+        let sneaky = dir
+            .join("sub")
+            .join("..")
+            .join("other.png")
+            .to_string_lossy()
+            .into_owned();
+        assert!(write_binary_file_core(&state, &sneaky, &[1]).is_err());
+
+        // A watched file stays readable through its watch registration.
+        let script = dir.join("decoder.js");
+        std::fs::write(&script, "// v1").unwrap();
+        let script_str = script.to_string_lossy().into_owned();
+        state.grant_path(&script, true, false);
+        let source = watch_js_file_core(
+            &state,
+            "tab-1".into(),
+            "an-1".into(),
+            &script_str,
+            Duration::from_millis(25),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(source, "// v1");
+        state.path_grants.lock().unwrap().read.clear();
+        assert_eq!(read_text_file_core(&state, &script_str).unwrap(), "// v1");
+        state.close_session("tab-1");
+        assert!(read_text_file_core(&state, &script_str).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn granted_path_swapped_for_a_symlink_is_refused() {
+        let state = DesktopState::new();
+        let dir = temp_dir("path_symlink");
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, "do not leak").unwrap();
+        let picked = dir.join("notes.js");
+        std::fs::write(&picked, "// mine").unwrap();
+        state.grant_path(&picked, true, true);
+        let picked_str = picked.to_string_lossy().into_owned();
+        assert_eq!(read_text_file_core(&state, &picked_str).unwrap(), "// mine");
+
+        std::fs::remove_file(&picked).unwrap();
+        std::os::unix::fs::symlink(&secret, &picked).unwrap();
+        assert!(read_text_file_core(&state, &picked_str).is_err());
+        assert!(write_text_file_core(&state, &picked_str, "pwned").is_err());
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "do not leak");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // Parent-chain script decoding
+    // ------------------------------------------------------------------
+
+    const TMP102_HLA: &str = include_str!("../../../../examples/decoders/tmp102_hla.js");
+
+    /// Raw JS protocol decoder: one frame per pulse on `sig`.
+    const EDGE_PROTOCOL: &str = r#"
+const meta = {
+  id: "edge-proto",
+  name: "Edge Protocol",
+  kind: "protocol",
+  channels: [{ id: "sig", name: "Signal", required: true }]
+};
+function decode(ctx) {
+  const edges = ctx.edges("sig");
+  for (let i = 0; i + 1 < edges.length && i < 40; i++) {
+    ctx.emit({ start: edges[i].sample, end: edges[i + 1].sample, type: "pulse", label: "p" + i });
+  }
+}
+"#;
+
+    /// HLA whose `meta.input_decoder` names a native decoder that is deliberately *not*
+    /// the parent the UI stacked it on.
+    const SUMMARY_HLA: &str = r#"
+const meta = { id: "summary-hla", name: "Summary", kind: "hla", input_decoder: "uart" };
+function decode(ctx) {
+  if (ctx.frames.length === 0) return;
+  const first = ctx.frames[0];
+  const last = ctx.frames[ctx.frames.length - 1];
+  ctx.emit({
+    start: first.start_sample,
+    end: last.end_sample,
+    type: "summary",
+    label: ctx.frames.length + "x " + first.frame_type
+  });
+}
+"#;
+
+    /// HLA stacked on another HLA.
+    const RELABEL_HLA: &str = r#"
+const meta = { id: "relabel-hla", name: "Relabel", kind: "hla", input_decoder: "summary-hla" };
+function decode(ctx) {
+  for (const f of ctx.frames) {
+    ctx.emit({ start: f.start_sample, end: f.end_sample, type: "relabel", label: "[" + f.label + "]" });
+  }
+}
+"#;
+
+    async fn demo_store() -> CaptureStore {
+        let state = DesktopState::new();
+        let mut dev = state.drivers.open_device("demo").await.unwrap();
+        let mut store = dev.capture(&CaptureConfig::default()).await.unwrap();
+        store.build_pyramids();
+        store
+    }
+
+    fn channel_map(pairs: &[(&str, usize)]) -> BTreeMap<String, usize> {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    fn native_node(analyzer_id: &str, decoder_id: &str, channels: &[(&str, usize)]) -> UpstreamNode {
+        UpstreamNode {
+            analyzer_id: analyzer_id.to_string(),
+            kind: UpstreamKind::Native,
+            decoder_id: Some(decoder_id.to_string()),
+            source: None,
+            channels: channel_map(channels),
+            options: BTreeMap::new(),
+            parent: None,
+        }
+    }
+
+    fn script_node(
+        analyzer_id: &str,
+        source: &str,
+        channels: &[(&str, usize)],
+        parent: Option<UpstreamNode>,
+    ) -> UpstreamNode {
+        UpstreamNode {
+            analyzer_id: analyzer_id.to_string(),
+            kind: UpstreamKind::Script,
+            decoder_id: None,
+            source: Some(source.to_string()),
+            channels: channel_map(channels),
+            options: BTreeMap::new(),
+            parent: parent.map(Box::new),
+        }
+    }
+
+    fn script_request(analyzer_id: &str, source: &str, parent: Option<UpstreamNode>) -> ScriptDecodeRequest {
+        ScriptDecodeRequest {
+            session_id: "tab-1".to_string(),
+            analyzer_id: analyzer_id.to_string(),
+            source: source.to_string(),
+            channels: BTreeMap::new(),
+            options: BTreeMap::new(),
+            parent,
+        }
+    }
+
+    #[tokio::test]
+    async fn hla_runs_on_the_native_parent_and_reuses_its_cached_frames() {
+        let store = demo_store().await;
+        let decoders = bus_badger_decoders::default_registry();
+        let cache = Mutex::new(FrameCache::default());
+        let i2c_channels = channel_map(&[("scl", 5), ("sda", 6)]);
+
+        // The UI decodes the native parent first; that result lands in the cache.
+        let native = run_native_decoder_core(
+            &store,
+            &decoders,
+            &cache,
+            "i2c",
+            i2c_channels.clone(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(!native.frames.is_empty());
+        assert_eq!(cache.lock().unwrap().len(), 1);
+
+        let parent = native_node("an-i2c", "i2c", &[("scl", 5), ("sda", 6)]);
+        let (res, compiled) = run_script_decoder_core(
+            &store,
+            &decoders,
+            &cache,
+            &script_request("an-tmp102", TMP102_HLA, Some(parent.clone())),
+        );
+        assert!(res.ok, "diagnostic: {:?}", res.diagnostic);
+        assert!(compiled.is_some());
+        assert_eq!(res.upstream_frame_count, native.frames.len());
+        assert!(res.frames.iter().any(|f| f.frame_type == "temperature"));
+        // Only the HLA's own output was added: the parent was not decoded a second time.
+        assert_eq!(cache.lock().unwrap().len(), 2);
+
+        // Proof of reuse: swap the cached parent output for a sentinel and the HLA sees it.
+        let sentinel = Arc::new(vec![
+            DecodedFrame::new(10, 20, "address", "sentinel"),
+            DecodedFrame::new(20, 30, "stop", "sentinel"),
+        ]);
+        cache.lock().unwrap().insert(upstream_key(&parent), sentinel);
+        let (res2, _) = run_script_decoder_core(
+            &store,
+            &decoders,
+            &cache,
+            &script_request("an-tmp102", TMP102_HLA, Some(parent)),
+        );
+        assert!(res2.ok);
+        assert_eq!(res2.upstream_frame_count, 2);
+
+        // A native run with different pins is a different recipe and is decoded for real.
+        let other = run_native_decoder_core(
+            &store,
+            &decoders,
+            &cache,
+            "i2c",
+            channel_map(&[("scl", 6), ("sda", 5)]),
+            BTreeMap::new(),
+        );
+        if let Ok(other) = other {
+            assert!(other.frames.iter().all(|f| f.label != "sentinel"));
+        }
+    }
+
+    #[tokio::test]
+    async fn hla_runs_on_a_js_protocol_parent_not_on_meta_input_decoder() {
+        let store = demo_store().await;
+        let decoders = bus_badger_decoders::default_registry();
+        let cache = Mutex::new(FrameCache::default());
+
+        // SUMMARY_HLA's meta names native "uart", but the UI stacked it on a JS protocol
+        // decoder. The old backend re-decoded "uart" with empty pins and fed it nothing.
+        let parent = script_node("an-edges", EDGE_PROTOCOL, &[("sig", 1)], None);
+        let (res, _) = run_script_decoder_core(
+            &store,
+            &decoders,
+            &cache,
+            &script_request("an-summary", SUMMARY_HLA, Some(parent)),
+        );
+        assert!(res.ok, "diagnostic: {:?}", res.diagnostic);
+        assert!(res.upstream_frame_count > 0);
+        assert_eq!(res.frames.len(), 1);
+        assert_eq!(
+            res.frames[0].label,
+            format!("{}x pulse", res.upstream_frame_count)
+        );
+
+        // With no parent configured the script gets no upstream frames at all.
+        let (orphan, _) = run_script_decoder_core(
+            &store,
+            &decoders,
+            &cache,
+            &script_request("an-summary", SUMMARY_HLA, None),
+        );
+        assert!(orphan.ok);
+        assert_eq!(orphan.upstream_frame_count, 0);
+        assert!(orphan.frames.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hla_stacks_on_another_hla_through_the_full_chain() {
+        let store = demo_store().await;
+        let decoders = bus_badger_decoders::default_registry();
+        let cache = Mutex::new(FrameCache::default());
+
+        let edges = script_node("an-edges", EDGE_PROTOCOL, &[("sig", 1)], None);
+        let summary = script_node("an-summary", SUMMARY_HLA, &[], Some(edges));
+        // Cold cache: the whole chain (protocol -> HLA -> HLA) is executed by the backend.
+        let (res, _) = run_script_decoder_core(
+            &store,
+            &decoders,
+            &cache,
+            &script_request("an-relabel", RELABEL_HLA, Some(summary.clone())),
+        );
+        assert!(res.ok, "diagnostic: {:?}", res.diagnostic);
+        assert_eq!(res.upstream_frame_count, 1);
+        assert_eq!(res.frames.len(), 1);
+        assert!(res.frames[0].label.starts_with('[') && res.frames[0].label.ends_with("x pulse]"));
+        // edges + summary + relabel
+        assert_eq!(cache.lock().unwrap().len(), 3);
+
+        // Editing the grandparent's pins changes every recipe key below it.
+        let edges_moved = script_node("an-edges", EDGE_PROTOCOL, &[("sig", 2)], None);
+        let summary_moved = script_node("an-summary", SUMMARY_HLA, &[], Some(edges_moved));
+        assert_ne!(upstream_key(&summary), upstream_key(&summary_moved));
+    }
+
+    #[tokio::test]
+    async fn stacking_cycles_and_broken_parents_become_diagnostics() {
+        let store = demo_store().await;
+        let decoders = bus_badger_decoders::default_registry();
+        let cache = Mutex::new(FrameCache::default());
+
+        // an-a -> an-b -> an-a
+        let loop_back = script_node("an-a", SUMMARY_HLA, &[], None);
+        let b = script_node("an-b", SUMMARY_HLA, &[], Some(loop_back));
+        let (res, compiled) = run_script_decoder_core(
+            &store,
+            &decoders,
+            &cache,
+            &script_request("an-a", SUMMARY_HLA, Some(b)),
+        );
+        assert!(!res.ok);
+        assert!(compiled.is_none());
+        let diag = res.diagnostic.unwrap();
+        assert_eq!(diag.kind, "stacking");
+        assert!(diag.message.contains("cycle"), "{}", diag.message);
+        assert_eq!(cache.lock().unwrap().len(), 0, "nothing runs for a cyclic stack");
+
+        // Absurdly deep stacks are refused up front as well.
+        let mut deep = script_node("an-0", EDGE_PROTOCOL, &[("sig", 1)], None);
+        for i in 1..=MAX_CHAIN_DEPTH {
+            deep = script_node(&format!("an-{i}"), SUMMARY_HLA, &[], Some(deep));
+        }
+        let (res, _) = run_script_decoder_core(
+            &store,
+            &decoders,
+            &cache,
+            &script_request("an-top", SUMMARY_HLA, Some(deep)),
+        );
+        assert_eq!(res.diagnostic.unwrap().kind, "stacking");
+
+        // A parent that cannot run is reported against the child instead of feeding it nothing.
+        let broken = script_node("an-broken", "this is not javascript (", &[], None);
+        let (res, _) = run_script_decoder_core(
+            &store,
+            &decoders,
+            &cache,
+            &script_request("an-child", SUMMARY_HLA, Some(broken)),
+        );
+        assert!(!res.ok);
+        let diag = res.diagnostic.unwrap();
+        assert_eq!(diag.kind, "upstream");
+        assert!(diag.message.contains("an-broken"), "{}", diag.message);
+
+        let unknown = native_node("an-x", "no-such-decoder", &[]);
+        let (res, _) = run_script_decoder_core(
+            &store,
+            &decoders,
+            &cache,
+            &script_request("an-child", SUMMARY_HLA, Some(unknown)),
+        );
+        assert_eq!(res.diagnostic.unwrap().kind, "upstream");
+    }
+
+    #[test]
+    fn activity_self_test_event_is_not_disguised_as_a_real_tool_call() {
+        let event = build_activity_self_test_event();
+        assert_eq!(event.tool, ACTIVITY_SELF_TEST_TOOL);
+        assert_ne!(event.tool, "get_capture_info");
+        assert!(event.summary.contains("not an agent tool call"));
+        assert_eq!(event.jump_sample, None);
+        assert_eq!(event.script_id, None);
+    }
+
+    #[test]
+    fn frame_cache_evicts_oldest_entries_and_skips_oversized_results() {
+        let mut cache = FrameCache::default();
+        let frames = |n: usize| {
+            Arc::new(
+                (0..n as u64)
+                    .map(|i| DecodedFrame::new(i, i + 1, "x", "x"))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        cache.insert("a".into(), frames(10));
+        cache.insert("b".into(), frames(10));
+        assert_eq!(cache.len(), 2);
+        // Re-inserting a key replaces it without double counting.
+        cache.insert("a".into(), frames(20));
+        assert_eq!(cache.total_frames, 30);
+        // Force the budget: the oldest entry ("b") goes first.
+        cache.total_frames = FRAME_CACHE_MAX_FRAMES;
+        cache.insert("c".into(), frames(5));
+        assert!(cache.get("b").is_none());
+        assert!(cache.get("c").is_some());
     }
 
     #[test]
