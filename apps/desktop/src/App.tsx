@@ -148,6 +148,7 @@ import { getSyntheticCapture } from "./backend/browserFallback";
 import { serializeSessionJson } from "./utils/sessionFile";
 import { buildSrArchiveBytes } from "./utils/srWriter";
 import { getMaxTriggerStages, toBackendTriggerSpec } from "./utils/triggerSpec";
+import { isTextEntryTarget } from "./utils/keyboard";
 import type {
   AnalyzerInstance,
   CaptureRunMode,
@@ -625,16 +626,8 @@ export function App() {
         setTriggerDrawerOpen(false);
         return;
       }
-      const target = e.target as HTMLElement | null;
-      const inInput =
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable ||
-          target.closest(".cm-editor"));
-
-      if (inInput) return;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (isTextEntryTarget(e.target)) return;
 
       // No global shortcut leaks behind open overlays/popovers.
       if (
@@ -972,15 +965,7 @@ export function App() {
   useEffect(() => {
     const onOpenKey = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "o") return;
-      const target = e.target as HTMLElement | null;
-      const inInput =
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable ||
-          target.closest(".cm-editor"));
-      if (inInput) return;
+      if (isTextEntryTarget(e.target)) return;
       if (
         exportOpen ||
         triggerDrawerOpen ||
