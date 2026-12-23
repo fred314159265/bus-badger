@@ -530,8 +530,11 @@ fn cli_doctor_prints_the_packaged_udev_rules() {
     let packaged = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packaging/linux/60-bus-badger.rules"),
     )
-    .expect("packaging/linux/60-bus-badger.rules must exist");
+    .expect("packaging/linux/60-bus-badger.rules must exist")
+    // The file is pinned to LF by packaging/.gitattributes; tolerate a converted checkout.
+    .replace("\r\n", "\n");
     assert_eq!(printed, packaged);
+    assert!(!printed.contains('\r'), "udev rules must use LF line endings");
 
     assert!(printed.contains("TAG+=\"uaccess\""));
     assert!(!printed.contains("0666"));

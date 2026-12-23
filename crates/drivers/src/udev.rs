@@ -95,8 +95,11 @@ mod tests {
     #[test]
     fn packaged_udev_rules_match_the_driver_vid_pid_tables() {
         let path = packaged_rules_path();
+        // `packaging/.gitattributes` pins the file to LF; normalising here as well keeps the
+        // comparison about content even in a checkout that converted line endings anyway.
         let packaged = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+            .replace("\r\n", "\n");
 
         // 1. Byte-for-byte equal to what the CLI prints.
         assert_eq!(

@@ -639,31 +639,54 @@ mod tests {
 
     #[test]
     fn policy_and_activity_files_live_in_a_per_user_directory_on_every_platform() {
-        // The `windows` rule can only be asserted with Windows paths on Windows, because
-        // `Path::is_absolute` follows the host's rules.
-        assert_eq!(
-            user_state_dir_for("macos", &env_of(&[("HOME", "/Users/ada")])),
-            Some(PathBuf::from("/Users/ada/Library/Application Support/bus-badger"))
-        );
-        assert_eq!(
-            user_state_dir_for("linux", &env_of(&[("HOME", "/home/ada")])),
-            Some(PathBuf::from("/home/ada/.local/state/bus-badger"))
-        );
-        assert_eq!(
-            user_state_dir_for(
-                "linux",
-                &env_of(&[("HOME", "/home/ada"), ("XDG_STATE_HOME", "/var/state/ada")])
-            ),
-            Some(PathBuf::from("/var/state/ada/bus-badger"))
-        );
-        // A relative XDG_STATE_HOME is invalid per the XDG spec and is skipped.
-        assert_eq!(
-            user_state_dir_for(
-                "linux",
-                &env_of(&[("HOME", "/home/ada"), ("XDG_STATE_HOME", "state")])
-            ),
-            Some(PathBuf::from("/home/ada/.local/state/bus-badger"))
-        );
+        // `Path::is_absolute` follows the host's rules, so each platform's rule is asserted
+        // with paths that are absolute on the host running the test.
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                user_state_dir_for("macos", &env_of(&[("HOME", "/Users/ada")])),
+                Some(PathBuf::from("/Users/ada/Library/Application Support/bus-badger"))
+            );
+            assert_eq!(
+                user_state_dir_for("linux", &env_of(&[("HOME", "/home/ada")])),
+                Some(PathBuf::from("/home/ada/.local/state/bus-badger"))
+            );
+            assert_eq!(
+                user_state_dir_for(
+                    "linux",
+                    &env_of(&[("HOME", "/home/ada"), ("XDG_STATE_HOME", "/var/state/ada")])
+                ),
+                Some(PathBuf::from("/var/state/ada/bus-badger"))
+            );
+            // A relative XDG_STATE_HOME is invalid per the XDG spec and is skipped.
+            assert_eq!(
+                user_state_dir_for(
+                    "linux",
+                    &env_of(&[("HOME", "/home/ada"), ("XDG_STATE_HOME", "state")])
+                ),
+                Some(PathBuf::from("/home/ada/.local/state/bus-badger"))
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                user_state_dir_for(
+                    "windows",
+                    &env_of(&[
+                        ("LOCALAPPDATA", r"C:\Users\ada\AppData\Local"),
+                        ("APPDATA", r"C:\Users\ada\AppData\Roaming"),
+                    ])
+                ),
+                Some(PathBuf::from(r"C:\Users\ada\AppData\Local\bus-badger"))
+            );
+            assert_eq!(
+                user_state_dir_for(
+                    "windows",
+                    &env_of(&[("APPDATA", r"C:\Users\ada\AppData\Roaming")])
+                ),
+                Some(PathBuf::from(r"C:\Users\ada\AppData\Roaming\bus-badger"))
+            );
+        }
         // Nothing to go on: the caller falls back to the temporary directory.
         assert_eq!(user_state_dir_for("linux", &env_of(&[])), None);
         assert_eq!(user_state_dir_for("macos", &env_of(&[("HOME", "")])), None);
