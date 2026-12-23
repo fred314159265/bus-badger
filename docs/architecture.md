@@ -56,7 +56,9 @@ Every Tier-1 Rust decoder and Tier-2 JS decoder/HLA emits uniform structured fra
 
 A Tier-2 script is a plain JavaScript snippet defining `meta` and `decode(ctx)`. The enumerable `ctx` members are `sampleRate`, `sampleCount`, `options`, `channels`, `frames` (for HLAs), `edges(ch, start?, end?, max?)`, `sampleAt(ch, idx)`, `sampleMaskAt(idx)` (integer bitmask of all channels at a sample), `emit({...})`, and `log(msg)` (captured into the run's logs).
 
-Execution is sandboxed in Boa with hard safety limits: a 5,000 ms wall-clock deadline, loop-iteration, recursion (128), and stack-size (8 KiB) limits, and caps on emitted frames (25,000), log entries/lengths, frame label/type lengths, and JSON field depth/width — so a script can inspect and annotate a capture but cannot hang the host or reach the filesystem/network.
+Execution runs in Boa with no filesystem or network access and with resource limits: a 5,000 ms wall-clock deadline checked between bytecode slices and in every host callback, a global instruction budget, loop-iteration, recursion (128), and stack-size (8 KiB) limits, a 1,000,000-edge cap per `ctx.edges()` call, and caps on emitted frames (250,000; hitting it keeps the frames emitted so far and reports truncation), log entries/lengths, frame label/type lengths, and JSON field depth/width.
+
+These limits bound ordinary script code, but the sandbox is in-process and is **not** a hard isolation boundary: a single long-running built-in call (for example `new Array(1e8).fill(0)` or a catastrophically backtracking regular expression) is not interrupted, JavaScript heap growth is not capped, and pathologically deep source nesting can overflow the native stack and abort the host process. Only run scripts you trust; closing these gaps requires running scripts in a separate process.
 
 ### Raw Edge-Level Protocol Decoder
 ```js
