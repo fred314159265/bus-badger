@@ -85,7 +85,7 @@ const meta = {
 - `ctx.log(message)`: appends diagnostic message (preserved even if `decode(ctx)` throws)
 
 ## Sandbox Limits
-- Loop iteration, recursion, stack, wall-clock (~5 s), frame count (25,000), and log limits are enforced automatically.
+- Loop iteration, recursion, stack, wall-clock (~5 s), frame count (250,000), and log limits are enforced automatically.
 - No filesystem, network, or host process APIs are exposed.
 
 ## Example: Stacked HLA on SPI

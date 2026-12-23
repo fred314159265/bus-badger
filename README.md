@@ -26,7 +26,7 @@
 Open-source logic analyzer tools have long forced a trade-off between aging, sluggish interfaces or closed-source vendor ecosystems. **Bus Badger** gives embedded engineers and hardware hobbyists a fast, modern workbench with no vendor lock-in:
 
 - **Smooth zooming that never hides a glitch** — Pan and zoom effortlessly across millions of samples without lag. Even when zoomed all the way out, single-sample spikes and runt pulses stay visible, and the built-in **Glitch Hunter** automatically flags and jumps straight to signal anomalies.
-- **Built-in protocol decoding + live JavaScript analyzers** — Decode **UART, SPI, I2C, CAN, and 1-Wire** right out of the box, or stack custom **High-Level Analyzers (HLAs)** written in plain JavaScript (for example, turning raw I2C bytes into sensor temperatures or SPI transfers into flash commands). Edit scripts inside the built-in **JS Studio** or your favorite IDE (VS Code, Cursor, etc.) and see waveforms update automatically on save.
+- **Built-in protocol decoding + live JavaScript analyzers** — Decode **UART, SPI, I2C, CAN / CAN FD, 1-Wire, I2S, and SWD** right out of the box, or stack custom **High-Level Analyzers (HLAs)** written in plain JavaScript (for example, turning raw I2C bytes into sensor temperatures or SPI transfers into flash commands). Edit scripts inside the built-in **JS Studio** or your favorite IDE (VS Code, Cursor, etc.) and see waveforms update automatically on save.
 - **Built for AI assistants & test automation** — Every capture, decode, and glitch scan works identically from the desktop app, the command line, and a built-in **MCP server**. Point an AI coding assistant at Bus Badger to trigger captures, inspect waveforms, hunt glitches, and iterate on custom protocol decoders automatically.
 - **Keep your existing captures & workflows** — Fully compatible with standard sigrok/PulseView `.sr` capture files (while preserving your channel groups, markers, cursors, and decoders), plus one-click export to **VCD**, **CSV**, and annotated **PNG** screenshots.
 - **Ready to try with or without hardware** — Includes light and dark themes, multi-tab captures, 16-stage triggers, edge-snapping timing cursors, and a built-in **Demo Simulator** so you can explore the full UI before plugging anything in.
@@ -42,7 +42,7 @@ Bus Badger connects directly to USB logic analyzers without requiring separate s
 | **DreamSourceLab DSLogic Plus** *(Rev 1, 2 & 3)* | 16 ch | Up to 400 MHz (buffer) / 100 MHz (stream) | 256 Mbit on-board memory, adjustable logic threshold (VTH), 16-stage hardware triggers. Firmware bundled. |
 | **DreamSourceLab DSLogic U2Basic** *(Rev 1, 2 & 3)* | 16 ch | Up to 100 MHz (buffer & stream) | 64 Mbit on-board memory, adjustable logic threshold (VTH), 16-stage hardware triggers. Firmware bundled. |
 | **Cypress FX2LP / `fx2lafw` Analyzers** *(8-ch & 16-ch)* | 8 ch / 16 ch | Up to 24 MHz (8 ch) / 12 MHz (16 ch) | Supports inexpensive Saleae Logic clones, generic CY7C68013A boards, sigrok `fx2lafw` boards, and CWAV USBee AX/SX/DX. |
-| **Built-in Demo Simulator** | 8–16 ch | Configurable | No hardware needed — generates live UART, SPI, I2C, and PWM traffic with injected glitches for instant testing. |
+| **Built-in Demo Simulator** | 8 ch *(16 ch in browser preview)* | Configurable | No hardware needed — generates live UART, SPI, I2C, and PWM traffic with injected glitches for instant testing. |
 
 > **More hardware coming:** Bus Badger uses a clean pluggable driver interface. Want support for another logic analyzer? [Open an issue](https://github.com/fred314159265/bus-badger/issues) or check [TODO.md](TODO.md).
 
@@ -86,11 +86,13 @@ Grab pre-built installers and standalone CLI binaries from [**GitHub Releases**]
 ## Built-in Protocol Decoders & Custom JS Analyzers
 
 ### Built-in Decoders
-- **UART** — Configurable baud rate, data bits, parity, bit order, polarity, and framing/parity error highlighting.
-- **SPI** — All 4 clock modes (CPOL/CPHA), arbitrary word sizes, active-low/high CS, MOSI/MISO transaction grouping.
-- **I2C** — START/Repeated START/STOP detection, 7-bit addressing, read/write direction, and ACK/NACK warnings.
-- **CAN** — Standard (11-bit) and Extended (29-bit) frames, RTR, bit-stuffing validation, CRC-15 verification, and ACK checks.
-- **1-Wire** — Reset/presence detection and bit/byte decoding.
+- **UART** — Configurable baud rate, data bits, parity, stop bits, bit order, polarity, framing/parity error highlighting, and break detection.
+- **SPI** — All 4 clock modes (CPOL/CPHA), 4–32 bit word sizes (UI/choices list 8, 16, 24, 32), active-low/high CS, MOSI/MISO transaction grouping, and incomplete-word warnings.
+- **I2C** — START/Repeated START/STOP detection, 7-bit and 10-bit addressing, read/write direction, address NACK warnings, optional nanosecond glitch filter, and cut-short byte warnings.
+- **CAN / CAN FD** — Classic CAN 2.0A/B (11-bit and 29-bit IDs, RTR, bit-stuffing validation, CRC-15, ACK checks, error/overload frames) and ISO CAN FD (FDF/BRS/ESI, configurable data-phase bitrate and sample point, payloads up to 64 bytes, stuff count, CRC-17/CRC-21 with fixed stuff bits).
+- **1-Wire** — Standard and Overdrive speeds, Reset/Presence detection, ROM commands, and data bytes.
+- **I2S** — Philips standard, left-justified, and right-justified digital audio framing, configurable word size (up to 64 bits or full slot), bit order, word-select polarity, and sampling clock edge.
+- **SWD** — ARM Serial Wire Debug: line reset, JTAG/SWD select sequences, DP/AP requests with register bank tracking, turnaround and overrun-detection tracking, ACK (`OK`/`WAIT`/`FAULT`), and 32-bit data with parity verification.
 
 ### Custom JavaScript Decoders & High-Level Analyzers (HLAs)
 Need to decode a proprietary sensor, custom RF packet, or application-layer protocol on top of SPI/I2C/UART? Write a small JavaScript file — no compiler or SDK setup required. See [`examples/decoders/tmp102_hla.js`](examples/decoders/tmp102_hla.js) for a complete example, or use the built-in **JS Studio** in the desktop app (which can even generate a ready-to-paste prompt for your favorite LLM).
@@ -99,7 +101,7 @@ Need to decode a proprietary sensor, custom RF packet, or application-layer prot
 
 ## CLI & AI (MCP) Automation
 
-The standalone `bus-badger-cli` binary gives you headless access to hardware capture, glitch scanning, and protocol decoding — great for automated hardware-in-the-loop testing or quick bench checks. Its eleven subcommands are `devices`, `capture`, `info`, `edges`, `decoders`, `decode`, `glitches`, `convert`, `doctor`, `firmware`, and `mcp`. Every subcommand except `mcp` accepts `--json`; with it, failures are reported as a JSON document on stdout too:
+The standalone `bus-badger-cli` binary gives you headless access to hardware capture, glitch scanning, and protocol decoding — great for automated hardware-in-the-loop testing or quick bench checks. Its eleven subcommands are `devices`, `capture`, `info`, `edges`, `decoders`, `decode`, `glitches`, `convert`, `doctor`, `firmware`, and `mcp`. Every subcommand except `mcp` accepts `--json` (for `firmware`, pass `--json` to `status`, `install`, or `import`; `doctor --print-udev-rules` conflicts with `--json`); with `--json`, failures are reported as a JSON document on stdout too:
 
 ```bash
 # Check connected analyzers, firmware, and decoders
@@ -112,7 +114,8 @@ bus-badger-cli capture --device fx2lafw --rate 24000000 --samples 500000 -o capt
 
 # Scan for glitches and decode protocols
 bus-badger-cli glitches capture.sr --mode single-sample
-bus-badger-cli decode capture.sr --decoder uart --channel rx=0 --option baud=115200
+bus-badger-cli decode capture.sr --decoder uart --channel rx=0 --option baud=115200 --max-frames 50000 --progress auto
+# decode streams frames with --max-frames, --progress auto|always|never, and clean Ctrl+C partial output for native decoders (exit 130; valid JSON with --json; a second Ctrl+C quits immediately for script decoders)
 
 # Convert a capture to VCD or CSV (the format follows the file extension)
 bus-badger-cli convert capture.sr capture.vcd
@@ -132,8 +135,11 @@ When the desktop app is open alongside `bus-badger-cli mcp`, the built-in **Desk
 Requires the [Rust toolchain](https://rustup.rs/) and [Node.js](https://nodejs.org/) (for the desktop UI).
 
 ```bash
-# Build & test all Rust crates (core, drivers, decoders, CLI, MCP)
-cargo test --workspace
+# Build the desktop frontend first (the desktop Rust crate embeds apps/desktop/dist)
+(cd apps/desktop && npm install && npm run build)
+
+# Build & test all Rust crates (core, drivers, decoders, CLI, MCP, desktop)
+cargo test --workspace --locked
 
 # Run the CLI directly from source
 cargo run -p bus-badger-cli -- doctor

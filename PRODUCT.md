@@ -22,7 +22,7 @@ Bus Badger is a fast, modern, open-source logic analyzer suite (`MIT OR Apache-2
 
 Combines three capabilities rarely found together in open-source logic analyzers:
 1. **Glitch-preserving planar Rust capture engine** (`bus-badger-core`) with O(bins) multi-resolution summary pyramids so single-sample glitches never disappear when zoomed out.
-2. **Two-tier decoding:** compiled native Rust decoders (UART, SPI, I2C) plus an embedded zero-dependency JavaScript engine (`boa_engine`) for instant hot-reload custom decoders and stacked High-Level Analyzers (HLAs) that an engineer or LLM can write and test in seconds.
+2. **Two-tier decoding:** compiled native Rust decoders (UART, SPI, I2C, CAN / CAN FD, 1-Wire, I2S, SWD) plus an embedded zero-dependency JavaScript engine (`boa_engine`) for instant hot-reload custom decoders and stacked High-Level Analyzers (HLAs) that an engineer or LLM can write and test in seconds.
 3. **First-class headless automation & hardware abstraction:** pluggable pure-Rust `nusb` drivers (starting with DSLogic U2Basic/Plus + bundled MIT bitstreams and synthetic Demo driver) shared identically between GUI, CLI, and MCP server.
 
 ## Operating Context
@@ -34,9 +34,9 @@ Used on desktop workstations (Windows, macOS, Linux) alongside oscilloscopes, so
 
 ## Capabilities and Constraints
 
-- **Implemented backend crates:** `bus-badger-core` (planar bit-packed storage, summary pyramids, `.sr` load/save, VCD/CSV export), `bus-badger-driver-api`, `bus-badger-drivers` (`demo`, pure-Rust `nusb` `dslogic` for all 6 U2Basic/Plus PIDs, and `fx2lafw`), `bus-badger-decoders` (Tier-1 Rust: UART, SPI, I2C, CAN, 1-Wire), `bus-badger-script-runtime` (JS raw decoders + stacked HLAs with `ctx.log` capture), `bus-badger-mcp` (17 deterministic tools, plus resources and prompts), `bus-badger-cli`.
+- **Implemented backend crates:** `bus-badger-core` (planar bit-packed storage, summary pyramids, `.sr` load/save, VCD/CSV export), `bus-badger-driver-api`, `bus-badger-drivers` (`demo`, pure-Rust `nusb` `dslogic` for all 6 U2Basic/Plus PIDs, and `fx2lafw`), `bus-badger-decoders` (Tier-1 Rust: UART, SPI, I2C, CAN / CAN FD, 1-Wire, I2S, SWD), `bus-badger-script-runtime` (JS raw decoders + stacked HLAs with `ctx.log` capture), `bus-badger-mcp` (17 deterministic tools, plus resources and prompts), `bus-badger-cli`.
 - **Performance constraint:** Waveform viewport must stay responsive at 60+ fps across millions of samples using `query_bins` / `pack_bins` (4-byte packed summary bins) without passing raw sample arrays over IPC.
-- **Open UI decisions:** Visual direction, light vs dark vs dual theme default, panel layout (right inspector vs bottom protocol/script drawer), and channel density.
+- **Shipped UI direction:** Dual dark/light themes, collapsible right inspector (`RightInspector.tsx`), and dockable bottom protocol/script workbench (`BottomWorkbench.tsx`). Remaining visual checks need a live desktop run (CSP styling, empty start-up screen, groups panel, command palette layout).
 
 ## Brand Commitments
 
