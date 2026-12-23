@@ -236,6 +236,7 @@ version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2c340fe0f0b267787095cbe35240c6786ff19da63ec7b69367ba338eace8169b"
 dependencies = [
+ "arbitrary",
  "bitflags 2.13.2",
  "boa_interner",
  "boa_macros",
@@ -309,6 +310,7 @@ version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42407a3b724cfaecde8f7d4af566df4b56af32a2f11f0956f5570bb974e7f749"
 dependencies = [
+ "arbitrary",
  "boa_gc",
  "boa_macros",
  "hashbrown 0.15.5",
@@ -2595,6 +2597,7 @@ version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
 dependencies = [
+ "arbitrary",
  "num-integer",
  "num-traits",
  "serde",

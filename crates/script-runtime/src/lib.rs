@@ -1,27 +1,87 @@
 use boa_engine::object::builtins::JsArray;
 use boa_engine::object::{FunctionObjectBuilder, IntegrityLevel, ObjectInitializer};
-use boa_engine::property::{Attribute, PropertyKey};
-use boa_engine::{js_string, Context, JsArgs, JsNativeError, JsValue, NativeFunction, Source};
-use bus_badger_core::{CaptureStore, DecodedFrame, FrameSeverity};
+use boa_engine::property::{Attribute, PropertyDescriptor, PropertyKey};
+use boa_engine::{
+    js_string, Context, JsArgs, JsNativeError, JsObject, JsValue, NativeFunction, Script, Source,
+};
+use bus_badger_core::{CaptureStore, DecodedFrame, Edge, FrameSeverity};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
+use std::marker::PhantomData;
+use std::panic::AssertUnwindSafe;
+use std::pin::pin;
+use std::ptr::NonNull;
 use std::rc::Rc;
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
 const MAX_JSON_DEPTH: usize = 16;
 const MAX_JSON_ARRAY_LEN: usize = 4_096;
 const MAX_JSON_KEYS: usize = 4_096;
-const MAX_EMITTED_FRAMES: usize = 25_000;
+/// Total JSON values one `ctx.emit()` may produce. Depth and width limits alone do not bound a
+/// shared (DAG) object graph, which expands exponentially when it is copied out as a tree.
+const MAX_JSON_NODES: usize = 65_536;
+/// Total string bytes (keys + values) one `ctx.emit()` may copy into `fields`.
+const MAX_JSON_STRING_BYTES: usize = 1024 * 1024;
+/// Frames kept per run. A typical two-field frame costs about 0.5 KiB of host memory, so
+/// this is roughly 125 MB, and it covers a quarter of a million decoded UART bytes.
+const MAX_EMITTED_FRAMES: usize = 250_000;
+/// Approximate host memory all emitted frames of one run may use (guards against few huge frames).
+const MAX_EMITTED_BYTES: usize = 256 * 1024 * 1024;
+/// Edges one `ctx.edges()` call may return (each becomes a JS object; a full array peaks
+/// at roughly 400 MB).
+const MAX_EDGES_PER_CALL: usize = 1_000_000;
 const MAX_LABEL_CHARS: usize = 1_024;
 const MAX_FRAME_TYPE_CHARS: usize = 256;
 const MAX_LOG_ENTRIES: usize = 500;
 const MAX_LOG_LINE_CHARS: usize = 2_048;
-const MAX_EXECUTION_MS: u64 = 5_000;
-const COMPILE_LOOP_ITERATION_LIMIT: u64 = 250_000;
-const RUN_LOOP_ITERATION_LIMIT: u64 = 1_000_000;
+/// Limits for one evaluation of untrusted script code.
+///
+/// Three independent mechanisms are needed because Boa has no single one that covers everything:
+///
+/// - `wall_clock` is checked between bytecode slices of the outermost VM loop and in every host
+///   callback. It does not see code running inside a built-in (`forEach`, `sort`, getters,
+///   `eval`, generators), because Boa runs those callbacks in a nested VM loop.
+/// - `instructions` is one counter for the whole `Context`, nested loops included, so it bounds
+///   exactly the code `wall_clock` cannot interrupt.
+/// - `loop_iterations` is counted per call frame by Boa. It is no real bound, but it reports an
+///   accidental `while (true) {}` well before the wall-clock deadline.
+///
+/// None of them can interrupt a single long-running built-in call or cap the JS heap.
+///
+/// `max_frames` and `max_edges` live here too so tests can reach them without a slow script.
+#[derive(Debug, Clone, Copy)]
+struct ExecutionLimits {
+    wall_clock: Duration,
+    instructions: usize,
+    loop_iterations: u64,
+    max_frames: usize,
+    max_edges: usize,
+}
+
+const COMPILE_LIMITS: ExecutionLimits = ExecutionLimits {
+    wall_clock: Duration::from_millis(2_000),
+    instructions: 50_000_000,
+    loop_iterations: 5_000_000,
+    max_frames: 0,
+    max_edges: 0,
+};
+/// `instructions` allows walking roughly ten million edges. Release builds execute it in about
+/// 1.5 s (tight loop) to 30 s (allocating on every step), which is therefore the worst case for a
+/// script that hides from the wall clock inside a built-in's callback.
+const RUN_LIMITS: ExecutionLimits = ExecutionLimits {
+    wall_clock: Duration::from_millis(5_000),
+    instructions: 500_000_000,
+    loop_iterations: 50_000_000,
+    max_frames: MAX_EMITTED_FRAMES,
+    max_edges: MAX_EDGES_PER_CALL,
+};
+/// Boa "clock cycles" executed between two wall-clock checks (well under a millisecond).
+const DEADLINE_CHECK_BUDGET: u32 = 50_000;
 const RECURSION_LIMIT: usize = 128;
 const STACK_SIZE_LIMIT: usize = 8 * 1024;
 const JS_SAFE_MASK_53: u64 = (1u64 << 53) - 1;
@@ -108,24 +168,173 @@ impl ScriptError {
     }
 }
 
-fn create_sandboxed_context(loop_iteration_limit: u64) -> Context {
-    let mut ctx = Context::default();
-    let limits = ctx.runtime_limits_mut();
-    limits.set_loop_iteration_limit(loop_iteration_limit);
-    limits.set_recursion_limit(RECURSION_LIMIT);
-    limits.set_stack_size_limit(STACK_SIZE_LIMIT);
-    ctx
+fn create_sandboxed_context(limits: ExecutionLimits) -> boa_engine::JsResult<Context> {
+    let mut ctx = Context::builder()
+        .instructions_remaining(limits.instructions)
+        .build()?;
+    let runtime = ctx.runtime_limits_mut();
+    runtime.set_loop_iteration_limit(limits.loop_iterations);
+    runtime.set_recursion_limit(RECURSION_LIMIT);
+    runtime.set_stack_size_limit(STACK_SIZE_LIMIT);
+    Ok(ctx)
 }
 
-fn check_execution_deadline(started: Instant) -> boa_engine::JsResult<()> {
-    if started.elapsed() > Duration::from_millis(MAX_EXECUTION_MS) {
-        return Err(JsNativeError::error()
-            .with_message(format!(
-                "script execution exceeded wall-clock timeout ({MAX_EXECUTION_MS} ms)"
-            ))
-            .into());
+/// Wall-clock budget shared by the VM driver and every host callback of one evaluation.
+#[derive(Debug, Clone, Copy)]
+struct Deadline {
+    started: Instant,
+    limit: Duration,
+}
+
+impl Deadline {
+    fn start(limit: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            limit,
+        }
     }
-    Ok(())
+
+    /// The error is a Boa runtime-limit error, which script `try/catch` cannot swallow.
+    fn check(&self) -> boa_engine::JsResult<()> {
+        if self.started.elapsed() > self.limit {
+            return Err(JsNativeError::runtime_limit()
+                .with_message(format!(
+                    "script execution exceeded wall-clock timeout ({} ms)",
+                    self.limit.as_millis()
+                ))
+                .into());
+        }
+        Ok(())
+    }
+}
+
+/// Evaluate `source`, checking `deadline` between bytecode slices.
+///
+/// On timeout the evaluation is abandoned half-way, so `ctx` must not be used again after an error.
+fn eval_with_deadline(
+    ctx: &mut Context,
+    source: &[u8],
+    deadline: Deadline,
+) -> boa_engine::JsResult<JsValue> {
+    // Boa 0.20 panics when a runtime-limit error crosses a Promise or async callback. Letting that
+    // unwind further would take down the CLI or MCP server.
+    std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let script = Script::parse(Source::from_bytes(source), None, ctx)?;
+        let mut evaluation = pin!(script.evaluate_async_with_budget(ctx, DEADLINE_CHECK_BUDGET));
+        let mut task = std::task::Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(result) = evaluation.as_mut().poll(&mut task) {
+                return result;
+            }
+            deadline.check()?;
+        }
+    }))
+    .unwrap_or_else(|panic| {
+        let detail = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown panic");
+        let message = if detail.contains("RuntimeLimit") || detail.contains("NoInstructionsRemain")
+        {
+            "script exceeded an execution limit inside a Promise or async callback".to_string()
+        } else {
+            format!("internal JavaScript engine error: {detail}")
+        };
+        Err(JsNativeError::runtime_limit().with_message(message).into())
+    })
+}
+
+/// Turn a Boa error into the message shown to the script author.
+fn describe_js_error(err: &boa_engine::JsError) -> String {
+    if err
+        .as_native()
+        .is_some_and(JsNativeError::is_no_instructions_remain)
+    {
+        return "RuntimeLimit: script exceeded its instruction budget".into();
+    }
+    err.to_string()
+}
+
+/// Pointer to the capture being decoded, shared with `'static` host callbacks.
+///
+/// Only a live [`CaptureLoan`] keeps it set, so callbacks can read the caller's capture without
+/// `run` copying it (a capture can be gigabytes).
+#[derive(Default)]
+struct CaptureHandle(Cell<Option<NonNull<CaptureStore>>>);
+
+impl CaptureHandle {
+    fn with<R>(
+        &self,
+        read: impl FnOnce(&CaptureStore) -> boa_engine::JsResult<R>,
+    ) -> boa_engine::JsResult<R> {
+        let Some(ptr) = self.0.get() else {
+            return Err(JsNativeError::error()
+                .with_message("capture is no longer available")
+                .into());
+        };
+        // SAFETY: the pointer is only set while a `CaptureLoan` is alive. The loan borrows the
+        // capture shared for its whole lifetime and lives in a stack frame below this call, and
+        // the handle is `!Send`, so the reference cannot outlive or race the borrow.
+        read(unsafe { ptr.as_ref() })
+    }
+}
+
+/// Scope guard that lends a capture to host callbacks and revokes it on drop (also on unwind).
+struct CaptureLoan<'a> {
+    handle: Rc<CaptureHandle>,
+    _capture: PhantomData<&'a CaptureStore>,
+}
+
+impl<'a> CaptureLoan<'a> {
+    fn new(capture: &'a CaptureStore) -> Self {
+        let handle = Rc::new(CaptureHandle::default());
+        handle.0.set(Some(NonNull::from(capture)));
+        Self {
+            handle,
+            _capture: PhantomData,
+        }
+    }
+}
+
+impl Drop for CaptureLoan<'_> {
+    fn drop(&mut self) {
+        self.handle.0.set(None);
+    }
+}
+
+/// Frames emitted so far, their approximate memory use, and why collection stopped (if it did).
+#[derive(Default)]
+struct EmittedFrames {
+    frames: Vec<DecodedFrame>,
+    approx_bytes: usize,
+    truncation: Option<String>,
+}
+
+/// Build the `[{ sample, level }, ...]` array returned by `ctx.edges()`.
+fn edges_to_js(edges: &[Edge], ctx: &mut Context) -> JsValue {
+    let (sample_key, level_key) = (js_string!("sample"), js_string!("level"));
+    let data = |value: JsValue| {
+        PropertyDescriptor::builder()
+            .value(value)
+            .writable(true)
+            .enumerable(true)
+            .configurable(true)
+            .build()
+    };
+    let objects: Vec<JsValue> = edges
+        .iter()
+        .map(|edge| {
+            let obj = JsObject::with_object_proto(ctx.intrinsics());
+            let sample = i32::try_from(edge.sample)
+                .map(JsValue::from)
+                .unwrap_or_else(|_| JsValue::from(edge.sample as f64));
+            obj.insert_property(sample_key.clone(), data(sample));
+            obj.insert_property(level_key.clone(), data(JsValue::from(edge.level)));
+            obj.into()
+        })
+        .collect();
+    JsArray::from_iter(objects, ctx).into()
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -162,6 +371,58 @@ fn parse_row_u8(val: &JsValue) -> boa_engine::JsResult<u8> {
     }
 }
 
+/// Remaining output allowance and approximate host memory used by one `ctx.emit()` conversion.
+struct JsonBudget {
+    nodes: usize,
+    string_bytes: usize,
+    approx_bytes: usize,
+}
+
+impl JsonBudget {
+    fn new() -> Self {
+        Self {
+            nodes: MAX_JSON_NODES,
+            string_bytes: MAX_JSON_STRING_BYTES,
+            approx_bytes: 0,
+        }
+    }
+
+    fn take_node(&mut self) -> boa_engine::JsResult<()> {
+        self.nodes = self.nodes.checked_sub(1).ok_or_else(|| {
+            JsNativeError::range().with_message(format!(
+                "ctx.emit() fields exceed maximum total value count ({MAX_JSON_NODES})"
+            ))
+        })?;
+        self.approx_bytes += std::mem::size_of::<Value>();
+        Ok(())
+    }
+
+    fn take_string(&mut self, s: &boa_engine::JsString) -> boa_engine::JsResult<String> {
+        // `len()` counts UTF-16 units, so check it before copying and the UTF-8 size after.
+        let too_long = || {
+            JsNativeError::range().with_message(format!(
+                "ctx.emit() fields exceed maximum total string size ({MAX_JSON_STRING_BYTES} bytes)"
+            ))
+        };
+        if s.len() > self.string_bytes {
+            return Err(too_long().into());
+        }
+        let out = s.to_std_string_escaped();
+        self.string_bytes = self
+            .string_bytes
+            .checked_sub(out.len())
+            .ok_or_else(too_long)?;
+        self.approx_bytes += out.len();
+        Ok(out)
+    }
+
+    /// `BTreeMap` allocates whole nodes of 11 entries, so even a one-field object costs one.
+    fn add_map(&mut self, entries: usize) {
+        let node = 11 * (std::mem::size_of::<String>() + std::mem::size_of::<Value>());
+        self.approx_bytes += entries.div_ceil(11) * node;
+    }
+}
+
 /// Safe, bounded, cycle-detecting conversion from a Boa `JsValue` to `serde_json::Value`.
 ///
 /// Unlike Boa 0.20's `JsValue::to_json`, this never panics on `undefined`, never stack-overflows
@@ -172,7 +433,9 @@ fn js_value_to_json(
     ctx: &mut Context,
     depth: usize,
     seen: &mut HashSet<usize>,
+    budget: &mut JsonBudget,
 ) -> boa_engine::JsResult<Option<Value>> {
+    budget.take_node()?;
     match val {
         JsValue::Null => Ok(Some(Value::Null)),
         JsValue::Undefined | JsValue::Symbol(_) => Ok(None),
@@ -189,7 +452,7 @@ fn js_value_to_json(
                 Ok(Some(Value::Null))
             }
         }
-        JsValue::String(s) => Ok(Some(Value::String(s.to_std_string_escaped()))),
+        JsValue::String(s) => Ok(Some(Value::String(budget.take_string(s)?))),
         JsValue::BigInt(_) => Err(JsNativeError::typ()
             .with_message("cannot serialize BigInt in ctx.emit()")
             .into()),
@@ -231,7 +494,7 @@ fn js_value_to_json(
                     let mut err = None;
                     for i in 0..len {
                         match obj.get(i, ctx) {
-                            Ok(elem) => match js_value_to_json(&elem, ctx, depth + 1, seen) {
+                            Ok(elem) => match js_value_to_json(&elem, ctx, depth + 1, seen, budget) {
                                 Ok(Some(v)) => arr.push(v),
                                 Ok(None) => arr.push(Value::Null),
                                 Err(e) => {
@@ -262,7 +525,13 @@ fn js_value_to_json(
                         let mut err = None;
                         for key in keys {
                             let key_str = match &key {
-                                PropertyKey::String(s) => s.to_std_string_escaped(),
+                                PropertyKey::String(s) => match budget.take_string(s) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        err = Some(e);
+                                        break;
+                                    }
+                                },
                                 PropertyKey::Index(idx) => idx.get().to_string(),
                                 PropertyKey::Symbol(_) => continue,
                             };
@@ -280,7 +549,7 @@ fn js_value_to_json(
                             }
                             match obj.get(key, ctx) {
                                 Ok(prop_val) => {
-                                    match js_value_to_json(&prop_val, ctx, depth + 1, seen) {
+                                    match js_value_to_json(&prop_val, ctx, depth + 1, seen, budget) {
                                         Ok(Some(v)) => {
                                             map.insert(key_str, v);
                                         }
@@ -299,7 +568,10 @@ fn js_value_to_json(
                         }
                         match err {
                             Some(e) => Err(e),
-                            None => Ok(Some(Value::Object(map))),
+                            None => {
+                                budget.add_map(map.len());
+                                Ok(Some(Value::Object(map)))
+                            }
                         }
                     }
                     Err(e) => Err(e),
@@ -432,6 +704,9 @@ pub struct ScriptOptionDecl {
     pub description: String,
     #[serde(default)]
     pub default: Value,
+    /// Allowed values offered to the user; empty means free-form (same as native decoders).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -463,22 +738,29 @@ pub struct ScriptDecoder {
 pub struct ScriptRunOutput {
     pub frames: Vec<DecodedFrame>,
     pub logs: Vec<String>,
+    /// Set when the run stopped early at an output limit. `frames` then holds everything emitted
+    /// before the limit; the same message is also appended to `logs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation: Option<ScriptDiagnostic>,
 }
 
 impl ScriptDecoder {
     /// Validate a JavaScript decoder source string, extract `meta`, and confirm `decode` is callable.
     pub fn compile(source: impl Into<String>) -> Result<Self> {
-        let source = source.into();
-        let normalized = normalize_script_source(&source);
-        let mut ctx = create_sandboxed_context(COMPILE_LOOP_ITERATION_LIMIT);
+        Self::compile_with_limits(source.into(), COMPILE_LIMITS)
+    }
 
-        ctx.eval(Source::from_bytes(normalized.as_bytes()))
-            .map_err(|e| ScriptError::Js(e.to_string()))?;
+    fn compile_with_limits(source: String, limits: ExecutionLimits) -> Result<Self> {
+        let normalized = normalize_script_source(&source);
+        let to_js_error = |e: boa_engine::JsError| ScriptError::Js(describe_js_error(&e));
+        let mut ctx = create_sandboxed_context(limits).map_err(to_js_error)?;
+        let deadline = Deadline::start(limits.wall_clock);
+
+        eval_with_deadline(&mut ctx, normalized.as_bytes(), deadline).map_err(to_js_error)?;
 
         // Check `typeof decode === "function"`
-        let decode_fn = ctx
-            .eval(Source::from_bytes(b"typeof decode === 'function'"))
-            .map_err(|e| ScriptError::Js(e.to_string()))?;
+        let decode_fn = eval_with_deadline(&mut ctx, b"typeof decode === 'function'", deadline)
+            .map_err(to_js_error)?;
         if !decode_fn.to_boolean() {
             return Err(ScriptError::InvalidMeta(
                 "script must define a top-level `function decode(ctx)`".into(),
@@ -486,11 +768,12 @@ impl ScriptDecoder {
         }
 
         // Extract `meta` as JSON
-        let meta_json_val = ctx
-            .eval(Source::from_bytes(
-                b"(typeof meta !== 'undefined' ? JSON.stringify(meta) : null)",
-            ))
-            .map_err(|e| ScriptError::Js(e.to_string()))?;
+        let meta_json_val = eval_with_deadline(
+            &mut ctx,
+            b"(typeof meta !== 'undefined' ? JSON.stringify(meta) : null)",
+            deadline,
+        )
+        .map_err(to_js_error)?;
 
         let meta_str = meta_json_val
             .as_string()
@@ -523,12 +806,26 @@ impl ScriptDecoder {
     }
 
     /// Execute the JS decoder or HLA against `capture` (and optional `upstream_frames` for HLAs).
+    ///
+    /// A script that reaches an output limit still returns `Ok` with the frames it produced; check
+    /// [`ScriptRunOutput::truncation`].
     pub fn run(
         &self,
         capture: &CaptureStore,
         channels: &BTreeMap<String, usize>,
         options: &BTreeMap<String, Value>,
         upstream_frames: &[DecodedFrame],
+    ) -> Result<ScriptRunOutput> {
+        self.run_with_limits(capture, channels, options, upstream_frames, RUN_LIMITS)
+    }
+
+    fn run_with_limits(
+        &self,
+        capture: &CaptureStore,
+        channels: &BTreeMap<String, usize>,
+        options: &BTreeMap<String, Value>,
+        upstream_frames: &[DecodedFrame],
+        limits: ExecutionLimits,
     ) -> Result<ScriptRunOutput> {
         // Validate required channels for raw protocol decoders
         for ch_decl in &self.meta.channels {
@@ -548,21 +845,23 @@ impl ScriptDecoder {
             resolved_options.insert(k.clone(), v.clone());
         }
 
-        let started = Instant::now();
-        let mut js = create_sandboxed_context(RUN_LOOP_ITERATION_LIMIT);
+        let mut js = create_sandboxed_context(limits)
+            .map_err(|e| ScriptError::Js(describe_js_error(&e)))?;
+        let deadline = Deadline::start(limits.wall_clock);
         let normalized = normalize_script_source(&self.source);
 
         // Evaluate user decoder script
-        js.eval(Source::from_bytes(normalized.as_bytes()))
-            .map_err(|e| ScriptError::Runtime {
-                message: e.to_string(),
+        eval_with_deadline(&mut js, normalized.as_bytes(), deadline).map_err(|e| {
+            ScriptError::Runtime {
+                message: describe_js_error(&e),
                 logs: Vec::new(),
-            })?;
+            }
+        })?;
 
         // Shared Rust state accessed by JS host callbacks (only live during this `run` call).
-        let capture_rc = Rc::new(capture.clone());
+        let loan = CaptureLoan::new(capture);
         let channel_map_rc = Rc::new(channels.clone());
-        let emitted: Rc<RefCell<Vec<DecodedFrame>>> = Rc::new(RefCell::new(Vec::new()));
+        let emitted: Rc<RefCell<EmittedFrames>> = Rc::default();
         let logs: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
 
         // Helper: resolve channel name or numeric index inside JS callbacks
@@ -593,11 +892,12 @@ impl ScriptDecoder {
         };
 
         // `ctx.edges(channel, start?, end?, maxEdges?) -> [{ sample, level }, ...]`
-        let cap_edges = Rc::clone(&capture_rc);
+        let cap_edges = Rc::clone(&loan.handle);
         let ch_edges = Rc::clone(&channel_map_rc);
+        let max_edges_per_call = limits.max_edges;
         let edges_fn = unsafe {
             NativeFunction::from_closure(move |_this, args, js_ctx| {
-                check_execution_deadline(started)?;
+                deadline.check()?;
                 let ch_arg = args.get_or_undefined(0);
                 let ch_idx = resolve_ch(ch_arg, &ch_edges)?;
 
@@ -613,7 +913,7 @@ impl ScriptDecoder {
                         v,
                         "ctx.edges() end must be a non-negative finite number",
                     )?,
-                    _ => cap_edges.sample_count(),
+                    _ => u64::MAX, // clamped to the capture length by `edges_in_range`
                 };
                 let max_edges = match args.get(3) {
                     Some(v) if !v.is_undefined() && !v.is_null() => Some(parse_non_neg_u64(
@@ -627,28 +927,37 @@ impl ScriptDecoder {
                     return Ok(JsArray::new(js_ctx).into());
                 }
 
-                let edges = cap_edges
-                    .edges_in_range(ch_idx, start, end, max_edges)
-                    .map_err(|e| JsNativeError::error().with_message(e.to_string()))?;
-
-                let json = serde_json::to_value(&edges)
-                    .map_err(|e| JsNativeError::error().with_message(e.to_string()))?;
-                JsValue::from_json(&json, js_ctx)
+                // Ask for one edge beyond the cap to tell "exactly at the cap" from "too many".
+                let limit = max_edges.unwrap_or(usize::MAX).min(max_edges_per_call + 1);
+                let edges = cap_edges.with(|cap| {
+                    cap.edges_in_range(ch_idx, start, end, Some(limit))
+                        .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+                })?;
+                if edges.len() > max_edges_per_call {
+                    return Err(JsNativeError::range()
+                        .with_message(format!(
+                            "ctx.edges() matched more than {max_edges_per_call} edges; read the \
+                             capture in windows with ctx.edges(ch, start, end), or pass a \
+                             maxEdges of at most {max_edges_per_call}"
+                        ))
+                        .into());
+                }
+                Ok(edges_to_js(&edges, js_ctx))
             })
         };
 
         // `ctx.sampleAt(channel, sampleIndex) -> 0 | 1`
-        let cap_sample = Rc::clone(&capture_rc);
+        let cap_sample = Rc::clone(&loan.handle);
         let ch_sample = Rc::clone(&channel_map_rc);
         let sample_at_fn = unsafe {
             NativeFunction::from_closure(move |_this, args, _js_ctx| {
-                check_execution_deadline(started)?;
+                deadline.check()?;
                 let ch_idx = resolve_ch(args.get_or_undefined(0), &ch_sample)?;
                 let sample = parse_non_neg_u64(
                     args.get_or_undefined(1),
                     "ctx.sampleAt() sampleIndex must be a non-negative finite number",
                 )?;
-                let count = cap_sample.sample_count();
+                let count = cap_sample.with(|cap| Ok(cap.sample_count()))?;
                 if (count > 0 && sample >= count) || (count == 0 && sample > 0) {
                     return Err(JsNativeError::range()
                         .with_message(format!(
@@ -656,23 +965,24 @@ impl ScriptDecoder {
                         ))
                         .into());
                 }
-                let level = cap_sample
-                    .sample_at(ch_idx, sample)
-                    .map_err(|e| JsNativeError::error().with_message(e.to_string()))?;
+                let level = cap_sample.with(|cap| {
+                    cap.sample_at(ch_idx, sample)
+                        .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+                })?;
                 Ok(JsValue::from(level))
             })
         };
 
         // `ctx.sampleMaskAt(sampleIndex) -> bitmask (up to 53 bits)`
-        let cap_mask = Rc::clone(&capture_rc);
+        let cap_mask = Rc::clone(&loan.handle);
         let sample_mask_at_fn = unsafe {
             NativeFunction::from_closure(move |_this, args, _js_ctx| {
-                check_execution_deadline(started)?;
+                deadline.check()?;
                 let sample = parse_non_neg_u64(
                     args.get_or_undefined(0),
                     "ctx.sampleMaskAt() sampleIndex must be a non-negative finite number",
                 )?;
-                let count = cap_mask.sample_count();
+                let count = cap_mask.with(|cap| Ok(cap.sample_count()))?;
                 if (count > 0 && sample >= count) || (count == 0 && sample > 0) {
                     return Err(JsNativeError::range()
                         .with_message(format!(
@@ -680,7 +990,10 @@ impl ScriptDecoder {
                         ))
                         .into());
                 }
-                let masked = cap_mask.sample_mask_at(sample) & JS_SAFE_MASK_53;
+                let masked = cap_mask.with(|cap| {
+                    cap.try_sample_mask_at(sample)
+                        .map_err(|e| JsNativeError::error().with_message(e.to_string()).into())
+                })? & JS_SAFE_MASK_53;
                 let val = i32::try_from(masked)
                     .map(JsValue::from)
                     .unwrap_or_else(|_| JsValue::from(masked as f64));
@@ -690,15 +1003,29 @@ impl ScriptDecoder {
 
         // `ctx.emit({ start, end, type?, frame_type?, label, fields?, row?, severity? })`
         let emitted_ref = Rc::clone(&emitted);
+        let max_frames = limits.max_frames;
         let emit_fn = unsafe {
             NativeFunction::from_closure(move |_this, args, js_ctx| {
-                check_execution_deadline(started)?;
-                if emitted_ref.borrow().len() >= MAX_EMITTED_FRAMES {
-                    return Err(JsNativeError::range()
-                        .with_message(format!(
-                            "exceeded maximum emitted frames ({MAX_EMITTED_FRAMES})"
-                        ))
-                        .into());
+                deadline.check()?;
+                {
+                    let mut out = emitted_ref.borrow_mut();
+                    let limit = if out.frames.len() >= max_frames {
+                        Some(format!("{max_frames} frames"))
+                    } else if out.approx_bytes >= MAX_EMITTED_BYTES {
+                        Some(format!("{} MiB of frame data", MAX_EMITTED_BYTES >> 20))
+                    } else {
+                        None
+                    };
+                    if let Some(limit) = limit {
+                        let message = format!(
+                            "output truncated: decoder reached the limit of {limit}; \
+                             kept the first {} frames",
+                            out.frames.len()
+                        );
+                        out.truncation = Some(message.clone());
+                        // Not catchable by the script, so decoding stops here.
+                        return Err(JsNativeError::runtime_limit().with_message(message).into());
+                    }
                 }
 
                 let val = args.get_or_undefined(0);
@@ -796,11 +1123,12 @@ impl ScriptDecoder {
 
                 let fields_raw = js_obj.get(js_string!("fields"), js_ctx)?;
                 let mut fields = BTreeMap::new();
+                let mut budget = JsonBudget::new();
                 if !fields_raw.is_undefined() && !fields_raw.is_null() {
                     let mut seen = HashSet::new();
                     let top_ptr = js_obj.as_ref() as *const _ as *const () as usize;
                     seen.insert(top_ptr);
-                    match js_value_to_json(&fields_raw, js_ctx, 0, &mut seen)? {
+                    match js_value_to_json(&fields_raw, js_ctx, 0, &mut seen, &mut budget)? {
                         Some(Value::Object(map)) => {
                             for (k, v) in map {
                                 fields.insert(k, v);
@@ -814,7 +1142,12 @@ impl ScriptDecoder {
                     }
                 }
 
-                emitted_ref.borrow_mut().push(DecodedFrame {
+                let mut out = emitted_ref.borrow_mut();
+                out.approx_bytes += std::mem::size_of::<DecodedFrame>()
+                    + frame_type.len()
+                    + label.len()
+                    + budget.approx_bytes;
+                out.frames.push(DecodedFrame {
                     start_sample,
                     end_sample,
                     frame_type,
@@ -832,9 +1165,8 @@ impl ScriptDecoder {
         let logs_ref = Rc::clone(&logs);
         let log_fn = unsafe {
             NativeFunction::from_closure(move |_this, args, js_ctx| {
-                check_execution_deadline(started)?;
-                let mut log_vec = logs_ref.borrow_mut();
-                if log_vec.len() < MAX_LOG_ENTRIES {
+                deadline.check()?;
+                if logs_ref.borrow().len() < MAX_LOG_ENTRIES {
                     let msg = if args.is_empty() {
                         String::new()
                     } else if args.len() == 1 {
@@ -848,7 +1180,10 @@ impl ScriptDecoder {
                         }
                         parts.join(" ")
                     };
-                    log_vec.push(truncate_chars(&msg, MAX_LOG_LINE_CHARS));
+                    // Borrow only now: `to_string` above may run script code that logs again.
+                    logs_ref
+                        .borrow_mut()
+                        .push(truncate_chars(&msg, MAX_LOG_LINE_CHARS));
                 }
                 Ok(JsValue::undefined())
             })
@@ -925,25 +1260,43 @@ impl ScriptDecoder {
         js.register_global_property(js_string!("__bb_ctx"), ctx_obj, Attribute::all())
             .map_err(|e| ScriptError::Js(e.to_string()))?;
 
-        let ret = js
-            .eval(Source::from_bytes(b"decode(__bb_ctx)"))
-            .map_err(|e| ScriptError::Runtime {
-                message: e.to_string(),
-                logs: logs.borrow().clone(),
-            })?;
+        let result = eval_with_deadline(&mut js, b"decode(__bb_ctx)", deadline);
 
-        if ret.is_promise() {
-            return Err(ScriptError::Runtime {
-                message:
-                    "async decode(ctx) is not supported; define a synchronous function decode(ctx)"
-                        .into(),
-                logs: logs.borrow().clone(),
-            });
+        let mut logs = std::mem::take(&mut *logs.borrow_mut());
+        let emitted = std::mem::take(&mut *emitted.borrow_mut());
+        match result {
+            Ok(ret) if ret.is_promise() => {
+                return Err(ScriptError::Runtime {
+                    message:
+                        "async decode(ctx) is not supported; define a synchronous function decode(ctx)"
+                            .into(),
+                    logs,
+                })
+            }
+            // Reaching an output limit stops the script but keeps what it produced.
+            Err(e) if emitted.truncation.is_none() => {
+                return Err(ScriptError::Runtime {
+                    message: describe_js_error(&e),
+                    logs,
+                })
+            }
+            _ => {}
         }
 
-        let frames = emitted.borrow().clone();
-        let logs = logs.borrow().clone();
-        Ok(ScriptRunOutput { frames, logs })
+        let truncation = emitted.truncation.map(|message| {
+            logs.push(message.clone());
+            ScriptDiagnostic {
+                kind: "truncated".into(),
+                message,
+                line: None,
+                column: None,
+            }
+        });
+        Ok(ScriptRunOutput {
+            frames: emitted.frames,
+            logs,
+            truncation,
+        })
     }
 }
 
@@ -1336,7 +1689,7 @@ export function decode(ctx) {
     fn emit_caps_frames_and_label_length() {
         let store = CaptureStore::with_default_channels(1_000_000, 1).unwrap();
 
-        // Exceeding MAX_EMITTED_FRAMES (25,000)
+        // More frames than the old 25,000 cap are all kept.
         let spam = ScriptDecoder::compile(
             r#"
             const meta = { id: "frame-spam" };
@@ -1348,13 +1701,26 @@ export function decode(ctx) {
             "#,
         )
         .unwrap();
-        let err = spam
+        let out = spam
             .run(&store, &BTreeMap::new(), &BTreeMap::new(), &[])
-            .unwrap_err();
-        assert!(
-            matches!(err, ScriptError::Runtime { ref message, .. } if message.contains("exceeded maximum emitted frames (25000)")),
-            "unexpected error: {err:?}"
-        );
+            .unwrap();
+        assert_eq!(out.frames.len(), 25_005);
+        assert!(out.truncation.is_none());
+
+        // Reaching the cap stops the script but keeps what it emitted, and says so.
+        let limits = ExecutionLimits {
+            max_frames: 100,
+            ..RUN_LIMITS
+        };
+        let out = spam
+            .run_with_limits(&store, &BTreeMap::new(), &BTreeMap::new(), &[], limits)
+            .unwrap();
+        assert_eq!(out.frames.len(), 100);
+        assert_eq!(out.frames[99].start_sample, 99);
+        let truncation = out.truncation.expect("truncation must be reported");
+        assert_eq!(truncation.kind, "truncated");
+        assert!(truncation.message.contains("100 frames"), "{truncation:?}");
+        assert_eq!(out.logs, vec![truncation.message]);
 
         // Label length truncation at 1024 chars
         let long_label = ScriptDecoder::compile(
@@ -1699,6 +2065,200 @@ export function decode(ctx) {
             .unwrap();
         assert_eq!(out.frames[0].fields["sum"], json!(200000));
     }
+
+    /// Limits small enough for unoptimised test builds.
+    const TEST_LIMITS: ExecutionLimits = ExecutionLimits {
+        wall_clock: Duration::from_millis(300),
+        instructions: 2_000_000,
+        loop_iterations: u64::MAX,
+        max_frames: 1_000,
+        max_edges: 100,
+    };
+
+    fn run_body(body: &str, limits: ExecutionLimits) -> Result<ScriptRunOutput> {
+        let mut store = CaptureStore::with_default_channels(1_000_000, 1).unwrap();
+        store.fill_range(0, 0, 1_000, false).unwrap();
+        for s in (0..1_000).step_by(2) {
+            store.set_sample(0, s, true).unwrap();
+        }
+        let src = format!("const meta = {{ id: 't' }};\nfunction decode(ctx) {{\n{body}\n}}");
+        let ch = [("sig".to_string(), 0usize)].into_iter().collect();
+        ScriptDecoder::compile(src)
+            .unwrap()
+            .run_with_limits(&store, &ch, &BTreeMap::new(), &[], limits)
+    }
+
+    const FIB: &str = "function f(n) { return n < 2 ? n : f(n - 1) + f(n - 2); }";
+
+    fn assert_stopped(name: &str, result: Result<ScriptRunOutput>, started: Instant, why: &str) {
+        let err = result.expect_err(name).to_string();
+        assert!(err.contains(why), "{name}: expected '{why}', got '{err}'");
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{name} took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn pure_js_without_host_calls_hits_the_wall_clock_deadline() {
+        let limits = ExecutionLimits {
+            instructions: usize::MAX,
+            ..TEST_LIMITS
+        };
+        for (name, body) in [
+            ("nested loops", "for (;;) for (let j = 0; j < 1000; j++) {}".to_string()),
+            (
+                "loops split over calls",
+                "function g() { for (let j = 0; j < 1e5; j++) {} } for (;;) g();".to_string(),
+            ),
+            ("exponential recursion", format!("{FIB} f(60);")),
+            (
+                "try/catch around host calls",
+                "for (;;) { try { for (;;) ctx.sampleAt('sig', 0); } catch (e) {} }".to_string(),
+            ),
+        ] {
+            let t = Instant::now();
+            assert_stopped(name, run_body(&body, limits), t, "wall-clock timeout");
+        }
+    }
+
+    #[test]
+    fn code_inside_builtin_callbacks_hits_the_instruction_budget() {
+        for (name, body) in [
+            ("forEach", format!("{FIB} [1].forEach(() => f(60));")),
+            ("sort", format!("{FIB} [2, 1].sort(() => f(60));")),
+            ("getter", format!("{FIB} const o = {{ get x() {{ return f(60); }} }}; o.x;")),
+            ("eval", format!("eval('{FIB} f(60)')")),
+            (
+                "generator",
+                format!("{FIB} function* g() {{ yield f(60); }} for (const x of g()) {{}}"),
+            ),
+        ] {
+            // The deadline alone never fires here, so leave only the instruction budget.
+            let limits = ExecutionLimits {
+                wall_clock: Duration::from_secs(3_600),
+                ..TEST_LIMITS
+            };
+            let t = Instant::now();
+            assert_stopped(name, run_body(&body, limits), t, "instruction budget");
+        }
+    }
+
+    #[test]
+    fn expensive_top_level_code_is_bounded_during_compile() {
+        for (body, limits, why) in [
+            (
+                format!("{FIB} f(60);"),
+                ExecutionLimits { instructions: usize::MAX, ..TEST_LIMITS },
+                "wall-clock timeout",
+            ),
+            (format!("{FIB} [1].forEach(() => f(60));"), TEST_LIMITS, "instruction budget"),
+        ] {
+            let src = format!("const meta = {{ id: 't' }}; {body} function decode(ctx) {{}}");
+            let err = ScriptDecoder::compile_with_limits(src, limits).unwrap_err();
+            assert!(err.to_string().contains(why), "expected '{why}', got '{err}'");
+        }
+    }
+
+    #[test]
+    fn limit_reached_inside_promise_is_an_error_not_a_panic() {
+        let limits = ExecutionLimits { loop_iterations: 1_000, ..TEST_LIMITS };
+        let err = run_body("new Promise(() => { while (true) {} });", limits).unwrap_err();
+        assert!(err.to_string().contains("Promise or async callback"), "{err}");
+
+        // Frames emitted before the cap survive even when it is reached inside a Promise.
+        let limits = ExecutionLimits { max_frames: 3, ..TEST_LIMITS };
+        let out = run_body(
+            "new Promise(() => { for (let i = 0; ; i++) ctx.emit({ start: i }); });",
+            limits,
+        )
+        .unwrap();
+        assert_eq!(out.frames.len(), 3);
+        assert!(out.truncation.is_some());
+    }
+
+    #[test]
+    fn edges_beyond_the_cap_ask_for_a_range_and_smaller_queries_still_work() {
+        // The test signal has 999 edges; TEST_LIMITS allows 100 per call.
+        for call in ["ctx.edges('sig')", "ctx.edges('sig', 0, 1000, 500)"] {
+            let err = run_body(&format!("{call};"), TEST_LIMITS).unwrap_err().to_string();
+            assert!(err.contains("more than 100 edges"), "{call}: {err}");
+            assert!(err.contains("ctx.edges(ch, start, end)"), "{call}: {err}");
+        }
+        let out = run_body(
+            "ctx.log(ctx.edges('sig', 0, 1000, 100).length, ctx.edges('sig', 0, 51).length);
+             ctx.log(JSON.stringify(ctx.edges('sig', 0, 3)));",
+            TEST_LIMITS,
+        )
+        .unwrap();
+        assert_eq!(
+            out.logs,
+            vec!["100 50", r#"[{"sample":1,"level":0},{"sample":2,"level":1}]"#]
+        );
+    }
+
+    #[test]
+    fn emit_bounds_shared_object_graphs_and_string_volume() {
+        // 8 levels of 64 references to one array expand to 64^8 values when copied as a tree.
+        let err = run_body(
+            "let a = [1];
+             for (let i = 0; i < 8; i++) a = new Array(64).fill(a);
+             ctx.emit({ start: 0, end: 1, fields: { a } });",
+            TEST_LIMITS,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("total value count"), "{err}");
+
+        let err = run_body(
+            "ctx.emit({ start: 0, end: 1, fields: { s: 'x'.repeat(2 * 1024 * 1024) } });",
+            TEST_LIMITS,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("total string size"), "{err}");
+    }
+
+    #[test]
+    fn log_argument_that_logs_while_being_stringified_does_not_panic() {
+        let out = run_body(
+            "ctx.log({ toString() { ctx.log('inner'); return 'outer'; } });",
+            TEST_LIMITS,
+        )
+        .unwrap();
+        assert_eq!(out.logs, vec!["inner", "outer"]);
+    }
+
+    #[test]
+    fn host_callbacks_read_the_callers_capture_and_lose_access_when_the_loan_ends() {
+        let store = CaptureStore::with_default_channels(1_000_000, 1).unwrap();
+        let loan = CaptureLoan::new(&store);
+        let handle = Rc::clone(&loan.handle);
+        assert!(handle.with(|cap| Ok(std::ptr::eq(cap, &store))).unwrap());
+        drop(loan);
+        assert!(handle.with(|_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn option_choices_are_accepted_and_omitted_when_empty() {
+        let dec = ScriptDecoder::compile(
+            r#"
+            const meta = {
+                id: "choices",
+                options: [
+                    { id: "parity", default: "none", choices: ["none", "even", "odd"] },
+                    { id: "baud", default: 9600 }
+                ]
+            };
+            function decode(ctx) {}
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            dec.meta.options[0].choices,
+            vec![json!("none"), json!("even"), json!("odd")]
+        );
+        assert!(dec.meta.options[1].choices.is_empty());
+        let meta = serde_json::to_value(&dec.meta).unwrap();
+        assert!(meta["options"][1].get("choices").is_none());
+    }
 }
-
-
