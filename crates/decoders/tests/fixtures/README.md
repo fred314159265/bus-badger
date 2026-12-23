@@ -43,6 +43,8 @@ the commit above), so they are redistributed here as public-domain material.
 | `onewire/owdir.sr` | `onewire/owfs/owdir.sr` | same setup, Search ROM bus enumeration | `1a000d302fc0fd0073ab1d75ca79602a971575391cbfe0bd5b29fc7cebb61030` |
 | `onewire/ds28ea00.sr` | `onewire/owfs/ds28ea00.sr` | same setup, DS28EA00 temperature read | `2dd2de938bfd33e9e630b6bd52f8b9e9d9a35a56e233afb26dce822a9e5dee37` |
 | `onewire/2xds18b20.sr` | `onewire/ds18b20/2xds18b20.sr` | two DS18B20 on an STM32F103 bit-banged master, Saleae Logic clone @ 1 MHz | `8f9c7fe5e016e157974631f9ee41abdb2d368c99ed67d22da3c90f2639f2a2b4` |
+| `i2s/2ch-32bit-8khz.sr` | `i2s/2ch-32bit-8khz/2ch-32bit-8khz.sr` | I2S master playing a speech recording on one channel (the other disconnected), 32-bit slots at 8 kHz, EE Electronics ESLA201A @ 12 MHz | `f2bbf92c5254a308287111046e99183aaf53361a70bd910f3649e39ea2026f90` |
+| `i2s/2ch-32bit-8khz-no-samplerate.sr` | `i2s/2ch-32bit-8khz/2ch-32bit-8khz-no-samplerate.sr` | the first tenth of the same recording, saved without a sample rate in its metadata | `4c1ac7ef52efa2a69bbf5043d73a1dd98ef42a3b77c7d98667d7ecb27fdae2d9` |
 
 ## Demo capture (`demo/demo_mixed_4mhz.sr`)
 
@@ -92,6 +94,8 @@ To regenerate: `python3 tools/regen_goldens.py /path/to/sigrok-test` (commit abo
   "compare_from": 253,        // optional: oracle events before this sample have no counterpart
   "compare_from_reason": "…", //           and why
   "compare_until": 94351,     // optional: the dump was truncated to keep the file small
+  "oracle_digest": { "events": 16932, "fnv1a64": "…" },
+                              // optional, with compare_until: count and digest of the WHOLE dump
   "events": [ ... ]           // the oracle's decoded facts, one per line
 }
 ```
@@ -113,6 +117,15 @@ them):
 | onewire | `reset` | `s` falling edge of the reset pulse, `reset_e` its rising edge, `presence` |
 | onewire | `byte` | eight link-layer bits grouped LSB-first after a reset: `s` first slot start, `last` last slot start, `v`, `cmd` (ROM command name from the oracle's network layer) |
 | onewire | `oracle_dropped_slots` | from sample `s` until the next reset the oracle discarded time slots, so it provides no bit stream there |
+| i2s | `left`, `right` | one word: `s` falling SCK edge before its first bit, `e` falling SCK edge after its last bit, `v` value |
+| i2s | `warning` | an oracle warning annotation (`text`) over `s`..`e` |
+
+`oracle_digest` lets a long dump be compared in full without storing it. It is used for the
+decoders whose positions are compared exactly (I2S): the golden file stores the first events
+as usual, plus the number of events in the whole dump and the FNV-1a 64-bit digest of all of
+them, each written as one line of canonical JSON (keys sorted, no spaces, `\n`-terminated).
+The test converts our frames into the same event shape and must arrive at the same count and
+digest.
 
 How each event is matched against Bus Badger's frames — including every place where the two
 tools deliberately differ and the position tolerances — is documented in

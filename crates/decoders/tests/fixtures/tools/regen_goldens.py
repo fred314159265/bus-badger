@@ -272,6 +272,45 @@ def convert_onewire(anns, case, network_anns):
 
 
 # ---------------------------------------------------------------------------------------------
+# I2S
+# ---------------------------------------------------------------------------------------------
+
+def convert_i2s(anns, case):
+    events = []
+    for ss, es, cls, texts in anns:
+        if cls in ("left", "right"):
+            # "Left channel: f6780000"
+            events.append({"k": cls, "s": ss, "e": es, "v": int(texts[0].rsplit(" ", 1)[1], 16)})
+        elif cls == "warnings":
+            events.append({"k": "warning", "s": ss, "e": es, "text": texts[0]})
+        else:
+            raise SystemExit(f"unexpected i2s annotation class {cls!r}")
+    return events
+
+
+# ---------------------------------------------------------------------------------------------
+# Digest of a whole dump, for cases whose golden file stores only the first events
+# ---------------------------------------------------------------------------------------------
+
+def canonical_line(event):
+    """One event as canonical JSON (sorted keys, no spaces) plus a newline."""
+    return json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n"
+
+
+def fnv1a64(data):
+    h = 0xCBF29CE484222325
+    for b in data:
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def digest_of(events):
+    text = "".join(canonical_line(e) for e in events)
+    return {"events": len(events), "fnv1a64": "%016x" % fnv1a64(text.encode("utf-8"))}
+
+
+# ---------------------------------------------------------------------------------------------
 # Case table
 # ---------------------------------------------------------------------------------------------
 # `oracle` documents how libsigrokdecode was invoked for the dump (from sigrok-test's test.conf)
@@ -409,9 +448,24 @@ CASES = [
          upstream="onewire/ds18b20/2xds18b20.sr",
          output="onewire_link/2xds18b20.output", network_output="onewire_network/2xds18b20.output",
          pd="onewire_link:owr=0", channels={"owr": 0}, options={}),
+    # ---- I2S ----
+    # Both captures are the same recording; the first is its first tenth, saved without a
+    # sample rate in its metadata. I2S is clocked, so the sample rate does not matter.
+    dict(name="i2s_2ch_32bit_8khz_no_samplerate", proto="i2s",
+         capture="i2s/2ch-32bit-8khz-no-samplerate.sr",
+         upstream="i2s/2ch-32bit-8khz/2ch-32bit-8khz-no-samplerate.sr",
+         output="i2s/2ch-32bit-8khz-no-samplerate.output", pd="i2s:sck=0:ws=1:sd=2",
+         max_events=400, digest=True,
+         channels={"sck": 0, "ws": 1, "sd": 2}, options={}),
+    dict(name="i2s_2ch_32bit_8khz", proto="i2s", capture="i2s/2ch-32bit-8khz.sr",
+         upstream="i2s/2ch-32bit-8khz/2ch-32bit-8khz.sr",
+         output="i2s/2ch-32bit-8khz.output", pd="i2s:sck=0:ws=1:sd=2",
+         max_events=400, digest=True,
+         channels={"sck": 0, "ws": 1, "sd": 2}, options={}),
 ]
 
-CONVERTERS = {"uart": convert_uart, "spi": convert_spi, "i2c": convert_i2c, "can": convert_can}
+CONVERTERS = {"uart": convert_uart, "spi": convert_spi, "i2c": convert_i2c, "can": convert_can,
+              "i2s": convert_i2s}
 
 
 def main():
@@ -455,6 +509,10 @@ def main():
             doc["compare_from"] = case["compare_from"]
             doc["compare_from_reason"] = case["compare_from_reason"]
         max_events = case.get("max_events")
+        if case.get("digest"):
+            # The whole dump is still compared: by event count and a digest over every event
+            # (see `digest_of`), while only the first `max_events` are stored in full.
+            doc["oracle_digest"] = digest_of(events)
         if max_events is not None and len(events) > max_events:
             # Keep the golden file small: only the first `max_events` oracle events are stored,
             # and the test only compares our frames that start at or before `compare_until`.

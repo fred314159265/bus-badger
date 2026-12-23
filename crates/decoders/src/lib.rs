@@ -1,6 +1,7 @@
 pub mod bitclock;
 pub mod can;
 pub mod i2c;
+pub mod i2s;
 pub mod onewire;
 pub mod registry;
 pub mod spi;
@@ -24,6 +25,7 @@ pub fn default_registry() -> DecoderRegistry {
     reg.register(i2c::I2cDecoder);
     reg.register(can::CanDecoder);
     reg.register(onewire::OneWireDecoder);
+    reg.register(i2s::I2sDecoder);
     reg
 }
 

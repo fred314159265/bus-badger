@@ -781,6 +781,122 @@ fn dallas_crc8(bytes: &[u8]) -> u8 {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Decoders compared event by event in the oracle's own shape (I2S, SWD)
+// ---------------------------------------------------------------------------------------------
+//
+// For these protocols both tools place every position on a clock edge, so there are no
+// tolerances: our frames are converted into exactly the JSON events `regen_goldens.py` writes
+// and must be equal to them. That also allows long dumps to be checked in full without storing
+// them: the golden file holds the first events plus the event count and a digest of the whole
+// dump (`oracle_digest`), and the same digest is computed over our events.
+
+fn event(pairs: &[(&str, Value)]) -> Value {
+    Value::Object(pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+}
+
+/// One event as canonical JSON: sorted keys, no spaces (the form `regen_goldens.py` digests).
+fn canonical_line(event: &Value) -> String {
+    let sorted: std::collections::BTreeMap<&String, &Value> =
+        event.as_object().expect("event is an object").iter().collect();
+    serde_json::to_string(&sorted).expect("event serialises")
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+/// Compare our events with the oracle's: the stored events one by one, then (when the golden
+/// file has one) the count and digest of the whole dump.
+fn compare_exact(golden: &Golden, actual: &[Value]) -> Result<(), String> {
+    let name = &golden.name;
+    let in_stored_part = |ev: &&Value| golden.compare_until.is_none_or(|limit| u(ev, "s") <= limit);
+    let head: Vec<&Value> = actual.iter().filter(in_stored_part).collect();
+    for (idx, (exp, act)) in golden.events.iter().zip(&head).enumerate() {
+        if canonical_line(exp) != canonical_line(act) {
+            let context = |events: &[&Value]| {
+                (idx.saturating_sub(2)..(idx + 3).min(events.len()))
+                    .map(|i| format!("      {} [{i}] {}", if i == idx { ">>" } else { "  " }, canonical_line(events[i])))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            return Err(format!(
+                "{name}: event #{idx} differs\n    oracle (libsigrokdecode):\n{}\n    bus-badger ({}):\n{}",
+                context(&golden.events.iter().collect::<Vec<_>>()),
+                golden.decoder,
+                context(&head)
+            ));
+        }
+    }
+    if golden.events.len() != head.len() {
+        let idx = golden.events.len().min(head.len());
+        return Err(format!(
+            "{name}: oracle has {} stored events, bus-badger has {} in the same span; first unmatched: oracle {:?}, bus-badger {:?}",
+            golden.events.len(),
+            head.len(),
+            golden.events.get(idx).map(canonical_line),
+            head.get(idx).map(|e| canonical_line(e)),
+        ));
+    }
+    if let Some(digest) = &golden.oracle_digest {
+        let text: String = actual.iter().map(|e| canonical_line(e) + "\n").collect();
+        let ours = format!("{:016x}", fnv1a64(text.as_bytes()));
+        if actual.len() != digest.events || ours != digest.fnv1a64 {
+            return Err(format!(
+                "{name}: the stored events match, but the whole dump does not: oracle has {} events with digest {}, bus-badger has {} events with digest {ours}",
+                digest.events,
+                digest.fnv1a64,
+                actual.len()
+            ));
+        }
+    } else {
+        assert!(golden.compare_until.is_none(), "{name}: truncated golden file without a digest");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// I2S
+// ---------------------------------------------------------------------------------------------
+
+/// Both tools: a word runs from the falling SCK edge before its first bit to the falling SCK
+/// edge after its last bit, and (with no word size configured) consists of every bit clocked
+/// between two WS changes. No deliberate differences.
+fn i2s_actual_events(frames: &[DecodedFrame]) -> Vec<Value> {
+    frames
+        .iter()
+        .map(|f| match f.frame_type.as_str() {
+            k @ ("left" | "right") => event(&[
+                ("k", k.into()),
+                ("s", f.start_sample.into()),
+                ("e", f.end_sample.into()),
+                ("v", field_u64(f, "value").into()),
+            ]),
+            // sigrok's wording for the same condition.
+            "word_length_mismatch" => event(&[
+                ("k", "warning".into()),
+                ("s", f.start_sample.into()),
+                ("e", f.end_sample.into()),
+                (
+                    "text",
+                    format!(
+                        "Received {}-bit word, expected {}-bit word",
+                        field_u64(f, "bits"),
+                        field_u64(f, "previous_bits")
+                    )
+                    .into(),
+                ),
+            ]),
+            other => panic!("unmapped i2s frame type '{other}': {f:?}"),
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------------------------------
 
@@ -850,6 +966,9 @@ fn check_case(name: &str) -> Result<(), String> {
     }
     if CAN_UNDERSAMPLED_CASES.contains(&name) {
         return check_can_undersampled_case(name).map(|_| ());
+    }
+    if golden.decoder == "i2s" {
+        return compare_exact(&golden, &i2s_actual_events(&run_decoder(&golden)));
     }
     let capture = load_capture(&golden.capture);
     let mut frames = run_decoder(&golden);
@@ -970,6 +1089,8 @@ const ONEWIRE_CASES: &[&str] = &[
     "onewire_2xds18b20",
 ];
 
+const I2S_CASES: &[&str] = &["i2s_2ch_32bit_8khz_no_samplerate", "i2s_2ch_32bit_8khz"];
+
 #[test]
 fn uart_matches_libsigrokdecode_on_real_captures() {
     check_cases(UART_CASES);
@@ -993,6 +1114,11 @@ fn can_matches_libsigrokdecode_on_real_captures() {
 #[test]
 fn onewire_matches_libsigrokdecode_on_real_captures() {
     check_cases(ONEWIRE_CASES);
+}
+
+#[test]
+fn i2s_matches_libsigrokdecode_on_real_captures() {
+    check_cases(I2S_CASES);
 }
 
 /// Pins how much of the undersampled NMEA 2000 capture is actually verified, so that the
@@ -1081,6 +1207,7 @@ fn every_golden_file_is_covered_by_a_test() {
         .chain(I2C_CASES)
         .chain(CAN_CASES)
         .chain(ONEWIRE_CASES)
+        .chain(I2S_CASES)
         .map(|s| s.to_string())
         .collect();
     covered.sort();

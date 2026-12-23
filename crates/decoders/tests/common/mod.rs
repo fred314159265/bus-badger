@@ -34,8 +34,19 @@ pub struct Golden {
     /// are compared.
     #[serde(default)]
     pub compare_until: Option<u64>,
+    /// When set, `events` holds only the first part of the oracle dump and this is the event
+    /// count and digest of the whole dump (see `tests/fixtures/README.md`).
+    #[serde(default)]
+    pub oracle_digest: Option<OracleDigest>,
     /// The oracle's decoded facts (see `tests/fixtures/README.md` for the vocabulary).
     pub events: Vec<Value>,
+}
+
+/// Event count and FNV-1a 64-bit digest of a whole oracle dump.
+#[derive(Debug, Deserialize)]
+pub struct OracleDigest {
+    pub events: usize,
+    pub fnv1a64: String,
 }
 
 pub fn golden_names() -> Vec<String> {
