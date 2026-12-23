@@ -1,0 +1,26 @@
+{
+  "name": "spi_16bit_words",
+  "decoder": "spi",
+  "capture": "spi/16bit_spi.sr",
+  "channels": {
+    "cs": 12,
+    "clk": 7,
+    "miso": 9,
+    "mosi": 8
+  },
+  "options": {
+    "word_size": 16
+  },
+  "oracle": {
+    "implementation": "libsigrokdecode (sigrok protocol decoders)",
+    "capture_source": "sigrok-dumps@0ad13477abc9:spi/wordwidths/16bit_spi.sr",
+    "expected_output_source": "sigrok-test@fc52cda196a4:decoder/test/spi/16bit_spi.output",
+    "decoder_stack": "spi:cs=12:clk=7:miso=9:mosi=8:wordsize=16",
+    "equivalent_sigrok_cli": "sigrok-cli -i spi/wordwidths/16bit_spi.sr -P spi:cs=12:clk=7:miso=9:mosi=8:wordsize=16 --protocol-decoder-samplenum -A spi",
+    "generated_by": "tools/regen_goldens.py (re-shapes the oracle dump; see README.md)"
+  },
+  "events": [
+    {"k":"transfer","s":8,"e":72,"miso":[1280],"mosi":[65283]},
+    {"k":"word","s":10,"miso":1280,"mosi":65283,"last":70}
+  ]
+}
