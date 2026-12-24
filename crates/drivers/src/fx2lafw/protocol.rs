@@ -297,6 +297,17 @@ impl Fx2CapturePlan {
             .filter(|t| !t.stages.is_empty() && t.stages.iter().any(|s| !s.conditions.is_empty()));
 
         let mut warnings = Vec::new();
+        if config.enabled_channels.is_empty() && requested_max_ch < profile.max_channels {
+            warnings.push(format!(
+                "Only channels 0 to {} of {} were captured: no channels were chosen, and the {} \
+                 records at most {requested_max_ch} at {} Hz. All channels need a sample rate of \
+                 12000000 Hz or less.",
+                requested_max_ch - 1,
+                profile.max_channels,
+                profile.model,
+                config.sample_rate
+            ));
+        }
         if let Some(ref spec) = trigger {
             let target = (!config.continuous).then_some(config.sample_count);
             let (requested, actual) = soft_pre_trigger_samples(spec, target, config.sample_rate);

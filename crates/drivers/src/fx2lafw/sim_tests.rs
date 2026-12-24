@@ -1648,3 +1648,22 @@ async fn sim_trigger_timeout_zero_waits_until_the_trigger_a_cancel_or_a_fault() 
     };
     tokio::join!(late_trigger, limited, cancelled, faults);
 }
+
+#[test]
+fn a_narrower_capture_than_the_device_allows_is_reported_unless_chosen() {
+    let warnings = |pid: u16, sample_rate: u64, channels: Vec<usize>| {
+        let cfg = CaptureConfig {
+            sample_rate,
+            sample_count: 1024,
+            enabled_channels: channels,
+            ..Default::default()
+        };
+        Fx2CapturePlan::build(lookup_profile(0x1D50, pid).unwrap(), &cfg).unwrap().warnings
+    };
+    let reduced = warnings(0x608D, 24_000_000, vec![]);
+    assert_eq!(reduced.len(), 1, "{reduced:?}");
+    assert!(reduced[0].contains("Only channels 0 to 7 of 16"), "{reduced:?}");
+    assert!(warnings(0x608D, 24_000_000, vec![0]).is_empty());
+    assert!(warnings(0x608D, 12_000_000, vec![]).is_empty());
+    assert!(warnings(0x608C, 24_000_000, vec![]).is_empty());
+}

@@ -319,6 +319,11 @@ impl DsLogicCapturePlan {
 
         let default_vth = 1.0_f32;
         let requested_vth = config.voltage_threshold.unwrap_or(default_vth);
+        if !requested_vth.is_finite() {
+            return Err(DriverError::InvalidConfig(format!(
+                "voltage threshold must be a number of volts, not {requested_vth}"
+            )));
+        }
         let (vth_volts, vth_dac) = profile.vth_to_dac(requested_vth);
 
         // Compute USB 2.0 transfer sizing matching `dsl.c:2083-2148`.
@@ -361,6 +366,36 @@ impl DsLogicCapturePlan {
         )?;
 
         let mut warnings = Vec::new();
+        let total_channels = profile.total_channels;
+        if config.enabled_channels.is_empty() && enabled_channels.len() < total_channels {
+            let mode = if channel_mode.stream { "stream" } else { "buffer" };
+            let full_rate = profile
+                .modes
+                .iter()
+                .filter(|m| {
+                    m.stream == channel_mode.stream && m.max_enabled_channels >= total_channels
+                })
+                .map(|m| m.max_samplerate)
+                .max();
+            let advice = full_rate.map_or(String::new(), |rate| {
+                format!(" All {total_channels} channels need a sample rate of {rate} Hz or less.")
+            });
+            warnings.push(format!(
+                "Only channels 0 to {} of {total_channels} were captured: no channels were chosen, \
+                 and the {} records at most {ch_num} at {} Hz in {mode} mode.{advice}",
+                ch_num - 1,
+                profile.model,
+                config.sample_rate
+            ));
+        }
+        if vth_volts != requested_vth {
+            warnings.push(format!(
+                "Voltage threshold was set to {vth_volts} V ({requested_vth} V was requested): the \
+                 {} accepts 0 to {} V.",
+                profile.model,
+                if profile.max25_vth { 2.5 } else { 5.0 }
+            ));
+        }
         if let Some(spec) = config.trigger.as_ref().filter(|t| !t.stages.is_empty()) {
             // An open-ended capture has no length to take a ratio of; like the fx2lafw driver,
             // read the ratio as a share of one second.

@@ -1531,6 +1531,55 @@ fn triggered_config(mode: CaptureMode, sample_count: u64, ratio: f32) -> Capture
 }
 
 #[test]
+fn fewer_channels_than_the_device_has_are_reported_unless_chosen() {
+    let warnings = |pid: u16, mode: CaptureMode, sample_rate: u64, channels: Vec<usize>| {
+        let cfg = CaptureConfig {
+            sample_rate,
+            sample_count: 1024,
+            mode,
+            enabled_channels: channels,
+            ..CaptureConfig::default()
+        };
+        let profile = lookup_profile(DS_VENDOR_ID, pid).unwrap();
+        DsLogicCapturePlan::build(profile, &cfg).unwrap().warnings
+    };
+    let reduced = warnings(0x0029, CaptureMode::Stream, 100_000_000, vec![]);
+    assert_eq!(reduced.len(), 1, "{reduced:?}");
+    assert!(reduced[0].contains("Only channels 0 to 2 of 16"), "{reduced:?}");
+    assert!(reduced[0].contains("20000000 Hz or less"), "{reduced:?}");
+    let plus = warnings(0x0020, CaptureMode::Buffer, 400_000_000, vec![]);
+    assert!(plus[0].contains("in buffer mode"), "{plus:?}");
+    assert!(plus[0].contains("100000000 Hz or less"), "{plus:?}");
+
+    assert!(warnings(0x0029, CaptureMode::Stream, 100_000_000, vec![0, 1, 2]).is_empty());
+    assert!(warnings(0x0029, CaptureMode::Stream, 20_000_000, vec![]).is_empty());
+    assert!(warnings(0x0029, CaptureMode::Buffer, 100_000_000, vec![]).is_empty());
+}
+
+#[test]
+fn a_threshold_outside_the_device_range_is_reported() {
+    let build = |pid: u16, volts: Option<f32>| {
+        let cfg = CaptureConfig {
+            sample_rate: 1_000_000,
+            sample_count: 1024,
+            voltage_threshold: volts,
+            ..CaptureConfig::default()
+        };
+        DsLogicCapturePlan::build(lookup_profile(DS_VENDOR_ID, pid).unwrap(), &cfg)
+    };
+    for (pid, volts, applied) in [(0x0029, 9.0, "5 V"), (0x0029, -1.0, "0 V"), (0x0031, 3.3, "2.5 V")] {
+        let warnings = build(pid, Some(volts)).unwrap().warnings;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(&format!("set to {applied} ({volts} V")), "{warnings:?}");
+    }
+    for volts in [None, Some(0.0), Some(1.65), Some(5.0)] {
+        assert!(build(0x0029, volts).unwrap().warnings.is_empty(), "{volts:?}");
+    }
+    assert!(build(0x0031, Some(2.5)).unwrap().warnings.is_empty());
+    assert!(build(0x0029, Some(f32::NAN)).is_err());
+}
+
+#[test]
 fn pre_trigger_cap_is_reported_as_a_warning_not_applied_silently() {
     let profile = lookup_profile(DS_VENDOR_ID, 0x0029).unwrap();
     let build = |cfg: &CaptureConfig| DsLogicCapturePlan::build(profile, cfg).unwrap();

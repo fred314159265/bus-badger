@@ -126,7 +126,7 @@ enum Commands {
         #[arg(long)]
         vth: Option<f32>,
 
-        /// Comma-separated 0-based channel indices to enable (e.g. `--channels 0,1,2,3`)
+        /// Comma-separated 0-based channel indices to enable (e.g. `--channels 0,1,2,3`; default: as many as the device can record at this rate)
         #[arg(long, value_delimiter = ',')]
         channels: Vec<usize>,
 
