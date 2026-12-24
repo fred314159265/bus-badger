@@ -310,6 +310,67 @@ describe("two tabs showing the same file", () => {
     await act(async () => release());
   });
 
+  async function openSecondTab(): Promise<void> {
+    fireEvent.click(screen.getByRole("button", { name: "New tab or open capture" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Open .*\.sr/ }));
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(2));
+    await act(async () => {});
+  }
+  async function saveAndCloseFirstTab(): Promise<void> {
+    fireEvent.click(screen.getAllByRole("button", { name: /^Close / })[0]);
+    fireEvent.click(await screen.findByRole("button", { name: "Save & Close" }));
+  }
+
+  it("do not overwrite what was saved from the one that is closed", async () => {
+    installSrFile("");
+    render(<App />);
+    await openDirtyFile();
+    await openSecondTab();
+    await saveAndCloseFirstTab();
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(1));
+    fakeBackend.on("pick_save_path", () => "/caps/bench.sr");
+    fakeBackend.on("save_sr_file", (args) =>
+      args.otherSavedPaths.includes(args.path) ? Promise.reject("SHARED_TARGET: taken") : null
+    );
+    await act(async () => {});
+    addMarker();
+    pressSave();
+    // Refused at first; choosing the same file in the dialog is a deliberate replacement.
+    await waitFor(() => expect(saves()).toHaveLength(3));
+    expect(saves()[1].args.otherSavedPaths).toEqual(["/caps/bench.sr"]);
+    expect(saves()[2].args.otherSavedPaths).toEqual([]);
+    await waitFor(() => expect(isDirty()).toBe(false));
+    addMarker();
+    pressSave();
+    await waitFor(() => expect(saves()).toHaveLength(4));
+    expect(saves()[3].args.otherSavedPaths).toEqual([]);
+  });
+
+  it("notice a file that was written while the save dialog was open", async () => {
+    installPartialFile();
+    const release = holdSaves();
+    fakeBackend.on("pick_save_path", () => "/caps/both.sr");
+    render(<App />);
+    await openDirtyFile();
+    pressSave();
+    await waitFor(() => expect(saves()).toHaveLength(1));
+    await openSecondTab();
+    let pick!: () => void;
+    fakeBackend.on(
+      "pick_save_path",
+      () => new Promise((resolve) => (pick = () => resolve("/caps/both.sr")))
+    );
+    pressSave();
+    await waitFor(() => expect(pick).toBeTruthy());
+    await act(async () => release());
+    fireEvent.click(screen.getAllByRole("button", { name: /^Close / })[0]);
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(1));
+    await act(async () => pick());
+    await waitFor(() => expect(saves()).toHaveLength(2));
+    expect(saves()[1].args.otherSavedPaths).toEqual(["/caps/both.sr"]);
+    await act(async () => release());
+  });
+
   it("keep the app open when no other file is chosen", async () => {
     fakeBackend.on("pick_save_path", () => null);
     await openBothAndEdit();
