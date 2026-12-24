@@ -116,6 +116,7 @@ import {
   zoomViewport,
 } from "./state/tabsStore";
 import { useCaptureController } from "./state/useCaptureController";
+import { SavedFiles } from "./state/savedFiles";
 import { useSaveController } from "./state/useSaveController";
 import {
   createDemoTab,
@@ -874,6 +875,7 @@ export function App() {
     };
   }, []);
 
+  const [savedFiles] = useState(() => new SavedFiles());
   const openSrFromPath = useCallback(
     async (path: string) => {
       const fileName = pathBasename(path);
@@ -887,6 +889,7 @@ export function App() {
         percent: 2,
       });
       try {
+        savedFiles.opening(id);
         const { tab, restoredSession, warnings } = await hydrateLoadedSrTab(id, path);
         openTab(tab);
         // File problems (assumed sample rate, skipped analog channels, ...) describe the
@@ -908,7 +911,7 @@ export function App() {
         setLoadingSr((prev) => (prev?.sessionId === id ? null : prev));
       }
     },
-    [notify, openTab, scheduleBackgroundGlitchScan]
+    [notify, openTab, savedFiles, scheduleBackgroundGlitchScan]
   );
 
   const handleOpenSrFileObject = useCallback(
@@ -1076,6 +1079,7 @@ export function App() {
   } = useSaveController({
     tabs,
     tabsRef,
+    savedFiles,
     capturingTabId,
     isTabCapturing: capture.isTabCapturing,
     updateTab,

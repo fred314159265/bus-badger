@@ -93,11 +93,11 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  // The app keeps stopping a capture that is still armed when it unmounts; those calls
+  cleanup();
+  // The app keeps stopping a capture that was still armed when it unmounted; those calls
   // would reach the next test.
   await act(async () => captures.forEach((c) => c.fail("Capture cancelled by user")));
   captures = [];
-  cleanup();
   setTauriRuntime(false);
 });
 

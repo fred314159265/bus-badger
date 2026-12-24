@@ -346,6 +346,57 @@ describe("two tabs showing the same file", () => {
     expect(saves()[3].args.otherSavedPaths).toEqual([]);
   });
 
+  it.each(["while the second one is loading", "before it is drawn"])(
+    "notice a save from the other one that ends %s",
+    async (when) => {
+      installSrFile("");
+      render(<App />);
+      await openDirtyFile();
+      const release = holdSaves();
+      pressSave();
+      await waitFor(() => expect(saves()).toHaveLength(1));
+
+      let finishLoading!: () => void;
+      const summary = {
+        sample_rate: 1_000_000,
+        sample_count: 40_000,
+        trigger_sample: null,
+        memory_bytes: 80_000,
+        session_json: null,
+        channels: [],
+      };
+      fakeBackend.on(
+        "load_sr_file",
+        (args) =>
+          new Promise((resolve) => {
+            finishLoading = () => resolve({ ...summary, session_id: args.sessionId });
+          })
+      );
+      fireEvent.click(screen.getByRole("button", { name: "New tab or open capture" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: /Open .*\.sr/ }));
+      await waitFor(() => expect(finishLoading).toBeTruthy());
+      if (when.startsWith("while")) {
+        await act(async () => release());
+        await act(async () => finishLoading());
+      } else {
+        await act(async () => {
+          finishLoading();
+          for (let i = 0; i < 40; i += 1) await Promise.resolve();
+          release();
+        });
+      }
+      await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(2));
+      fireEvent.click(screen.getAllByRole("button", { name: /^Close / })[0]);
+      await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(1));
+      await act(async () => {});
+      addMarker();
+      pressSave();
+      await waitFor(() => expect(saves()).toHaveLength(2));
+      expect(saves()[1].args.otherSavedPaths).toEqual(["/caps/bench.sr"]);
+      await act(async () => release());
+    }
+  );
+
   it("notice a file that was written while the save dialog was open", async () => {
     installPartialFile();
     const release = holdSaves();

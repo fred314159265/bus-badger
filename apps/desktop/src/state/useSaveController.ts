@@ -14,6 +14,7 @@ import { getSyntheticCapture } from "../backend/browserFallback";
 import type { CaptureTab } from "../types/studio";
 import { savedContentKey, serializeSessionJson } from "../utils/sessionFile";
 import { buildSrArchiveBytes } from "../utils/srWriter";
+import type { SavedFiles } from "./savedFiles";
 import { pathBasename } from "./tabFactory";
 import { markSaved } from "./tabsStore";
 
@@ -27,6 +28,7 @@ export type SaveResult = "saved" | "saved_but_changed" | "not_saved";
 interface SaveControllerDeps {
   tabs: CaptureTab[];
   tabsRef: MutableRefObject<CaptureTab[]>;
+  savedFiles: SavedFiles;
   capturingTabId: string | null;
   /** Current as of the call, not of the last render. */
   isTabCapturing: (tabId: string) => boolean;
@@ -47,6 +49,7 @@ function downloadBlob(blob: Blob, fileName: string): void {
 export function useSaveController({
   tabs,
   tabsRef,
+  savedFiles,
   capturingTabId,
   isTabCapturing,
   updateTab,
@@ -56,35 +59,6 @@ export function useSaveController({
   isTabCapturingRef.current = isTabCapturing;
   /** Writes run one after another, so an older one can never land on top of a newer one. */
   const lastWriteRef = useRef<Promise<unknown>>(Promise.resolve());
-  /** Every file written so far, and the tab it was saved from. */
-  const writesRef = useRef<{ tabId: string; path: string }[]>([]);
-  /** How many writes there had been when each tab was opened. */
-  const openedAtRef = useRef(new Map<string, number>());
-  useEffect(() => {
-    for (const { id } of tabs) {
-      if (!openedAtRef.current.has(id)) openedAtRef.current.set(id, writesRef.current.length);
-    }
-  }, [tabs]);
-
-  /**
-   * Files holding what was saved from other tabs; replacing one would lose that. Files of
-   * tabs closed since count only if written after `since` (a length of `writesRef`): the user
-   * cannot have known about those when choosing the destination.
-   */
-  const savedFromOtherTabs = useCallback(
-    (tabId: string, since: number): string[] => [
-      ...new Set(
-        writesRef.current
-          .filter(
-            (w, i) =>
-              w.tabId !== tabId && (i >= since || tabsRef.current.some((t) => t.id === w.tabId))
-          )
-          .map((w) => w.path)
-      ),
-    ],
-    [tabsRef]
-  );
-
   /** `tab` as written has reached the disk: record that, unless the tab has moved on. */
   const finishSave = useCallback(
     (written: CaptureTab, saved: { filePath?: string; title?: string } = {}): SaveResult => {
@@ -92,9 +66,7 @@ export function useSaveController({
       const sameData = (t: CaptureTab) => t.dataRevision === written.dataRevision;
       const unchanged = (t: CaptureTab) => sameData(t) && savedContentKey(t) === key;
       const latest = tabsRef.current.find((t) => t.id === written.id);
-      if (saved.filePath !== undefined) {
-        writesRef.current.push({ tabId: written.id, path: saved.filePath });
-      }
+      if (saved.filePath !== undefined) savedFiles.wrote(written.id, saved.filePath);
       updateTab(written.id, (t) => {
         // The file holds a capture this tab no longer shows; the next save must not
         // replace it.
@@ -104,7 +76,7 @@ export function useSaveController({
       });
       return !latest || unchanged(latest) ? "saved" : "saved_but_changed";
     },
-    [tabsRef, updateTab]
+    [savedFiles, tabsRef, updateTab]
   );
 
   // Save one tab's capture + session sidecar (a download in the browser preview).
@@ -149,13 +121,7 @@ export function useSaveController({
       try {
         const original = requested.partiallyLoaded ? requested.filePath : undefined;
         let targetPath = original || askForPath ? undefined : requested.filePath;
-        // Without a dialog, the choice dates from when the tab was opened or last saved.
-        const chosenAt = targetPath
-          ? Math.max(
-              openedAtRef.current.get(tabId) ?? 0,
-              writesRef.current.map((w) => w.tabId).lastIndexOf(tabId) + 1
-            )
-          : writesRef.current.length;
+        const chosenAt = targetPath ? savedFiles.lastInSync(tabId, targetPath) : savedFiles.now();
         if (!targetPath) {
           const base = requested.title.replace(/\.sr$/i, "");
           const defaultName = original
@@ -182,7 +148,9 @@ export function useSaveController({
           if (!stillMeant) return "ask_again";
           const sessionJson = serializeSessionJson(current, { captureFilePath: destination });
           try {
-            await saveSrFile(tabId, destination, sessionJson, savedFromOtherTabs(tabId, chosenAt));
+            const openTabIds = tabsRef.current.map((t) => t.id);
+            const taken = savedFiles.ofOtherTabs(tabId, chosenAt, openTabIds);
+            await saveSrFile(tabId, destination, sessionJson, taken);
           } catch (err) {
             if (!isSharedTargetError(err)) throw err;
             notify(
@@ -213,7 +181,7 @@ export function useSaveController({
         return "not_saved";
       }
     },
-    [finishSave, notify, savedFromOtherTabs, tabsRef]
+    [finishSave, notify, savedFiles, tabsRef]
   );
 
   const [quitAsked, setQuitAsked] = useState(false);
