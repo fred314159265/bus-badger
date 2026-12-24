@@ -1518,3 +1518,51 @@ async fn an_export_cancelled_after_its_decode_finished_still_writes_nothing() {
     assert!(csv.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------------------
+// Glitch paging, marker persistence, trigger wait
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn glitch_counts_cover_quiet_channels_behind_a_noisy_one() {
+    const NOISY: u64 = 60_000;
+    let dir = scratch_dir("glitch_paging");
+    let path = dir.join("noisy.sr");
+    let mut store = CaptureStore::with_default_channels(1_000_000, 3).unwrap();
+    let len = NOISY * 4 + 100;
+    for ch in 0..3 {
+        store.fill_range(ch, 0, len, false).unwrap();
+    }
+    for i in 0..NOISY {
+        store.set_sample(0, 10 + i * 4, true).unwrap();
+    }
+    store.set_sample(1, len - 20, true).unwrap();
+    bus_badger_core::save_sr(&store, &path).unwrap();
+
+    let mut engine = SessionEngine::with_defaults();
+    call_ok(&mut engine, "load_capture", json!({ "path": path })).await;
+    let page = |offset: u64, channels: Value| {
+        json!({ "mode": "single_sample", "offset": offset, "limit": 2000, "channels": channels })
+    };
+    let first = call_ok(&mut engine, "find_glitches", page(0, json!([]))).await;
+    assert_eq!(first["per_channel_counts"], json!({ "0": NOISY, "1": 1 }));
+    assert_eq!(first["total_matches"], NOISY + 1);
+    assert_eq!(first["pageable_matches"], 50_000);
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["truncated_channels"], json!([0]));
+    assert!(first.get("lower_bound_channels").is_none());
+
+    // The last page ends with the quiet channel's glitch, and pages do not overlap.
+    let last = call_ok(&mut engine, "find_glitches", page(48_000, json!([]))).await;
+    let glitches = last["glitches"].as_array().unwrap();
+    assert_eq!(glitches.len(), 2000);
+    assert_eq!(glitches[1999]["channel"], 1);
+    let before = call_ok(&mut engine, "find_glitches", page(46_000, json!([]))).await;
+    let start = |g: &Value| g["start_sample"].as_u64().unwrap();
+    assert_eq!(start(&before["glitches"][1999]) + 4, start(&glitches[0]));
+
+    let quiet = call_ok(&mut engine, "find_glitches", page(0, json!([1, 2]))).await;
+    assert_eq!(quiet["truncated"], false);
+    assert_eq!(quiet["total_matches"], 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

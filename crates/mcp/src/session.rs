@@ -1,6 +1,7 @@
 use bus_badger_core::{
     export_csv, export_vcd, load_sr_with_session, save_sr_with_session, CaptureStore, ChannelStats,
-    DecodedFrame, Edge, FrameSeverity, GlitchMode, GlitchPulse, PulseMeasurement, SummaryBin,
+    DecodedFrame, Edge, FrameSeverity, GlitchChannelCount, GlitchMode, GlitchPulse, GlitchScan,
+    PulseMeasurement, SummaryBin,
 };
 use bus_badger_decoders::{
     DecodeControl, DecodeProgress, DecodeRequest, DecoderMeta, DecoderRegistry, ProtocolDecoder,
@@ -195,11 +196,23 @@ pub struct TimedGlitchPulse {
 pub struct GlitchPageResult {
     pub start_sample: u64,
     pub end_sample: u64,
+    /// Sum of `per_channel_counts`; a lower bound if `lower_bound_channels` is not empty.
     pub total_matches: usize,
+    /// How many matches can be reached by paging (`offset` below this). Smaller than
+    /// `total_matches` when `truncated_channels` is not empty.
+    pub pageable_matches: usize,
     pub offset: usize,
     pub count: usize,
+    /// Whether there are matches after this page, or ones no page can reach.
     pub truncated: bool,
+    /// Matches per channel (channels without any are left out).
     pub per_channel_counts: BTreeMap<usize, usize>,
+    /// Channels with more matches than paging can reach: only their earliest are listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncated_channels: Vec<usize>,
+    /// Channels whose count stopped early, so they have more matches than counted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lower_bound_channels: Vec<usize>,
     pub glitches: Vec<TimedGlitchPulse>,
 }
 
@@ -1189,6 +1202,17 @@ impl SessionEngine {
         Ok(slot.store.find_glitches(channels, mode, max_results)?)
     }
 
+    /// Like [`SessionEngine::find_glitches`], but also reports what `max_results` left out.
+    pub fn scan_glitches(
+        &self,
+        channels: &[usize],
+        mode: GlitchMode,
+        max_results: usize,
+    ) -> Result<GlitchScan> {
+        let (_, slot) = self.active_slot_ref()?;
+        Ok(slot.store.scan_glitches_in_range(channels, mode, 0, None, max_results)?)
+    }
+
     pub fn find_glitches_paged(
         &self,
         channels: &[usize],
@@ -1204,17 +1228,26 @@ impl SessionEngine {
             .unwrap_or_else(|| store.sample_count())
             .min(store.sample_count());
 
-        // Scan up to a generous internal cap so total_matches & per_channel_counts are accurate
-        // without allocating unbounded memory on noisy clocks.
+        // Pages are cut from one result with a generous cap, so that they are consistent
+        // with each other without allocating unbounded memory on noisy clocks.
         const SCAN_CAP: usize = 50_000;
-        let all = store.find_glitches_in_range(channels, mode, start_sample, Some(s_end), SCAN_CAP)?;
-        let total_matches = all.len();
-        let mut per_channel_counts: BTreeMap<usize, usize> = BTreeMap::new();
-        for g in &all {
-            *per_channel_counts.entry(g.channel).or_insert(0) += 1;
-        }
+        let scan =
+            store.scan_glitches_in_range(channels, mode, start_sample, Some(s_end), SCAN_CAP)?;
+        let per_channel_counts: BTreeMap<usize, usize> = scan
+            .channels
+            .iter()
+            .filter(|c| c.found > 0)
+            .map(|c| (c.channel, c.found as usize))
+            .collect();
+        let channels_where = |pred: fn(&GlitchChannelCount) -> bool| -> Vec<usize> {
+            scan.channels.iter().filter(|c| pred(c)).map(|c| c.channel).collect()
+        };
+        let truncated_channels = channels_where(GlitchChannelCount::is_truncated);
+        let lower_bound_channels = channels_where(|c| c.found_is_lower_bound);
+        let pageable_matches = scan.glitches.len();
         let us_per_sample = 1_000_000.0 / store.sample_rate() as f64;
-        let page: Vec<TimedGlitchPulse> = all
+        let page: Vec<TimedGlitchPulse> = scan
+            .glitches
             .into_iter()
             .skip(offset)
             .take(limit)
@@ -1230,16 +1263,19 @@ impl SessionEngine {
             })
             .collect();
         let count = page.len();
-        let truncated = offset.saturating_add(count) < total_matches || total_matches >= SCAN_CAP;
+        let truncated = offset.saturating_add(count) < pageable_matches || scan.truncated;
 
         Ok(GlitchPageResult {
             start_sample,
             end_sample: s_end,
-            total_matches,
+            total_matches: per_channel_counts.values().sum(),
+            pageable_matches,
             offset,
             count,
             truncated,
             per_channel_counts,
+            truncated_channels,
+            lower_bound_channels,
             glitches: page,
         })
     }

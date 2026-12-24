@@ -1036,3 +1036,38 @@ function decode(ctx) {
     assert!(doc["total_frames"].as_u64().unwrap() > 1000, "{doc}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_glitches_says_when_and_where_results_are_cut_off() {
+    let dir = std::env::temp_dir().join(format!("bus_badger_cli_cut_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sr = dir.join("noisy.sr").to_string_lossy().to_string();
+    let mut store = bus_badger_core::CaptureStore::with_default_channels(1_000_000, 2).unwrap();
+    for ch in 0..2 {
+        store.fill_range(ch, 0, 1_000, false).unwrap();
+    }
+    for i in 0..50 {
+        store.set_sample(0, 10 + i * 4, true).unwrap();
+    }
+    store.set_sample(1, 900, true).unwrap();
+    bus_badger_core::save_sr(&store, &sr).unwrap();
+
+    let args = ["glitches", &sr, "--mode", "single-sample", "--limit", "10"];
+    let text = run_cli(&args);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert!(text.stdout.contains("Glitches found: 51 (10 shown"), "{}", text.stdout);
+    assert!(text.stdout.contains("first 9 of 50"), "{}", text.stdout);
+    assert!(text.stdout.contains("@900..901"), "the quiet channel is listed: {}", text.stdout);
+
+    let json = run_cli_json(&[&args[..], &["--json"]].concat());
+    assert_eq!(json["count"], 10);
+    assert_eq!(json["truncated"], true);
+    assert_eq!(json["truncated_channels"], serde_json::json!([0]));
+    assert_eq!(json["channels"][0]["found"], 50);
+    assert_eq!(json["channels"][1]["returned"], 1);
+
+    let complete = run_cli(&["glitches", &sr, "--mode", "single-sample"]);
+    assert!(complete.stdout.contains("Glitches found: 51\n"), "{}", complete.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}

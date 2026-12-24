@@ -917,7 +917,10 @@ async fn run(cli: Cli) -> Result<()> {
             let glitch_mode =
                 parse_glitch_mode(&mode, ratio, max_ns, max_samples, summary.sample_rate)?;
 
-            let glitches = engine.find_glitches(&channels, glitch_mode, limit)?;
+            let scan = engine.scan_glitches(&channels, glitch_mode, limit)?;
+            let glitches = &scan.glitches;
+            let truncated_channels: Vec<_> =
+                scan.channels.iter().filter(|c| c.is_truncated()).collect();
             if json {
                 println!(
                     "{}",
@@ -925,12 +928,40 @@ async fn run(cli: Cli) -> Result<()> {
                         "file": file,
                         "sample_rate": summary.sample_rate,
                         "count": glitches.len(),
+                        "truncated": scan.truncated,
+                        "truncated_channels":
+                            truncated_channels.iter().map(|c| c.channel).collect::<Vec<_>>(),
+                        "channels": scan.channels,
                         "glitches": glitches
                     }))?
                 );
             } else {
-                println!("Glitches found: {}", glitches.len());
-                for g in &glitches {
+                if scan.truncated {
+                    let found: u64 = scan.channels.iter().map(|c| c.found).sum();
+                    let at_least = if scan.channels.iter().any(|c| c.found_is_lower_bound) {
+                        "at least "
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "Glitches found: {at_least}{found} ({} shown, limited by --limit {limit})",
+                        glitches.len()
+                    );
+                    println!("Not all glitches are shown for:");
+                    for c in &truncated_channels {
+                        println!(
+                            "  D{:<2} ({:<10}) first {} of {}{}",
+                            c.channel,
+                            c.channel_name,
+                            c.returned,
+                            if c.found_is_lower_bound { "at least " } else { "" },
+                            c.found
+                        );
+                    }
+                } else {
+                    println!("Glitches found: {}", glitches.len());
+                }
+                for g in glitches {
                     println!(
                         "  D{:<2} ({:<10}) @{}..{} width={} samples ({:.3} us) level={}",
                         g.channel,

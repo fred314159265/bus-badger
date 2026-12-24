@@ -1526,6 +1526,9 @@ impl CaptureStore {
     /// own median pulse width so high-frequency clocks (e.g. 25 MHz SPI_CLK) are not false-flagged.
     /// Streams edges via `find_next_edge` (pyramid-accelerated) so billion-sample captures
     /// never allocate unbounded edge buffers.
+    ///
+    /// `max_results` (`0` = unlimited) is shared fairly between the channels, see
+    /// [`CaptureStore::scan_glitches_in_range`], which also reports what was left out.
     pub fn find_glitches(
         &self,
         channels: &[usize],
@@ -1535,6 +1538,7 @@ impl CaptureStore {
         self.find_glitches_in_range(channels, mode, 0, None, max_results)
     }
 
+    /// [`CaptureStore::find_glitches`] restricted to `[start_sample, end_sample)`.
     pub fn find_glitches_in_range(
         &self,
         channels: &[usize],
@@ -1543,123 +1547,247 @@ impl CaptureStore {
         end_sample: Option<u64>,
         max_results: usize,
     ) -> Result<Vec<crate::types::GlitchPulse>> {
-        use crate::types::{GlitchMode, GlitchPulse};
+        // Nobody sees the counts here, so do not count past what can be returned.
+        self.scan_glitches_counting(
+            channels,
+            mode,
+            start_sample,
+            end_sample,
+            max_results,
+            max_results as u64,
+        )
+        .map(|scan| scan.glitches)
+    }
 
-        const MEDIAN_SAMPLE_LIMIT: usize = 32_768;
+    /// Scan `[start_sample, end_sample)` for glitches and say what the result leaves out.
+    ///
+    /// Every requested channel is scanned (each once, even if listed twice; an empty list
+    /// means all). When more than `max_results` glitches exist (`0` = unlimited), the cap is
+    /// shared fairly: channels with few glitches keep all of theirs and the noisy ones split
+    /// the rest evenly, each keeping its earliest. The glitches are sorted by start sample.
+    ///
+    /// Counting stops at [`GLITCH_COUNT_LIMIT`] glitches per channel (or at `max_results` if
+    /// that is higher); such a count is marked `found_is_lower_bound`.
+    pub fn scan_glitches_in_range(
+        &self,
+        channels: &[usize],
+        mode: crate::types::GlitchMode,
+        start_sample: u64,
+        end_sample: Option<u64>,
+        max_results: usize,
+    ) -> Result<crate::types::GlitchScan> {
+        self.scan_glitches_counting(
+            channels,
+            mode,
+            start_sample,
+            end_sample,
+            max_results,
+            GLITCH_COUNT_LIMIT.max(max_results as u64),
+        )
+    }
+
+    /// `count_limit` bounds how many glitches are counted per channel; it only applies when
+    /// `max_results` does (`max_results > 0`) and must not be below it.
+    fn scan_glitches_counting(
+        &self,
+        channels: &[usize],
+        mode: crate::types::GlitchMode,
+        start_sample: u64,
+        end_sample: Option<u64>,
+        max_results: usize,
+        count_limit: u64,
+    ) -> Result<crate::types::GlitchScan> {
+        use crate::types::{GlitchChannelCount, GlitchPulse, GlitchScan};
 
         let s_end = end_sample
             .unwrap_or(self.sample_count)
             .min(self.sample_count);
+        let cap = if max_results == 0 { usize::MAX } else { max_results };
+        let count_limit = if max_results == 0 { u64::MAX } else { count_limit };
 
-        let sample_us = 1_000_000.0 / self.sample_rate as f64;
-        let mut results = Vec::new();
-        let target_channels: Vec<usize> = if channels.is_empty() {
+        let mut target_channels: Vec<usize> = if channels.is_empty() {
             (0..self.channels.len()).collect()
         } else {
             channels.to_vec()
         };
-
-        if start_sample >= s_end {
-            for &ch in &target_channels {
-                if ch >= self.channels.len() {
-                    return Err(CoreError::ChannelOutOfRange(ch, self.channels.len()));
-                }
-            }
-            return Ok(Vec::new());
+        target_channels.sort_unstable();
+        target_channels.dedup();
+        for &ch in &target_channels {
+            self.channel_info(ch)?;
         }
 
-        for ch in target_channels {
-            let info = self
-                .channels
-                .get(ch)
-                .ok_or(CoreError::ChannelOutOfRange(ch, self.channels.len()))?;
-
-            // O(1) skip for stuck / single-edge channels when pyramid is available.
-            if let Some(pyr) = &self.pyramids[ch] {
-                if pyr.total_edges() < 2 {
-                    continue;
+        let mut scans: Vec<ChannelGlitches> = Vec::with_capacity(target_channels.len());
+        for &ch in &target_channels {
+            scans.push(self.scan_channel_glitches(ch, mode, start_sample, s_end, cap, count_limit)?);
+            // A channel's share only shrinks as more channels are scanned, so the surplus can
+            // go now: about `max_results` pulses are held between channels, not that many
+            // for each of them.
+            let found: Vec<usize> = scans.iter().map(|s| s.kept.len()).collect();
+            for (scan, share) in scans.iter_mut().zip(fair_shares(&found, cap)) {
+                if share < scan.kept.len() {
+                    scan.kept.truncate(share);
+                    scan.kept.shrink_to_fit();
                 }
             }
+        }
 
-            // First edge on the whole channel: used for the full-channel median
-            // so narrow zoom windows still know the true median pulse width.
-            let Some(first_edge) = self.find_next_edge(ch, 1)? else {
-                continue;
-            };
+        let sample_us = 1_000_000.0 / self.sample_rate as f64;
+        let mut glitches = Vec::with_capacity(scans.iter().map(|s| s.kept.len()).sum());
+        let mut counts = Vec::with_capacity(scans.len());
+        for (&ch, scan) in target_channels.iter().zip(scans) {
+            let name = &self.channels[ch].name;
+            counts.push(GlitchChannelCount {
+                channel: ch,
+                channel_name: name.clone(),
+                found: scan.found,
+                returned: scan.kept.len(),
+                found_is_lower_bound: scan.found_is_lower_bound,
+            });
+            glitches.extend(scan.kept.into_iter().map(|(start, end, level)| GlitchPulse {
+                channel: ch,
+                channel_name: name.clone(),
+                start_sample: start,
+                end_sample: end,
+                width_samples: end - start,
+                width_us: (end - start) as f64 * sample_us,
+                level,
+            }));
+        }
+        glitches.sort_by_key(|g| (g.start_sample, g.channel));
+        Ok(GlitchScan {
+            truncated: counts.iter().any(GlitchChannelCount::is_truncated),
+            glitches,
+            channels: counts,
+        })
+    }
 
-            let threshold_samples: f64 = match mode {
-                GlitchMode::SingleSample => 1.0,
-                GlitchMode::MaxWidthSamples { max_samples } => max_samples.max(1) as f64,
-                GlitchMode::RuntRatio { ratio } => {
-                    let mut widths: Vec<u64> = Vec::with_capacity(256);
-                    let mut prev = first_edge;
-                    while widths.len() < MEDIAN_SAMPLE_LIMIT {
-                        let Some(next) = self.find_next_edge(ch, prev.sample + 1)? else {
-                            break;
-                        };
-                        widths.push(next.sample.saturating_sub(prev.sample));
-                        prev = next;
-                    }
-                    if widths.is_empty() {
-                        continue;
-                    }
-                    if widths.len() < 6 {
-                        1.0
-                    } else {
-                        widths.sort_unstable();
-                        let median = widths[widths.len() / 2] as f64;
-                        let r = ratio.clamp(0.01, 0.95);
-                        (median * r).floor().max(0.0)
-                    }
-                }
-            };
+    /// Scan one channel, keeping its first `keep` glitches and counting up to `count_limit`.
+    fn scan_channel_glitches(
+        &self,
+        ch: usize,
+        mode: crate::types::GlitchMode,
+        start_sample: u64,
+        s_end: u64,
+        keep: usize,
+        count_limit: u64,
+    ) -> Result<ChannelGlitches> {
+        use crate::types::GlitchMode;
 
-            if threshold_samples < 1.0 {
-                continue;
+        const MEDIAN_SAMPLE_LIMIT: usize = 32_768;
+
+        let mut out = ChannelGlitches::default();
+        if start_sample >= s_end {
+            return Ok(out);
+        }
+
+        // O(1) skip for stuck / single-edge channels when pyramid is available.
+        if let Some(pyr) = &self.pyramids[ch] {
+            if pyr.total_edges() < 2 {
+                return Ok(out);
             }
+        }
 
-            let Some(mut prev) = self.find_next_edge(ch, start_sample.max(1))? else {
-                continue;
-            };
-            while prev.sample < s_end {
-                let Some(next) = self.find_next_edge(ch, prev.sample + 1)? else {
-                    break;
-                };
-                if next.sample > s_end {
-                    break;
-                }
-                let width = next.sample.saturating_sub(prev.sample);
-                if width > 0
-                    && (width as f64) <= threshold_samples
-                    && !(matches!(mode, GlitchMode::RuntRatio { .. })
-                        && (width as f64) >= threshold_samples + 0.5)
-                {
-                    results.push(GlitchPulse {
-                        channel: ch,
-                        channel_name: info.name.clone(),
-                        start_sample: prev.sample,
-                        end_sample: next.sample,
-                        width_samples: width,
-                        width_us: width as f64 * sample_us,
-                        level: prev.level,
-                    });
-                    if max_results > 0 && results.len() >= max_results {
+        // First edge on the whole channel: used for the full-channel median
+        // so narrow zoom windows still know the true median pulse width.
+        let Some(first_edge) = self.find_next_edge(ch, 1)? else {
+            return Ok(out);
+        };
+
+        let threshold_samples: f64 = match mode {
+            GlitchMode::SingleSample => 1.0,
+            GlitchMode::MaxWidthSamples { max_samples } => max_samples.max(1) as f64,
+            GlitchMode::RuntRatio { ratio } => {
+                let mut widths: Vec<u64> = Vec::with_capacity(256);
+                let mut prev = first_edge;
+                while widths.len() < MEDIAN_SAMPLE_LIMIT {
+                    let Some(next) = self.find_next_edge(ch, prev.sample + 1)? else {
                         break;
-                    }
+                    };
+                    widths.push(next.sample.saturating_sub(prev.sample));
+                    prev = next;
                 }
-                prev = next;
+                if widths.is_empty() {
+                    return Ok(out);
+                }
+                if widths.len() < 6 {
+                    1.0
+                } else {
+                    widths.sort_unstable();
+                    let median = widths[widths.len() / 2] as f64;
+                    let r = ratio.clamp(0.01, 0.95);
+                    (median * r).floor().max(0.0)
+                }
             }
-            if max_results > 0 && results.len() >= max_results {
+        };
+
+        if threshold_samples < 1.0 {
+            return Ok(out);
+        }
+
+        let Some(mut prev) = self.find_next_edge(ch, start_sample.max(1))? else {
+            return Ok(out);
+        };
+        while prev.sample < s_end {
+            let Some(next) = self.find_next_edge(ch, prev.sample + 1)? else {
+                break;
+            };
+            if next.sample > s_end {
                 break;
             }
+            let width = next.sample.saturating_sub(prev.sample);
+            if width > 0 && (width as f64) <= threshold_samples {
+                if out.found >= count_limit {
+                    out.found_is_lower_bound = true;
+                    break;
+                }
+                out.found += 1;
+                if out.kept.len() < keep {
+                    out.kept.push((prev.sample, next.sample, prev.level));
+                }
+            }
+            prev = next;
         }
-
-        results.sort_by_key(|g| (g.start_sample, g.channel));
-        if max_results > 0 && results.len() > max_results {
-            results.truncate(max_results);
-        }
-        Ok(results)
+        Ok(out)
     }
+}
+
+/// How many glitches [`CaptureStore::scan_glitches_in_range`] counts on one channel before it
+/// settles for a lower bound, so that a fast clock in a huge capture cannot stall a scan.
+pub const GLITCH_COUNT_LIMIT: u64 = 1_000_000;
+
+/// One channel's part of a glitch scan.
+#[derive(Default)]
+struct ChannelGlitches {
+    found: u64,
+    found_is_lower_bound: bool,
+    /// Start sample, end sample and level of the earliest glitches.
+    kept: Vec<(u64, u64, u8)>,
+}
+
+/// Split `cap` between channels that have `found` glitches each: whoever needs no more than
+/// an even share gets everything, the others split what remains (the first ones get the odd
+/// extra).
+fn fair_shares(found: &[usize], cap: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..found.len()).collect();
+    order.sort_by_key(|&i| found[i]);
+    let mut shares = vec![0; found.len()];
+    let mut left = cap;
+    for (done, &i) in order.iter().enumerate() {
+        let even = left / (found.len() - done);
+        if found[i] > even {
+            // This channel and all that follow want more than an even share.
+            let mut noisy = order[done..].to_vec();
+            noisy.sort_unstable();
+            let extra = left % noisy.len();
+            for (n, &i) in noisy.iter().enumerate() {
+                shares[i] = (even + usize::from(n < extra)).min(found[i]);
+            }
+            break;
+        }
+        shares[i] = found[i];
+        left -= found[i];
+    }
+    shares
 }
 
 /// Hacker's Delight 7-3 SWAR 8x8 bit-matrix transpose.
@@ -1680,6 +1808,76 @@ pub(crate) fn transpose_8x8(mut x: u64) -> u64 {
 mod tests {
     use super::*;
     use crate::types::GlitchMode;
+
+    /// D0 has `noisy` single-sample spikes; D1 has one, near the end; D2 is silent.
+    fn noisy_and_quiet_store(noisy: u64) -> CaptureStore {
+        let mut store = CaptureStore::with_default_channels(1_000_000, 3).unwrap();
+        let len = noisy * 4 + 100;
+        for ch in 0..3 {
+            store.fill_range(ch, 0, len, false).unwrap();
+        }
+        for i in 0..noisy {
+            store.set_sample(0, 10 + i * 4, true).unwrap();
+        }
+        store.set_sample(1, len - 20, true).unwrap();
+        store
+    }
+
+    #[test]
+    fn a_noisy_channel_does_not_hide_a_glitch_on_a_quiet_one() {
+        let store = noisy_and_quiet_store(500);
+        let glitches = store.find_glitches(&[], GlitchMode::SingleSample, 100).unwrap();
+        assert_eq!(glitches.len(), 100);
+        assert_eq!(glitches.iter().filter(|g| g.channel == 1).count(), 1);
+        assert!(glitches.windows(2).all(|w| w[0].start_sample <= w[1].start_sample));
+
+        let scan = store
+            .scan_glitches_in_range(&[0, 1, 2, 0], GlitchMode::SingleSample, 0, None, 100)
+            .unwrap();
+        assert_eq!(scan.glitches, glitches);
+        assert!(scan.truncated);
+        let counts: Vec<_> = scan
+            .channels
+            .iter()
+            .map(|c| (c.channel, c.found, c.returned, c.found_is_lower_bound))
+            .collect();
+        assert_eq!(counts, [(0, 500, 99, false), (1, 1, 1, false), (2, 0, 0, false)]);
+
+        // Exactly as many as fit is not a truncation; neither is an unlimited scan.
+        for max in [501, 0] {
+            let all = store
+                .scan_glitches_in_range(&[], GlitchMode::SingleSample, 0, None, max)
+                .unwrap();
+            assert!(!all.truncated);
+            assert_eq!(all.glitches.len(), 501);
+        }
+    }
+
+    #[test]
+    fn a_glitch_count_that_stopped_early_says_it_is_a_lower_bound() {
+        let store = noisy_and_quiet_store(500);
+        let scan = |limit| {
+            store
+                .scan_glitches_counting(&[], GlitchMode::SingleSample, 0, None, 10, limit)
+                .unwrap()
+        };
+        let stopped = scan(200);
+        assert!(stopped.truncated);
+        assert_eq!(stopped.channels[0].found, 200);
+        assert!(stopped.channels[0].found_is_lower_bound);
+        assert!(!stopped.channels[1].found_is_lower_bound);
+        // A count that ends exactly at the limit is still exact.
+        assert!(!scan(500).channels[0].found_is_lower_bound);
+    }
+
+    #[test]
+    fn fair_shares_fill_quiet_channels_first_and_never_exceed_the_cap() {
+        assert_eq!(fair_shares(&[1000, 1, 1000, 0], 100), [50, 1, 49, 0]);
+        assert_eq!(fair_shares(&[3, 2], 100), [3, 2]);
+        assert_eq!(fair_shares(&[9, 9, 9], 2), [1, 1, 0]);
+        assert_eq!(fair_shares(&[9, 1], usize::MAX), [9, 1]);
+        assert_eq!(fair_shares(&[], 5), Vec::<usize>::new());
+    }
 
     #[test]
     fn edges_in_range_zero_limit_returns_empty() {

@@ -182,6 +182,34 @@ pub struct GlitchPulse {
     pub level: u8,
 }
 
+/// Result of [`crate::CaptureStore::scan_glitches_in_range`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GlitchScan {
+    /// Sorted by start sample.
+    pub glitches: Vec<GlitchPulse>,
+    /// Whether any channel has more glitches than were returned.
+    pub truncated: bool,
+    /// One entry per scanned channel, in channel order, including channels without glitches.
+    pub channels: Vec<GlitchChannelCount>,
+}
+
+/// How many glitches one channel has, and how many of them a [`GlitchScan`] returned.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GlitchChannelCount {
+    pub channel: usize,
+    pub channel_name: String,
+    pub found: u64,
+    pub returned: usize,
+    /// Counting stopped early: the channel has more than `found` glitches.
+    pub found_is_lower_bound: bool,
+}
+
+impl GlitchChannelCount {
+    pub fn is_truncated(&self) -> bool {
+        self.found_is_lower_bound || self.found > self.returned as u64
+    }
+}
+
 /// Measurement of the contiguous logic pulse (HIGH or LOW) containing a queried sample.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PulseMeasurement {

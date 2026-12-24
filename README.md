@@ -114,6 +114,7 @@ bus-badger-cli capture --device fx2lafw --rate 24000000 --samples 500000 -o capt
 
 # Scan for glitches and decode protocols
 bus-badger-cli glitches capture.sr --mode single-sample
+# --limit is shared fairly between channels; the output (also --json: truncated, channels) says which channels have more
 bus-badger-cli decode capture.sr --decoder uart --channel rx=0 --option baud=115200 --max-frames 50000 --progress auto
 # decode streams frames with --max-frames, --progress auto|always|never, and clean Ctrl+C partial output for native decoders (exit 130; valid JSON with --json; a second Ctrl+C quits immediately for script decoders)
 
@@ -126,7 +127,7 @@ bus-badger-cli mcp
 
 The MCP server (`bus-badger-mcp`, launched via `bus-badger-cli mcp`) exposes 17 deterministic tools: `list_devices`, `doctor`, `capture`, `load_capture`, `save_capture`, `get_capture_info`, `inspect_edges`, `query_waveform_bins`, `inspect_bus`, `measure_timing`, `find_glitches`, `list_decoders`, `run_decoder`, `export_decoded`, `load_script_decoder`, `delete_script_decoder`, and `manage_session`. It also provides the `bus-badger://docs/script-api` and `bus-badger://session/summary` resources, the `reverse_engineer_capture`, `write_js_decoder`, and `diagnose_hardware` prompts, and `initialize.instructions` with tool annotations — including recursive HLA-on-HLA stacking under sandboxed Boa JS execution limits.
 
-When the desktop app is open alongside `bus-badger-cli mcp`, the built-in **Desktop MCP Control Center** streams live tool calls from the MCP server over an NDJSON activity bridge, and controls the shared live-hardware-capture safety policy through its **Allow Live Hardware Capture** switch. Live capture is **allowed by default**: until that switch has been turned off, or when the server runs on a machine where the desktop app has never set it, an MCP client may arm physical USB hardware. Turn the switch off, or set `BUS_BADGER_MCP_ALLOW_LIVE_CAPTURE=0` in the MCP server's environment, to forbid it. Synthetic `demo` captures remain allowed either way. `save_capture` and `export_decoded` refuse to replace an existing file unless called with `overwrite: true`.
+When the desktop app is open alongside `bus-badger-cli mcp`, the built-in **Desktop MCP Control Center** streams live tool calls from the MCP server over an NDJSON activity bridge, and controls the shared live-hardware-capture safety policy through its **Allow Live Hardware Capture** switch. Live capture is **allowed by default**: until that switch has been turned off, or when the server runs on a machine where the desktop app has never set it, an MCP client may arm physical USB hardware. Turn the switch off, or set `BUS_BADGER_MCP_ALLOW_LIVE_CAPTURE=0` in the MCP server's environment, to forbid it. Synthetic `demo` captures remain allowed either way. `save_capture` and `export_decoded` refuse to replace an existing file unless called with `overwrite: true`. `find_glitches` scans every requested channel and names the noisy ones it had to cut short (`truncated_channels`).
 
 ---
 

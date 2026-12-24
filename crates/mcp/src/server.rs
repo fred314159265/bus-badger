@@ -1962,7 +1962,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "find_glitches",
-            "description": "Detect single-sample spikes, narrow pulses, or anomalous runt pulses across channels within `[start_sample, end_sample)` with per-channel counts and pagination.",
+            "description": "Detect single-sample spikes, narrow pulses, or anomalous runt pulses across channels within `[start_sample, end_sample)` with per-channel counts and pagination. All channels are always scanned. Paging reaches `pageable_matches` matches; if there are more, `truncated_channels` names the noisy channels of which only the earliest matches are listed (quiet channels are listed in full), and counts of `lower_bound_channels` are minimums. Narrow the sample range or `channels` to see the rest.",
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
