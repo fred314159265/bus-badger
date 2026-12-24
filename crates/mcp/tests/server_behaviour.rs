@@ -367,6 +367,19 @@ async fn a_capture_that_ended_on_a_fault_always_carries_a_warning() {
     assert!(summary.warnings[0].starts_with("Capture ended early"));
     // The driver's notes may be about something else, so the fault is always named.
     assert!(summary.warnings[1].contains("usb_error"), "{:?}", summary.warnings);
+    assert!(summary.warnings[1].contains("of the requested 1000"), "{:?}", summary.warnings);
+
+    // An open-ended capture has no requested length to compare with.
+    let open_ended = CaptureConfig {
+        continuous: true,
+        ..config(1000, false)
+    };
+    let summary = engine
+        .capture_into_slot("default", "faulty", &open_ended)
+        .await
+        .unwrap();
+    assert!(summary.warnings[1].contains("usb_error"), "{:?}", summary.warnings);
+    assert!(!summary.warnings[1].contains("requested"), "{:?}", summary.warnings);
 }
 
 // ---------------------------------------------------------------------------------------

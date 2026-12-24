@@ -1019,11 +1019,14 @@ impl SessionEngine {
         if let Some(code) = store.stop_reason() {
             if stop_reason::is_fault(code) {
                 let what = stop_reason::describe(code).unwrap_or("the capture ended early");
-                warnings.push(format!(
-                    "Partial capture ({code}): {what}. Only {} of the requested {} samples were acquired.",
-                    store.sample_count(),
-                    config.sample_count
-                ));
+                let acquired = store.sample_count();
+                // An open-ended capture has no requested length.
+                let amount = if config.continuous {
+                    format!("{acquired} samples were acquired")
+                } else {
+                    format!("Only {acquired} of the requested {} samples were acquired", config.sample_count)
+                };
+                warnings.push(format!("Partial capture ({code}): {what}. {amount}."));
             }
         }
 
