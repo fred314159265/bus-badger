@@ -10,7 +10,7 @@ pub use activity::{
 };
 pub use server::{handle_raw_line, run_server, run_stdio_server, McpConnection};
 pub use session::{
-    AllDecodersInfo, CaptureSummary, DecodeCacheStats, DecodeJob, DecodeQuery, DecodeRunControl,
+    normalize_export_format, AllDecodersInfo, CaptureSummary, DecodeCacheStats, DecodeJob, DecodeQuery, DecodeRunControl,
     DecodeRunResult, DecodeTruncation, DoctorDiagnosis, DoctorIssue, ExportJob, SessionEngine,
     SessionError, SessionMarker, DEFAULT_MAX_CAPTURE_SLOTS, TRUNCATION_CANCELLED,
     TRUNCATION_FRAME_LIMIT,

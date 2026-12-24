@@ -110,7 +110,8 @@ bus-badger-cli devices
 
 # Capture from a DSLogic or FX2 analyzer (or use --device demo without hardware)
 bus-badger-cli capture --device dslogic --mode buffer --rate 100000000 --samples 1000000 --vth 1.65 --channels 0,1,2,3 --trigger 0=r -o capture.sr
-bus-badger-cli capture --device fx2lafw --rate 24000000 --samples 500000 -o capture.sr
+bus-badger-cli capture --device fx2lafw --rate 24000000 --samples 500000 -o fx2.sr
+# -o is checked before the device is opened; an existing file is only replaced with --force.
 
 # Scan for glitches and decode protocols
 bus-badger-cli glitches capture.sr --mode single-sample

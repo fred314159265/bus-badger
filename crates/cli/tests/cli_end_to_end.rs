@@ -1038,6 +1038,56 @@ function decode(ctx) {
 }
 
 #[test]
+fn cli_capture_checks_the_output_before_opening_the_device() {
+    let dir = std::env::temp_dir().join(format!("bus_badger_cli_capout_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let existing = path("existing.sr");
+    std::fs::write(&existing, "precious").unwrap();
+
+    // The device does not exist, so an error about the output proves the output came first.
+    let missing_folder = path("no/such/out.sr");
+    let below_a_file = path("existing.sr/out.sr");
+    let folder = dir.to_string_lossy().to_string();
+    let (wav, sr) = (path("out.wav"), path("out.sr"));
+    for (args, expected) in [
+        (vec!["-o", &wav], "unsupported export format 'wav'"),
+        (vec!["-o", &sr, "--format", "wav"], "unsupported export format 'wav'"),
+        (vec!["-o", &missing_folder], "cannot access the folder"),
+        (vec!["-o", &below_a_file], "cannot"),
+        (vec!["-o", &folder, "--format", "sr", "--force"], "it is a folder"),
+        (vec!["-o", &existing], "refusing to overwrite existing file"),
+    ] {
+        let mut full = vec!["capture", "--device", "no-such-device"];
+        full.extend(args);
+        let run = run_cli(&full);
+        assert_eq!(run.code, Some(1), "{full:?}");
+        assert!(run.stderr.contains(expected), "{full:?}: {}", run.stderr);
+        full.push("--json");
+        let run = run_cli(&full);
+        assert_eq!(run.code, Some(1), "{full:?}");
+        let doc: Value = serde_json::from_str(&run.stdout).expect("JSON error document");
+        assert!(doc["error"]["message"].as_str().unwrap().contains(expected), "{doc}");
+    }
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "precious");
+
+    // --force replaces the file; the hint says so. Relative names and other formats work.
+    let refused = run_cli(&["capture", "-n", "2000", "-o", &existing]);
+    assert!(refused.stderr.contains("pass --force to replace it"), "{}", refused.stderr);
+    run_cli_json(&["capture", "-n", "2000", "-o", &existing, "--force", "--json"]);
+    assert_eq!(run_cli_json(&["info", &existing, "--json"])["sample_count"], 2000);
+    let relative = Command::new(cli_bin())
+        .current_dir(&dir)
+        .args(["capture", "-n", "2000", "-o", "relative.CSV"])
+        .output()
+        .unwrap();
+    assert!(relative.status.success(), "{}", String::from_utf8_lossy(&relative.stderr));
+    assert!(std::fs::read_to_string(path("relative.CSV")).unwrap().contains(','));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cli_glitches_says_when_and_where_results_are_cut_off() {
     let dir = std::env::temp_dir().join(format!("bus_badger_cli_cut_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

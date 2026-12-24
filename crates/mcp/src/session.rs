@@ -1106,12 +1106,7 @@ impl SessionEngine {
     ) -> Result<()> {
         let (_, slot) = self.active_slot_ref()?;
         let path = path.as_ref();
-        let format = format.to_ascii_lowercase();
-        if !matches!(format.as_str(), "sr" | "sigrok" | "vcd" | "csv") {
-            return Err(SessionError::InvalidRequest(format!(
-                "unsupported export format '{format}' (expected sr, vcd, or csv)"
-            )));
-        }
+        let format = normalize_export_format(format)?;
         let reservation = NewFileReservation::acquire(path, overwrite)?;
         match format.as_str() {
             "sr" | "sigrok" => {
@@ -2456,6 +2451,19 @@ impl ExportJob {
             summary["truncation"] = json!(truncation);
         }
         Ok(Some(summary))
+    }
+}
+
+/// Lower-case a capture export format name, rejecting ones
+/// [`SessionEngine::save_active`] cannot write.
+pub fn normalize_export_format(format: &str) -> Result<String> {
+    let format = format.to_ascii_lowercase();
+    if matches!(format.as_str(), "sr" | "sigrok" | "vcd" | "csv") {
+        Ok(format)
+    } else {
+        Err(SessionError::InvalidRequest(format!(
+            "unsupported export format '{format}' (expected sr, vcd, or csv)"
+        )))
     }
 }
 

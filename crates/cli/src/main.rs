@@ -3,13 +3,14 @@ use bus_badger_core::format_sr_samplerate;
 use bus_badger_driver_api::{CaptureConfig, CaptureMode};
 use bus_badger_decoders::DecodeProgress;
 use bus_badger_mcp::{
-    run_stdio_server, DecodeQuery, DecodeRunControl, SessionEngine, SessionError,
+    normalize_export_format, run_stdio_server, DecodeQuery, DecodeRunControl, SessionEngine,
+    SessionError,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -157,6 +158,10 @@ enum Commands {
         /// Output format override (`sr`, `vcd`, `csv`)
         #[arg(long)]
         format: Option<String>,
+
+        /// Replace the output file if it already exists
+        #[arg(long)]
+        force: bool,
 
         /// Output summary as JSON
         #[arg(long)]
@@ -647,11 +652,17 @@ async fn run(cli: Cli) -> Result<()> {
             options,
             output,
             format,
+            force,
             json,
         } => {
             let trigger = parse_cli_triggers(&triggers, pre_trigger)?;
             let mut options = parse_kv_options(&options)?;
             apply_trigger_timeout(&mut options, trigger_timeout.as_deref())?;
+            // Find out that the result cannot be saved before the device is touched, not
+            // after a capture that may be impossible to repeat.
+            let output = output
+                .map(|path| CaptureOutput::check(path, format.as_deref(), force))
+                .transpose()?;
             let capture_mode = match mode {
                 ModeArg::Stream => CaptureMode::Stream,
                 ModeArg::Buffer => CaptureMode::Buffer,
@@ -674,7 +685,7 @@ async fn run(cli: Cli) -> Result<()> {
                 options,
             };
 
-            let summary = if continuous {
+            let mut summary = if continuous {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let cancel_flag = std::sync::Arc::clone(&cancel);
                 tokio::spawn(async move {
@@ -689,22 +700,26 @@ async fn run(cli: Cli) -> Result<()> {
                 engine.capture(&device, &cfg).await?
             };
 
-            if let Some(ref out_path) = output {
-                let fmt = format.unwrap_or_else(|| {
-                    out_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("sr")
-                        .to_string()
-                });
-                engine.save_active(out_path, &fmt)?;
-            }
+            let saved_to = match &output {
+                Some(output) => {
+                    let saved_to = output.save(&engine)?;
+                    if saved_to != output.path {
+                        summary.warnings.push(format!(
+                            "'{}' was created by something else during the capture and was left alone; the capture was saved to '{}' instead.",
+                            output.path.display(),
+                            saved_to.display()
+                        ));
+                    }
+                    Some(saved_to)
+                }
+                None => None,
+            };
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
                 print_capture_summary(&summary);
-                if let Some(out_path) = output {
+                if let Some(out_path) = saved_to {
                     println!("\nSaved capture to {}", out_path.display());
                 }
                 // In JSON mode the warnings are part of the summary (`warnings`). In text
@@ -1422,6 +1437,77 @@ fn parse_glitch_mode(
     })
 }
 
+/// Where `capture -o` saves to, checked before the capture starts.
+struct CaptureOutput {
+    path: PathBuf,
+    format: String,
+    force: bool,
+}
+
+impl CaptureOutput {
+    /// The format comes from `format`, else the file extension, else it is `sr`.
+    fn check(path: PathBuf, format: Option<&str>, force: bool) -> Result<Self> {
+        let format = format
+            .or_else(|| path.extension().and_then(|e| e.to_str()))
+            .unwrap_or("sr");
+        let format = normalize_export_format(format)?;
+
+        let folder = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        match std::fs::metadata(folder) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => bail!(
+                "cannot write '{}': '{}' is not a folder",
+                path.display(),
+                folder.display()
+            ),
+            Err(err) => bail!(
+                "cannot write '{}': cannot access the folder '{}' ({err})",
+                path.display(),
+                folder.display()
+            ),
+        }
+        if path.is_dir() {
+            bail!("cannot write '{}': it is a folder", path.display());
+        }
+        // Like the final save, count a dangling symlink as an existing file.
+        if !force && path.symlink_metadata().is_ok() {
+            bail!(
+                "{} (pass --force to replace it)",
+                SessionError::FileExists(path)
+            );
+        }
+        Ok(Self { path, format, force })
+    }
+
+    /// Save the active capture and return where it went. If a file has appeared at the path
+    /// since [`CaptureOutput::check`], neither it nor the capture is sacrificed: the capture
+    /// goes to a free name next to it.
+    fn save(&self, engine: &SessionEngine) -> Result<PathBuf> {
+        const MAX_ALTERNATIVES: u32 = 1_000;
+        let mut path = self.path.clone();
+        let mut attempt = 0;
+        loop {
+            match engine.save_active_guarded(&path, &self.format, self.force) {
+                Ok(()) => return Ok(path),
+                Err(SessionError::FileExists(_)) if attempt < MAX_ALTERNATIVES => {
+                    attempt += 1;
+                    let mut name = self.path.file_stem().unwrap_or_default().to_os_string();
+                    name.push(format!("-{attempt}"));
+                    if let Some(ext) = self.path.extension() {
+                        name.push(".");
+                        name.push(ext);
+                    }
+                    path = self.path.with_file_name(name);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+}
+
 /// Parse `--trigger-timeout` into milliseconds: `1500ms`, `30s`, `2m`, or a bare number of
 /// seconds (fractions allowed). The drivers never time out sooner than one second, so
 /// shorter values are rejected instead of being silently rounded up.
@@ -1795,6 +1881,31 @@ mod tests {
         let err = apply_trigger_timeout(&mut options, Some("45s")).unwrap_err();
         assert!(err.to_string().contains("pass only one"));
         assert_eq!(options["trigger_timeout_ms"], Value::from(5_000u64));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_appears_during_the_capture_is_kept_and_so_is_the_capture() {
+        let dir = std::env::temp_dir().join(format!("bus_badger_cli_race_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("run.sr");
+        let output = CaptureOutput::check(path.clone(), None, false).unwrap();
+
+        let mut engine = SessionEngine::with_defaults();
+        let cfg = CaptureConfig {
+            sample_rate: 1_000_000,
+            sample_count: 1_000,
+            ..CaptureConfig::default()
+        };
+        engine.capture("demo", &cfg).await.unwrap();
+        std::fs::write(&path, "someone else's").unwrap();
+        std::fs::write(dir.join("run-1.sr"), "also taken").unwrap();
+
+        let saved_to = output.save(&engine).unwrap();
+        assert_eq!(saved_to, dir.join("run-2.sr"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "someone else's");
+        assert_eq!(engine.load_sr_file(&saved_to).unwrap().sample_count, 1_000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
