@@ -734,6 +734,7 @@ impl<T: DslTransport> DsLogicController<T> {
         on_progress: Option<CaptureProgressCallback>,
     ) -> Result<CaptureStore> {
         self.capture_warnings.clear();
+        self.capture_warnings.extend(plan.warnings.iter().cloned());
         let is_cancelled = || {
             cancel
                 .as_ref()

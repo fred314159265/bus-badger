@@ -1510,3 +1510,70 @@ async fn sim_trigger_position_is_bounds_checked_against_the_capture() {
     assert_eq!(store.trigger_sample(), None);
     assert!(warnings.iter().any(|w| w.contains("before the trigger position")), "{warnings:?}");
 }
+
+// ── Pre-trigger limits and the wait for the trigger ───────────────────────────
+
+fn triggered_config(mode: CaptureMode, sample_count: u64, ratio: f32) -> CaptureConfig {
+    CaptureConfig {
+        sample_rate: 1_000_000,
+        sample_count,
+        mode,
+        enabled_channels: vec![0, 1],
+        trigger: Some(TriggerSpec {
+            stages: vec![TriggerStage {
+                conditions: BTreeMap::from([(0, TriggerCondition::Rising)]),
+                repeat_count: 1,
+            }],
+            pre_trigger_ratio: ratio,
+        }),
+        ..CaptureConfig::default()
+    }
+}
+
+#[test]
+fn pre_trigger_cap_is_reported_as_a_warning_not_applied_silently() {
+    let profile = lookup_profile(DS_VENDOR_ID, 0x0029).unwrap();
+    let build = |cfg: &CaptureConfig| DsLogicCapturePlan::build(profile, cfg).unwrap();
+    let programmed = |plan: &DsLogicCapturePlan| {
+        ((plan.setting.tpos_h as u64) << 16) | plan.setting.tpos_l as u64
+    };
+
+    // Stream mode: half of 20M samples requested, 10% of the memory available.
+    let plan = build(&triggered_config(CaptureMode::Stream, 20_000_000, 0.5));
+    let actual = programmed(&plan);
+    assert!(actual <= plan.hw_channel_depth / 10 && actual + 64 > plan.hw_channel_depth / 10);
+    assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+    let text = &plan.warnings[0];
+    assert!(text.contains(&format!("capped at {actual} samples")), "{text}");
+    assert!(text.contains("10000000 were requested"), "{text}");
+    assert!(text.contains("stream mode") && text.contains("10%"), "{text}");
+
+    // Buffer mode, RLE capture longer than the memory: 90% of the memory.
+    let mut rle = triggered_config(CaptureMode::Buffer, 80_000_000, 0.8);
+    rle.rle_compression = true;
+    let plan = build(&rle);
+    assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+    assert!(plan.warnings[0].contains("buffer mode") && plan.warnings[0].contains("90%"));
+
+    // The ratio itself is limited to 0.9.
+    let plan = build(&triggered_config(CaptureMode::Stream, 100_000, 1.0));
+    assert_eq!(programmed(&plan), 90_000 / 64 * 64);
+    assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+    assert!(plan.warnings[0].contains("100000 were requested"), "{:?}", plan.warnings);
+
+    // An open-ended capture: the ratio is a share of one second, which fits here.
+    let mut continuous = triggered_config(CaptureMode::Stream, 0, 0.1);
+    continuous.continuous = true;
+    assert!(build(&continuous).warnings.is_empty());
+
+    // Nothing is lost (only rounded to 64 samples), or there is no trigger: no warning.
+    for ratio in [0.0, 0.1, 0.333, 0.9] {
+        let plan = build(&triggered_config(CaptureMode::Stream, 100_001, ratio));
+        assert!(plan.warnings.is_empty(), "{ratio}: {:?}", plan.warnings);
+    }
+    let mut untriggered = triggered_config(CaptureMode::Stream, 20_000_000, 0.5);
+    untriggered.trigger.as_mut().unwrap().stages.clear();
+    assert!(build(&untriggered).warnings.is_empty());
+    untriggered.trigger = None;
+    assert!(build(&untriggered).warnings.is_empty());
+}

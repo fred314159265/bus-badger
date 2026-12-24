@@ -81,6 +81,8 @@ pub const SECU_TRY_CNT: usize = 8;
 pub const NUM_TRIGGER_STAGES: usize = 16;
 pub const TRIGGER_PROBES: usize = 16;
 pub const DS_MAX_TRIG_PERCENT: u64 = 90;
+/// Pre-trigger limit in Stream Mode, where the on-board memory also buffers the USB transfer.
+pub const DS_MAX_STREAM_TRIG_PERCENT: u64 = 10;
 pub const DSLOGIC_ATOMIC_BITS: u32 = 6;
 pub const DSLOGIC_ATOMIC_SAMPLES: u64 = 1 << DSLOGIC_ATOMIC_BITS; // 64
 pub const DSLOGIC_ATOMIC_SIZE: u64 = 1 << (DSLOGIC_ATOMIC_BITS - 3); // 8 bytes
@@ -150,6 +152,40 @@ pub fn encode_ctl_rd_pre(dest: u8, offset: u16, size: u8) -> [u8; 4] {
     [dest, off[0], off[1], size]
 }
 
+/// Largest share of the per-channel on-board memory that can hold pre-trigger samples.
+fn max_trigger_percent(stream: bool) -> u64 {
+    if stream {
+        DS_MAX_STREAM_TRIG_PERCENT
+    } else {
+        DS_MAX_TRIG_PERCENT
+    }
+}
+
+/// `spec`'s pre-trigger ratio, limited to `max_ratio`, applied to `span` samples.
+fn pre_trigger_samples(spec: &TriggerSpec, span: u64, max_ratio: f32) -> u64 {
+    let percent = (spec.pre_trigger_ratio.clamp(0.0, max_ratio) * 100.0) as f64;
+    ((percent / 100.0) * (span as f64)) as u64
+}
+
+/// The trigger position to program: the requested pre-trigger samples within what the
+/// hardware can do, in whole 64-sample units (at least one).
+fn pre_trigger_position(
+    trigger: Option<&TriggerSpec>,
+    limit_samples: u64,
+    hw_channel_depth: u64,
+    stream: bool,
+) -> u64 {
+    let max_ratio = DS_MAX_TRIG_PERCENT as f32 / 100.0;
+    let mut tpos = trigger
+        .map_or(0, |t| pre_trigger_samples(t, limit_samples, max_ratio))
+        .max(DSLOGIC_ATOMIC_SAMPLES);
+    let max_tpos = hw_channel_depth * max_trigger_percent(stream) / 100;
+    if max_tpos >= DSLOGIC_ATOMIC_SAMPLES {
+        tpos = tpos.min(max_tpos);
+    }
+    tpos.min(u32::MAX as u64) & !(DSLOGIC_ATOMIC_SAMPLES - 1)
+}
+
 /// Fully validated hardware capture plan derived from a `DsLogicProfile` + `CaptureConfig`.
 #[derive(Debug, Clone)]
 pub struct DsLogicCapturePlan {
@@ -180,6 +216,9 @@ pub struct DsLogicCapturePlan {
     pub transfer_size: usize,
     pub num_transfers: usize,
     pub setting: DslSetting,
+    /// Non-fatal notes about how the request was adjusted (e.g. a capped pre-trigger
+    /// window); surfaced through `LogicDevice::take_capture_warnings`.
+    pub warnings: Vec<String>,
 }
 
 impl DsLogicCapturePlan {
@@ -323,6 +362,48 @@ impl DsLogicCapturePlan {
             config.trigger.as_ref(),
         )?;
 
+        let mut warnings = Vec::new();
+        if let Some(spec) = config.trigger.as_ref().filter(|t| !t.stages.is_empty()) {
+            // An open-ended capture has no length to take a ratio of; like the fx2lafw driver,
+            // read the ratio as a share of one second.
+            let span = if config.continuous {
+                config.sample_rate
+            } else {
+                limit_samples
+            };
+            let requested = pre_trigger_samples(spec, span, 1.0);
+            let actual = pre_trigger_position(
+                Some(spec),
+                limit_samples,
+                hw_channel_depth,
+                channel_mode.stream,
+            );
+            // Rounding down to the 64-sample unit of the trigger position is not a reduction.
+            if actual.saturating_add(DSLOGIC_ATOMIC_SAMPLES) <= requested {
+                let max_percent = max_trigger_percent(channel_mode.stream);
+                let max_samples = hw_channel_depth * max_percent / 100;
+                let reason = if requested > max_samples {
+                    format!(
+                        "in {} mode the {} keeps at most {max_percent}% of its on-board memory per \
+                         channel ({max_samples} samples here) as pre-trigger. Lower \
+                         pre_trigger_ratio or the sample count, or enable fewer channels, to get \
+                         the full pre-trigger window.",
+                        if channel_mode.stream { "stream" } else { "buffer" },
+                        profile.model
+                    )
+                } else {
+                    format!(
+                        "the {} places the trigger at most {DS_MAX_TRIG_PERCENT}% into a capture. \
+                         Lower pre_trigger_ratio to 0.9 or less.",
+                        profile.model
+                    )
+                };
+                warnings.push(format!(
+                    "Pre-trigger was capped at {actual} samples ({requested} were requested): {reason}"
+                ));
+            }
+        }
+
         Ok(Self {
             channel_mode,
             stream: channel_mode.stream,
@@ -351,6 +432,7 @@ impl DsLogicCapturePlan {
             transfer_size,
             num_transfers,
             setting,
+            warnings,
         })
     }
 }
@@ -465,21 +547,10 @@ impl DslSetting {
         let dso_cnt_h = ((actual_samples >> 16) & 0xFFFF) as u16;
 
         // Pre-trigger position (`dsl.c:1100-1108`)
-        let trig_percent = trigger
-            .map(|t| (t.pre_trigger_ratio.clamp(0.0, 0.9) * 100.0) as f64)
-            .unwrap_or(0.0);
-        let mut tpos = ((trig_percent / 100.0) * (limit_samples as f64)) as u64;
-        tpos = tpos.max(DSLOGIC_ATOMIC_SAMPLES);
-        let max_tpos = if channel_mode.stream {
-            hw_channel_depth * 10 / 100
-        } else {
-            hw_channel_depth * DS_MAX_TRIG_PERCENT / 100
-        };
-        if max_tpos >= DSLOGIC_ATOMIC_SAMPLES {
-            tpos = tpos.min(max_tpos);
-        }
-        let tpos_u32 = tpos.min(u32::MAX as u64) as u32;
-        let tpos_l = (tpos_u32 as u16) & DSLOGIC_ATOMIC_MASK;
+        let tpos_u32 =
+            pre_trigger_position(trigger, limit_samples, hw_channel_depth, channel_mode.stream)
+                as u32;
+        let tpos_l = tpos_u32 as u16;
         let tpos_h = (tpos_u32 >> 16) as u16;
 
         // Trigger global register: upper byte = enabled channel count, lower byte = 0-based stage count.
