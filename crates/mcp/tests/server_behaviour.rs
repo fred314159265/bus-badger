@@ -350,7 +350,7 @@ async fn a_capture_that_ended_on_a_fault_always_carries_a_warning() {
     assert_eq!(summary.warnings.len(), 1, "{:?}", summary.warnings);
     assert!(summary.warnings[0].contains("usb_error"), "{:?}", summary.warnings);
 
-    // When the driver explains the fault itself, its wording is used and not duplicated.
+    // The driver explains the fault itself: its wording comes first.
     let mut engine = engine_with(
         "faulty",
         Script {
@@ -363,8 +363,10 @@ async fn a_capture_that_ended_on_a_fault_always_carries_a_warning() {
         .capture_into_slot("default", "faulty", &config(1000, false))
         .await
         .unwrap();
-    assert_eq!(summary.warnings.len(), 1, "{:?}", summary.warnings);
+    assert_eq!(summary.warnings.len(), 2, "{:?}", summary.warnings);
     assert!(summary.warnings[0].starts_with("Capture ended early"));
+    // The driver's notes may be about something else, so the fault is always named.
+    assert!(summary.warnings[1].contains("usb_error"), "{:?}", summary.warnings);
 }
 
 // ---------------------------------------------------------------------------------------

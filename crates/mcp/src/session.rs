@@ -1013,13 +1013,11 @@ impl SessionEngine {
         };
 
         // Driver notes about this capture (capped pre-trigger, why it ended early, ...).
-        let driver_warnings = dev.take_capture_warnings();
-        let driver_explained = !driver_warnings.is_empty();
-        warnings.extend(driver_warnings);
-        // A capture that ended on a fault must never look like a clean one, even if the
-        // driver had nothing more specific to say.
+        warnings.extend(dev.take_capture_warnings());
+        // A capture that ended on a fault must never look like a clean one. The driver's own
+        // notes may be about something else entirely.
         if let Some(code) = store.stop_reason() {
-            if stop_reason::is_fault(code) && !driver_explained {
+            if stop_reason::is_fault(code) {
                 let what = stop_reason::describe(code).unwrap_or("the capture ended early");
                 warnings.push(format!(
                     "Partial capture ({code}): {what}. Only {} of the requested {} samples were acquired.",
