@@ -202,6 +202,7 @@ export function serializeSessionJson(
     trigger: {
       enabled: tab.hardware.trigger.enabled,
       preTriggerPercent: tab.hardware.trigger.preTriggerPercent,
+      timeoutSeconds: tab.hardware.trigger.timeoutSeconds,
       stages: tab.hardware.trigger.stages.map((st) => ({
         id: st.id,
         repeatCount: st.repeatCount,
@@ -210,6 +211,26 @@ export function serializeSessionJson(
     },
   };
   return JSON.stringify(payload, null, 2);
+}
+
+/**
+ * Identifies the content of a tab that counts as "changes" once saved: what the sidecar
+ * stores, minus view state and settings that never mark a tab dirty.
+ */
+export function savedContentKey(tab: CaptureTab): string {
+  return serializeSessionJson({
+    ...tab,
+    title: "",
+    filePath: undefined,
+    viewport: { startSample: 0, endSample: 0 },
+    cursorA: { sample: 0 },
+    cursorB: { sample: 0 },
+    groups: tab.groups.map((g) => ({ ...g, collapsed: false })),
+    hardware: {
+      ...tab.hardware,
+      trigger: { enabled: false, preTriggerPercent: 0, stages: [] },
+    },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -365,9 +386,11 @@ function parseTrigger(v: unknown): TriggerPipelineConfig | null {
     stages.push({ id: "S1", repeatCount: 1, conditions: {} });
   }
   const pre = asFiniteNumber(v.preTriggerPercent);
+  const timeout = asFiniteNumber(v.timeoutSeconds);
   return {
     enabled: v.enabled === true,
     preTriggerPercent: pre !== undefined ? Math.max(0, Math.min(90, pre)) : 10,
+    ...(timeout !== undefined && timeout > 0 ? { timeoutSeconds: timeout } : {}),
     stages,
   };
 }

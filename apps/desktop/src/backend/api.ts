@@ -214,6 +214,10 @@ export async function runBackendCapture(params: {
   voltageThresholdV?: number;
   enabledChannels?: number[];
   trigger?: BackendTriggerSpec | null;
+  /** How long to wait for the trigger; 0 waits until the capture is stopped. */
+  triggerTimeoutMs?: number;
+  /** Names this one acquisition in its progress events and for {@link stopCapture}. */
+  captureId?: string;
 }): Promise<CaptureSummaryResult> {
   if (isTauriRuntime()) {
     const info = await invoke<{
@@ -249,6 +253,8 @@ export async function runBackendCapture(params: {
         voltage_threshold_v: params.voltageThresholdV ?? null,
         enabled_channels: params.enabledChannels ?? [],
         trigger: params.trigger ?? null,
+        trigger_timeout_ms: params.triggerTimeoutMs ?? null,
+        capture_id: params.captureId ?? null,
       },
     });
     return {
@@ -511,16 +517,29 @@ export async function onNativeFileDrop(
   return unlisten;
 }
 
+/** The backend refused to save over a file it could not load completely. */
+export function isPartialSourceError(err: unknown): boolean {
+  return String(err).includes("PARTIAL_SOURCE:");
+}
+
+/** The save was refused: `path` is a file that was saved from another open tab. */
+export function isSharedTargetError(err: unknown): boolean {
+  return String(err).includes("SHARED_TARGET:");
+}
+
+/** Refuses to replace any of `otherSavedPaths`, however `path` is spelled. */
 export async function saveSrFile(
   sessionId: string,
   path: string,
-  sessionJson?: string
+  sessionJson?: string,
+  otherSavedPaths: string[] = []
 ): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("save_sr_file", {
     sessionId,
     path,
     sessionJson: sessionJson ?? null,
+    otherSavedPaths,
   });
 }
 
@@ -812,8 +831,29 @@ export async function findGlitches(
   return findSyntheticGlitches(sessionId, channels, rule);
 }
 
-export function getChannelStatsSync(sessionId: string, channel: number): ChannelStatsSummary {
-  return computeSyntheticStats(sessionId, channel);
+export async function getChannelStats(
+  sessionId: string,
+  channel: number
+): Promise<ChannelStatsSummary> {
+  if (!isTauriRuntime()) return computeSyntheticStats(sessionId, channel);
+  const st = await invoke<{
+    channel: number;
+    name: string;
+    edge_count: number;
+    duty_cycle: number;
+    min_pulse_us: number | null;
+    max_pulse_us: number | null;
+    estimated_freq_hz: number | null;
+  }>("channel_stats", { sessionId, channel });
+  return {
+    channel: st.channel,
+    name: st.name,
+    edgeCount: st.edge_count,
+    dutyCycle: st.duty_cycle,
+    minPulseUs: st.min_pulse_us,
+    maxPulseUs: st.max_pulse_us,
+    estimatedFreqHz: st.estimated_freq_hz,
+  };
 }
 
 export async function runNativeDecoder(
@@ -1190,6 +1230,7 @@ export async function onMcpActivity(
 
 export interface CaptureProgressEvent {
   sessionId: string;
+  captureId?: string;
   phase:
     | "arming"
     | "waiting_trigger"
@@ -1209,9 +1250,30 @@ export interface CaptureProgressEvent {
   compressionRatio: number;
 }
 
-export async function stopCapture(sessionId: string): Promise<boolean> {
+/** Stops only the named acquisition: a Stop delivered late must not end the next one. */
+export async function stopCapture(sessionId: string, captureId: string): Promise<boolean> {
   if (!isTauriRuntime()) return false;
-  return invoke<boolean>("stop_capture", { sessionId });
+  return invoke<boolean>("stop_capture", { sessionId, captureId });
+}
+
+/** Tell the backend whether closing the app would lose something. */
+export async function setUnsavedWork(unsaved: boolean): Promise<void> {
+  if (isTauriRuntime()) await invoke("set_unsaved_work", { unsaved });
+}
+
+/** The quit confirmation is on its way to the user (see {@link onQuitRequested}). */
+export async function acknowledgeQuitRequest(): Promise<void> {
+  if (isTauriRuntime()) await invoke("acknowledge_quit_request");
+}
+
+export async function confirmQuit(): Promise<void> {
+  if (isTauriRuntime()) await invoke("confirm_quit");
+}
+
+/** The user tried to close the app while the backend knew about unsaved work. */
+export async function onQuitRequested(handler: () => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return listen("quit-requested", () => handler());
 }
 
 export async function onCaptureProgress(
@@ -1222,6 +1284,7 @@ export async function onCaptureProgress(
   }
   const unlisten = await listen<{
     session_id: string;
+    capture_id?: string | null;
     phase: CaptureProgressEvent["phase"];
     sample_rate: number;
     samples_captured: number;
@@ -1235,6 +1298,7 @@ export async function onCaptureProgress(
   }>("capture-progress", (ev) => {
     handler({
       sessionId: ev.payload.session_id,
+      captureId: ev.payload.capture_id ?? undefined,
       phase: ev.payload.phase,
       sampleRate: ev.payload.sample_rate,
       samplesCaptured: ev.payload.samples_captured,

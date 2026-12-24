@@ -330,3 +330,19 @@ export function decode(ctx) {
     expect(tab.viewport).toEqual({ startSample: 0, endSample: demo.sampleCount });
   });
 });
+
+describe("trigger time limit", () => {
+  const roundTrip = (timeoutSeconds: unknown) =>
+    parseSessionJson(
+      JSON.stringify({
+        schema: "bus-badger-session/v2",
+        version: 2,
+        trigger: { enabled: true, preTriggerPercent: 10, timeoutSeconds, stages: [] },
+      })
+    )?.trigger?.timeoutSeconds;
+
+  it("is read back, and anything that is not a limit means none", () => {
+    expect(roundTrip(60)).toBe(60);
+    for (const none of [undefined, 0, -5, "60", null]) expect(roundTrip(none)).toBeUndefined();
+  });
+});

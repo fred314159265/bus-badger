@@ -452,6 +452,7 @@ dependencies = [
 name = "bus-badger-desktop"
 version = "0.6.0"
 dependencies = [
+ "async-trait",
  "bus-badger-core",
  "bus-badger-decoders",
  "bus-badger-driver-api",
@@ -459,6 +460,7 @@ dependencies = [
  "bus-badger-mcp",
  "bus-badger-script-runtime",
  "rustls",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

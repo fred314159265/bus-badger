@@ -787,6 +787,7 @@ export function applyHardwareCaptureResult(
     // Forgetting the path makes the next Save ask where to write instead of silently
     // replacing that earlier capture.
     filePath: undefined,
+    partiallyLoaded: false,
     dirty: true,
     dataRevision: nextDataRevision(latest),
     recordedSampleRate: cap.sampleRate,
@@ -854,6 +855,7 @@ export function markSaved(
   return {
     ...tab,
     dirty: false,
+    partiallyLoaded: saved.filePath !== undefined ? false : tab.partiallyLoaded,
     filePath: saved.filePath ?? tab.filePath,
     title: saved.title ?? tab.title,
   };

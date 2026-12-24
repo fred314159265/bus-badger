@@ -20,7 +20,7 @@ import {
   Zap,
 } from "lucide-react";
 import {
-  getChannelStatsSync,
+  getChannelStats,
   getDesktopLogPath,
   type BackendDeviceInfo,
   type TelemetryStatus,
@@ -33,6 +33,7 @@ import {
   formatTimeUs,
   type AnalyzerInstance,
   type CaptureTab,
+  type ChannelStatsSummary,
   type InspectorTab,
   type McpActivityEntry,
   type ThemeMode,
@@ -50,6 +51,8 @@ interface RightInspectorProps {
   theme: ThemeMode;
   activePanel: InspectorTab;
   mcpTargetTabId: string;
+  /** Samples are being acquired for this tab right now (not: a Repeat run is pausing). */
+  acquiring?: boolean;
   mcpConnected?: boolean;
   mcpAllowLiveCapture: boolean;
   mcpLog: McpActivityEntry[];
@@ -159,6 +162,7 @@ export function RightInspector({
   theme,
   activePanel,
   mcpTargetTabId,
+  acquiring = false,
   mcpConnected,
   mcpAllowLiveCapture,
   mcpLog,
@@ -270,13 +274,53 @@ export function RightInspector({
     );
   };
 
-  const channelStats = useMemo(() => {
-    if (activePanel !== "timing") return [];
-    return tab.channels
-      .filter((c) => c.visible)
-      .slice(0, 12)
-      .map((c) => getChannelStatsSync(tab.id, c.index));
-  }, [activePanel, tab.id, tab.channels]);
+  // Statistics come from the backend and are reloaded when the capture is replaced, not
+  // on every edit. While a new one is acquired, the numbers of the last one stay (dimmed).
+  const statsChannels = tab.channels.filter((c) => c.visible).slice(0, 12);
+  const statsRequest =
+    activePanel === "timing" && !acquiring
+      ? JSON.stringify([
+          tab.id,
+          tab.dataRevision ?? 0,
+          tab.recordedSampleCount,
+          statsChannels.map((c) => c.index),
+        ])
+      : null;
+  const [channelStats, setChannelStats] = useState<{
+    request: string;
+    sessionId: string;
+    seq: number;
+    byChannel: Map<number, ChannelStatsSummary>;
+  } | null>(null);
+  const latestStatsRequestRef = useRef<string | null>(null);
+  const statsSeqRef = useRef(0);
+  const statsTabIdRef = useRef(tab.id);
+  statsTabIdRef.current = tab.id;
+  useEffect(() => {
+    if (statsRequest === null || latestStatsRequestRef.current === statsRequest) return;
+    latestStatsRequestRef.current = statsRequest;
+    const seq = ++statsSeqRef.current;
+    const [sessionId, , , indices] = JSON.parse(statsRequest) as [string, number, number, number[]];
+    void Promise.allSettled(indices.map((index) => getChannelStats(sessionId, index))).then(
+      (results) => {
+        // Repeat may replace the capture faster than statistics are computed. Show the
+        // newest ones there are (dimmed) rather than none until the run ends.
+        if (statsTabIdRef.current !== sessionId) {
+          if (latestStatsRequestRef.current === statsRequest) latestStatsRequestRef.current = null;
+          return;
+        }
+        const byChannel = new Map<number, ChannelStatsSummary>();
+        results.forEach((r, i) => {
+          if (r.status === "fulfilled") byChannel.set(indices[i], r.value);
+        });
+        setChannelStats((shown) =>
+          shown?.sessionId === sessionId && shown.seq > seq
+            ? shown
+            : { request: statsRequest, sessionId, seq, byChannel }
+        );
+      }
+    );
+  }, [statsRequest]);
 
   const copyMcpConfig = async () => {
     const cfg = JSON.stringify(
@@ -1247,27 +1291,41 @@ export function RightInspector({
                 <div className="analyzer-item">
                   <div style={{ fontWeight: 600, fontSize: 12 }}>Channel Statistics</div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    {channelStats.map((st) => (
-                      <div
-                        key={st.channel}
-                        className="mono"
-                        style={{
-                          fontSize: 10.5,
-                          display: "flex",
-                          justifyContent: "space-between",
-                          padding: "2px 0",
-                          borderBottom: "1px solid var(--row-divider)",
-                        }}
-                      >
-                        <span style={{ color: "var(--text-primary)", fontWeight: 500 }}>
-                          D{st.channel} {st.name}
-                        </span>
-                        <span style={{ color: "var(--text-secondary)" }}>
-                          {st.edgeCount}e · {(st.dutyCycle * 100).toFixed(0)}%
-                          {st.estimatedFreqHz ? ` · ${formatFrequency(st.estimatedFreqHz)}` : ""}
-                        </span>
-                      </div>
-                    ))}
+                    {statsChannels.map((ch) => {
+                      const loaded = channelStats?.sessionId === tab.id ? channelStats : null;
+                      const st = loaded?.byChannel.get(ch.index);
+                      return (
+                        <div
+                          key={ch.index}
+                          className="mono"
+                          style={{
+                            fontSize: 10.5,
+                            display: "flex",
+                            justifyContent: "space-between",
+                            padding: "2px 0",
+                            borderBottom: "1px solid var(--row-divider)",
+                          }}
+                        >
+                          <span style={{ color: "var(--text-primary)", fontWeight: 500 }}>
+                            D{ch.index} {ch.name}
+                          </span>
+                          <span
+                            style={{
+                              color: "var(--text-secondary)",
+                              opacity: loaded?.request === statsRequest ? 1 : 0.5,
+                            }}
+                          >
+                            {st
+                              ? `${st.edgeCount}e · ${(st.dutyCycle * 100).toFixed(0)}%${
+                                  st.estimatedFreqHz ? ` · ${formatFrequency(st.estimatedFreqHz)}` : ""
+                                }`
+                              : loaded
+                                ? "no data"
+                                : "…"}
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               </>

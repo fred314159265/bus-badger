@@ -22,6 +22,7 @@ bus-badger-decoders.workspace = true
 bus-badger-mcp.workspace = true
 bus-badger-script-runtime.workspace = true
 rustls.workspace = true
+same-file = "1.0.6"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -29,3 +30,6 @@ tauri = { version = "~2.11.6", features = [] }
 ureq.workspace = true
 tauri-plugin-dialog = "~2.7.3"
 tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

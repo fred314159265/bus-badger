@@ -21,6 +21,11 @@ export function hasPrimaryModifier(e: { ctrlKey: boolean; metaKey: boolean }): b
   return e.ctrlKey || e.metaKey;
 }
 
+/** Keys on which a webview reloads its page: F5 and Ctrl/Cmd+R, with or without Shift. */
+export function isReloadKey(e: { key: string; ctrlKey: boolean; metaKey: boolean }): boolean {
+  return e.key === "F5" || (hasPrimaryModifier(e) && e.key.toLowerCase() === "r");
+}
+
 export interface KeyLike {
   key: string;
   code?: string;

@@ -1533,3 +1533,137 @@ async fn sim_incompatible_firmware_is_a_structured_probe_result() {
         Err(FwProbeError::Transport(_))
     ));
 }
+
+// ── The wait for the software trigger ─────────────────────────────────────────
+
+/// Streams samples that do not match the trigger for `idle`, then plays the inner
+/// transport's script.
+struct IdleAtFirst {
+    inner: SimFx2Transport,
+    idle: Duration,
+    since: std::time::Instant,
+}
+
+#[async_trait]
+impl Fx2Transport for IdleAtFirst {
+    async fn control_out(&self, r: u8, v: u16, i: u16, d: &[u8]) -> Result<()> {
+        self.inner.control_out(r, v, i, d).await
+    }
+    async fn control_in(&self, r: u8, v: u16, i: u16, l: u16) -> Result<Vec<u8>> {
+        self.inner.control_in(r, v, i, l).await
+    }
+    fn submit_bulk_in(&mut self, l: usize) {
+        self.inner.submit_bulk_in(l);
+    }
+    fn pending_bulk_in(&self) -> usize {
+        self.inner.pending_bulk_in()
+    }
+    async fn next_bulk_in(&mut self, t: Duration) -> Fx2BulkEvent {
+        if self.since.elapsed() < self.idle && !self.inner.state.lock().unwrap().cancelled {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.inner.state.lock().unwrap().pending_lens.pop_front();
+            return Fx2BulkEvent::Data(vec![0u8; 512]);
+        }
+        self.inner.next_bulk_in(t).await
+    }
+    fn cancel_all_bulk_in(&mut self) {
+        self.inner.cancel_all_bulk_in();
+    }
+    async fn sleep(&self, d: Duration) {
+        self.inner.sleep(d).await;
+    }
+}
+
+#[tokio::test]
+async fn sim_trigger_timeout_zero_waits_until_the_trigger_a_cancel_or_a_fault() {
+    use bus_badger_core::{TriggerCondition, TriggerSpec, TriggerStage};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let profile = lookup_profile(0x0925, 0x3881).unwrap();
+    let plan = |trigger_timeout_ms: u64| {
+        let mut cfg = CaptureConfig {
+            sample_rate: 1_000_000,
+            sample_count: 200,
+            trigger: Some(TriggerSpec {
+                stages: vec![TriggerStage {
+                    conditions: BTreeMap::from([(0, TriggerCondition::Rising)]),
+                    repeat_count: 1,
+                }],
+                pre_trigger_ratio: 0.25,
+            }),
+            ..Default::default()
+        };
+        cfg.options
+            .insert("trigger_timeout_ms".into(), serde_json::json!(trigger_timeout_ms));
+        Fx2CapturePlan::build(profile, &cfg).unwrap()
+    };
+    let (forever, one_second) = (plan(0), plan(1_000));
+    let controller = |idle: Duration, script: Vec<Fx2BulkEvent>| {
+        let inner = SimFx2Transport::new(SimFx2State {
+            bulk_in_script: script.into(),
+            ..Default::default()
+        });
+        let since = std::time::Instant::now();
+        Fx2Controller::new(profile, IdleAtFirst { inner, idle, since })
+    };
+    // Longer than the one second that 0 used to mean.
+    let idle = Duration::from_millis(1_400);
+    let fires = || vec![Fx2BulkEvent::Data(vec![0x01; 512])];
+
+    let late_trigger = async {
+        let store = controller(idle, fires()).run_capture(&forever).await.unwrap();
+        assert_eq!(store.sample_count(), 200);
+        assert_eq!(store.trigger_sample(), Some(50));
+    };
+    let limited = async {
+        let err = controller(idle, fires()).run_capture(&one_second).await.unwrap_err();
+        assert!(err.to_string().contains("trigger timed out after 1000 ms"), "{err}");
+    };
+    let cancelled = async {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut ctrl = controller(Duration::from_secs(60), vec![]);
+        let run = ctrl.run_capture_with_control(&forever, None, Some(flag.clone()), None);
+        let cancel = async {
+            tokio::time::sleep(idle).await;
+            flag.store(true, Ordering::Relaxed);
+            std::time::Instant::now()
+        };
+        let (res, cancelled_at) = tokio::join!(run, cancel);
+        assert!(res.unwrap_err().to_string().contains("cancelled by user"));
+        assert!(cancelled_at.elapsed() < Duration::from_secs(1));
+    };
+    let faults = async {
+        for (fault, expected) in [
+            (Fx2BulkEvent::Disconnected("unplugged".into()), "disconnected"),
+            (Fx2BulkEvent::Error("EP 0x82 STALL".into()), "USB error"),
+            // The device stopped streaming altogether.
+            (Fx2BulkEvent::Timeout, "Bulk IN timed out"),
+        ] {
+            let err = controller(Duration::from_millis(100), vec![fault])
+                .run_capture(&forever)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    };
+    tokio::join!(late_trigger, limited, cancelled, faults);
+}
+
+#[test]
+fn a_narrower_capture_than_the_device_allows_is_reported_unless_chosen() {
+    let warnings = |pid: u16, sample_rate: u64, channels: Vec<usize>| {
+        let cfg = CaptureConfig {
+            sample_rate,
+            sample_count: 1024,
+            enabled_channels: channels,
+            ..Default::default()
+        };
+        Fx2CapturePlan::build(lookup_profile(0x1D50, pid).unwrap(), &cfg).unwrap().warnings
+    };
+    let reduced = warnings(0x608D, 24_000_000, vec![]);
+    assert_eq!(reduced.len(), 1, "{reduced:?}");
+    assert!(reduced[0].contains("Only channels 0 to 7 of 16"), "{reduced:?}");
+    assert!(warnings(0x608D, 24_000_000, vec![0]).is_empty());
+    assert!(warnings(0x608D, 12_000_000, vec![]).is_empty());
+    assert!(warnings(0x608C, 24_000_000, vec![]).is_empty());
+}

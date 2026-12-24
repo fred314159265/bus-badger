@@ -3,6 +3,7 @@
 //! for Cypress FX2LP / sigrok `fx2lafw` devices.
 
 use crate::fx2lafw::profiles::{Fx2LafwProfile, FX2_16CH_RATES, FX2_8CH_RATES};
+use crate::usb_common::trigger_timeout_option;
 use bus_badger_core::{CaptureStore, TriggerCondition, TriggerSpec};
 use bus_badger_driver_api::{CaptureConfig, CaptureMode, DriverError, Result};
 
@@ -178,6 +179,7 @@ pub struct Fx2CapturePlan {
     pub queue_depth: usize,
     pub timeout_ms: u64,
     pub trigger: Option<TriggerSpec>,
+    /// How long to wait for the trigger; `0` waits until the capture is cancelled.
     pub trigger_timeout_ms: u64,
     /// Non-fatal notes about how the request was adjusted (e.g. a capped pre-trigger
     /// window); surfaced through `LogicDevice::take_capture_warnings`.
@@ -287,11 +289,7 @@ impl Fx2CapturePlan {
             .and_then(|v| v.as_u64())
             .unwrap_or(default_timeout_ms);
 
-        let trigger_timeout_ms = config
-            .options
-            .get("trigger_timeout_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(30_000);
+        let trigger_timeout_ms = trigger_timeout_option(config);
 
         let trigger = config
             .trigger
@@ -299,6 +297,17 @@ impl Fx2CapturePlan {
             .filter(|t| !t.stages.is_empty() && t.stages.iter().any(|s| !s.conditions.is_empty()));
 
         let mut warnings = Vec::new();
+        if config.enabled_channels.is_empty() && requested_max_ch < profile.max_channels {
+            warnings.push(format!(
+                "Only channels 0 to {} of {} were captured: no channels were chosen, and the {} \
+                 records at most {requested_max_ch} at {} Hz. All channels need a sample rate of \
+                 12000000 Hz or less.",
+                requested_max_ch - 1,
+                profile.max_channels,
+                profile.model,
+                config.sample_rate
+            ));
+        }
         if let Some(ref spec) = trigger {
             let target = (!config.continuous).then_some(config.sample_count);
             let (requested, actual) = soft_pre_trigger_samples(spec, target, config.sample_rate);

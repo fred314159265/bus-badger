@@ -31,6 +31,14 @@ const COND_GLYPH: Record<TriggerCondition, string> = {
   E: "↕",
 };
 
+/** 0 = no time limit. */
+const TIMEOUT_CHOICES_S = [0, 10, 30, 60, 300, 1800];
+
+function timeoutLabel(seconds: number): string {
+  if (seconds === 0) return "Until I press Stop";
+  return seconds >= 60 && seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds} s`;
+}
+
 export function TriggerMatrixDrawer({
   channels,
   trigger,
@@ -50,6 +58,11 @@ export function TriggerMatrixDrawer({
   const overLimit = !triggerUnsupported && trigger.stages.length > stageLimit;
 
   const activeChannels = channels.slice(0, Math.min(channels.length, 16));
+
+  // A time limit loaded from a session file may not be one of the usual choices.
+  const timeoutChoices = [...new Set([...TIMEOUT_CHOICES_S, trigger.timeoutSeconds ?? 0])].sort(
+    (a, b) => a - b
+  );
 
   const cycleCell = (stageIdx: number, chIdx: number) => {
     const stages = trigger.stages.map((st, idx) => {
@@ -135,6 +148,32 @@ export function TriggerMatrixDrawer({
               style={{ width: 92, accentColor: "var(--accent)" }}
             />
             <span className="mono">{trigger.preTriggerPercent}%</span>
+          </label>
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              fontSize: 11.5,
+              color: "var(--text-secondary)",
+            }}
+            title="How long a capture waits for the trigger before it gives up"
+          >
+            <span>Wait for trigger:</span>
+            <select
+              className="select-native"
+              value={String(trigger.timeoutSeconds ?? 0)}
+              onChange={(e) => {
+                const seconds = Number(e.target.value);
+                onChange({ ...trigger, timeoutSeconds: seconds > 0 ? seconds : undefined });
+              }}
+            >
+              {timeoutChoices.map((seconds) => (
+                <option key={seconds} value={String(seconds)}>
+                  {timeoutLabel(seconds)}
+                </option>
+              ))}
+            </select>
           </label>
         </div>
 

@@ -3,13 +3,14 @@ use bus_badger_core::format_sr_samplerate;
 use bus_badger_driver_api::{CaptureConfig, CaptureMode};
 use bus_badger_decoders::DecodeProgress;
 use bus_badger_mcp::{
-    run_stdio_server, DecodeQuery, DecodeRunControl, SessionEngine, SessionError,
+    normalize_export_format, run_stdio_server, DecodeQuery, DecodeRunControl, SessionEngine,
+    SessionError,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -125,7 +126,7 @@ enum Commands {
         #[arg(long)]
         vth: Option<f32>,
 
-        /// Comma-separated 0-based channel indices to enable (e.g. `--channels 0,1,2,3`)
+        /// Comma-separated 0-based channel indices to enable (e.g. `--channels 0,1,2,3`; default: as many as the device can record at this rate)
         #[arg(long, value_delimiter = ',')]
         channels: Vec<usize>,
 
@@ -142,7 +143,8 @@ enum Commands {
         pre_trigger: f32,
 
         /// How long to wait for the trigger before giving up, e.g. `30s`, `2m`, `1500ms`
-        /// (a bare number is seconds; minimum 1s). Sets the driver option `trigger_timeout_ms`.
+        /// (a bare number is seconds; minimum 1s, default 30s). `0` waits until the trigger
+        /// fires or you press Ctrl+C. Sets the driver option `trigger_timeout_ms`.
         #[arg(long = "trigger-timeout", value_name = "DURATION")]
         trigger_timeout: Option<String>,
 
@@ -157,6 +159,10 @@ enum Commands {
         /// Output format override (`sr`, `vcd`, `csv`)
         #[arg(long)]
         format: Option<String>,
+
+        /// Replace the output file if it already exists
+        #[arg(long)]
+        force: bool,
 
         /// Output summary as JSON
         #[arg(long)]
@@ -423,6 +429,11 @@ struct InterruptWatch {
 
 impl InterruptWatch {
     async fn install(json: bool) -> Self {
+        Self::install_with_notice(json, "Interrupted: stopping").await
+    }
+
+    /// `notice` is what the first Ctrl+C says is happening.
+    async fn install_with_notice(json: bool, notice: &'static str) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let printing = Arc::new(AtomicBool::new(false));
         let mut first = Box::pin(tokio::signal::ctrl_c());
@@ -438,7 +449,7 @@ impl InterruptWatch {
                 return;
             }
             cancel_flag.store(true, Ordering::SeqCst);
-            eprintln!("\nInterrupted: stopping (press Ctrl+C again to quit at once)...");
+            eprintln!("\n{notice} (press Ctrl+C again to quit at once)...");
             if tokio::signal::ctrl_c().await.is_ok() && !printing_flag.load(Ordering::SeqCst) {
                 if json {
                     print_json_error(
@@ -647,11 +658,17 @@ async fn run(cli: Cli) -> Result<()> {
             options,
             output,
             format,
+            force,
             json,
         } => {
             let trigger = parse_cli_triggers(&triggers, pre_trigger)?;
             let mut options = parse_kv_options(&options)?;
             apply_trigger_timeout(&mut options, trigger_timeout.as_deref())?;
+            // Find out that the result cannot be saved before the device is touched, not
+            // after a capture that may be impossible to repeat.
+            let output = output
+                .map(|path| CaptureOutput::check(path, format.as_deref(), force))
+                .transpose()?;
             let capture_mode = match mode {
                 ModeArg::Stream => CaptureMode::Stream,
                 ModeArg::Buffer => CaptureMode::Buffer,
@@ -674,37 +691,65 @@ async fn run(cli: Cli) -> Result<()> {
                 options,
             };
 
-            let summary = if continuous {
-                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let cancel_flag = std::sync::Arc::clone(&cancel);
-                tokio::spawn(async move {
-                    if tokio::signal::ctrl_c().await.is_ok() {
-                        eprintln!("\nStopping continuous stream...");
-                        cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            // Ctrl+C is the normal way to end a continuous stream or a wait for the trigger
+            // without a time limit, so stop the device cleanly instead of letting the signal
+            // kill the process.
+            let waits_forever = cfg.trigger.is_some()
+                && cfg.options.get("trigger_timeout_ms").and_then(Value::as_u64) == Some(0);
+
+            let mut summary = if continuous || waits_forever {
+                let notice = if continuous {
+                    "Stopping continuous stream"
+                } else {
+                    "Interrupted: stopping"
+                };
+                let interrupt = InterruptWatch::install_with_notice(json, notice).await;
+                if waits_forever {
+                    eprintln!("Waiting for the trigger without a time limit — press Ctrl+C to give up...");
+                }
+                if continuous {
+                    eprintln!("Streaming continuously — press Ctrl+C to stop and save...");
+                }
+                let result = engine
+                    .capture_cancellable(&device, &cfg, interrupt.cancel_flag())
+                    .await;
+                interrupt.output_starts();
+                match result {
+                    // Stopped before there was anything to keep.
+                    Err(err) if interrupt.requested() => {
+                        if json {
+                            print_json_error("interrupted", vec![err.to_string()]);
+                        } else {
+                            eprintln!("Interrupted: {err}");
+                        }
+                        return Err(Interrupted.into());
                     }
-                });
-                eprintln!("Streaming continuously — press Ctrl+C to stop and save...");
-                engine.capture_cancellable(&device, &cfg, cancel).await?
+                    other => other?,
+                }
             } else {
                 engine.capture(&device, &cfg).await?
             };
 
-            if let Some(ref out_path) = output {
-                let fmt = format.unwrap_or_else(|| {
-                    out_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("sr")
-                        .to_string()
-                });
-                engine.save_active(out_path, &fmt)?;
-            }
+            let saved_to = match &output {
+                Some(output) => {
+                    let saved_to = output.save(&engine)?;
+                    if saved_to != output.path {
+                        summary.warnings.push(format!(
+                            "'{}' was created by something else during the capture and was left alone; the capture was saved to '{}' instead.",
+                            output.path.display(),
+                            saved_to.display()
+                        ));
+                    }
+                    Some(saved_to)
+                }
+                None => None,
+            };
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
                 print_capture_summary(&summary);
-                if let Some(out_path) = output {
+                if let Some(out_path) = saved_to {
                     println!("\nSaved capture to {}", out_path.display());
                 }
                 // In JSON mode the warnings are part of the summary (`warnings`). In text
@@ -917,7 +962,10 @@ async fn run(cli: Cli) -> Result<()> {
             let glitch_mode =
                 parse_glitch_mode(&mode, ratio, max_ns, max_samples, summary.sample_rate)?;
 
-            let glitches = engine.find_glitches(&channels, glitch_mode, limit)?;
+            let scan = engine.scan_glitches(&channels, glitch_mode, limit)?;
+            let glitches = &scan.glitches;
+            let truncated_channels: Vec<_> =
+                scan.channels.iter().filter(|c| c.is_truncated()).collect();
             if json {
                 println!(
                     "{}",
@@ -925,12 +973,40 @@ async fn run(cli: Cli) -> Result<()> {
                         "file": file,
                         "sample_rate": summary.sample_rate,
                         "count": glitches.len(),
+                        "truncated": scan.truncated,
+                        "truncated_channels":
+                            truncated_channels.iter().map(|c| c.channel).collect::<Vec<_>>(),
+                        "channels": scan.channels,
                         "glitches": glitches
                     }))?
                 );
             } else {
-                println!("Glitches found: {}", glitches.len());
-                for g in &glitches {
+                if scan.truncated {
+                    let found: u64 = scan.channels.iter().map(|c| c.found).sum();
+                    let at_least = if scan.channels.iter().any(|c| c.found_is_lower_bound) {
+                        "at least "
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "Glitches found: {at_least}{found} ({} shown, limited by --limit {limit})",
+                        glitches.len()
+                    );
+                    println!("Not all glitches are shown for:");
+                    for c in &truncated_channels {
+                        println!(
+                            "  D{:<2} ({:<10}) first {} of {}{}",
+                            c.channel,
+                            c.channel_name,
+                            c.returned,
+                            if c.found_is_lower_bound { "at least " } else { "" },
+                            c.found
+                        );
+                    }
+                } else {
+                    println!("Glitches found: {}", glitches.len());
+                }
+                for g in glitches {
                     println!(
                         "  D{:<2} ({:<10}) @{}..{} width={} samples ({:.3} us) level={}",
                         g.channel,
@@ -1391,9 +1467,90 @@ fn parse_glitch_mode(
     })
 }
 
+/// Where `capture -o` saves to, checked before the capture starts.
+struct CaptureOutput {
+    path: PathBuf,
+    format: String,
+    force: bool,
+}
+
+impl CaptureOutput {
+    /// The format comes from `format`, else the file extension, else it is `sr`.
+    fn check(path: PathBuf, format: Option<&str>, force: bool) -> Result<Self> {
+        let format = format
+            .or_else(|| path.extension().and_then(|e| e.to_str()))
+            .unwrap_or("sr");
+        let format = normalize_export_format(format)?;
+
+        // `Path` ignores a trailing `/` or `/.`, but creating the file would fail on it.
+        let text = path.to_string_lossy();
+        let stem = text.strip_suffix('.').unwrap_or(&text);
+        if path.file_name().is_none()
+            || text.ends_with(std::path::is_separator)
+            || stem.ends_with(std::path::is_separator)
+        {
+            bail!("cannot write '{}': it names a folder, not a file", path.display());
+        }
+
+        let folder = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        match std::fs::metadata(folder) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => bail!(
+                "cannot write '{}': '{}' is not a folder",
+                path.display(),
+                folder.display()
+            ),
+            Err(err) => bail!(
+                "cannot write '{}': cannot access the folder '{}' ({err})",
+                path.display(),
+                folder.display()
+            ),
+        }
+        if path.is_dir() {
+            bail!("cannot write '{}': it is a folder", path.display());
+        }
+        // Like the final save, count a dangling symlink as an existing file.
+        if !force && path.symlink_metadata().is_ok() {
+            bail!(
+                "{} (pass --force to replace it)",
+                SessionError::FileExists(path)
+            );
+        }
+        Ok(Self { path, format, force })
+    }
+
+    /// Save the active capture and return where it went. If a file has appeared at the path
+    /// since [`CaptureOutput::check`], neither it nor the capture is sacrificed: the capture
+    /// goes to a free name next to it.
+    fn save(&self, engine: &SessionEngine) -> Result<PathBuf> {
+        const MAX_ALTERNATIVES: u32 = 1_000;
+        let mut path = self.path.clone();
+        let mut attempt = 0;
+        loop {
+            match engine.save_active_guarded(&path, &self.format, self.force) {
+                Ok(()) => return Ok(path),
+                Err(SessionError::FileExists(_)) if attempt < MAX_ALTERNATIVES => {
+                    attempt += 1;
+                    let mut name = self.path.file_stem().unwrap_or_default().to_os_string();
+                    name.push(format!("-{attempt}"));
+                    if let Some(ext) = self.path.extension() {
+                        name.push(".");
+                        name.push(ext);
+                    }
+                    path = self.path.with_file_name(name);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+}
+
 /// Parse `--trigger-timeout` into milliseconds: `1500ms`, `30s`, `2m`, or a bare number of
-/// seconds (fractions allowed). The drivers never time out sooner than one second, so
-/// shorter values are rejected instead of being silently rounded up.
+/// seconds (fractions allowed). `0` means no limit. The drivers never time out sooner than
+/// one second, so shorter values are rejected instead of being silently rounded up.
 fn parse_trigger_timeout_ms(spec: &str) -> Result<u64> {
     let text = spec.trim().to_ascii_lowercase();
     let (number, unit_ms) = if let Some(n) = text.strip_suffix("ms") {
@@ -1409,8 +1566,11 @@ fn parse_trigger_timeout_ms(spec: &str) -> Result<u64> {
         anyhow!("invalid --trigger-timeout '{spec}' (expected e.g. 30s, 2m, 1500ms, or a number of seconds)")
     })?;
     let ms = value * unit_ms;
+    if ms == 0.0 {
+        return Ok(0);
+    }
     if !ms.is_finite() || ms < 1_000.0 {
-        bail!("invalid --trigger-timeout '{spec}': the minimum is 1s");
+        bail!("invalid --trigger-timeout '{spec}': the minimum is 1s (or 0 to wait until Ctrl+C)");
     }
     if ms > u64::MAX as f64 {
         bail!("invalid --trigger-timeout '{spec}': too large");
@@ -1748,7 +1908,11 @@ mod tests {
         assert_eq!(parse_trigger_timeout_ms("1.5").unwrap(), 1_500);
         assert_eq!(parse_trigger_timeout_ms("1500ms").unwrap(), 1_500);
         assert_eq!(parse_trigger_timeout_ms(" 2M ").unwrap(), 120_000);
-        for bad in ["", "soon", "0", "0.5s", "999ms", "-3s", "nan", "inf", "1h"] {
+        // 0 is "no limit", in any unit.
+        for zero in ["0", "0s", "0ms", "0.0"] {
+            assert_eq!(parse_trigger_timeout_ms(zero).unwrap(), 0, "{zero:?}");
+        }
+        for bad in ["", "soon", "0.5s", "999ms", "-3s", "nan", "inf", "1h"] {
             assert!(parse_trigger_timeout_ms(bad).is_err(), "{bad:?}");
         }
 
@@ -1764,6 +1928,31 @@ mod tests {
         let err = apply_trigger_timeout(&mut options, Some("45s")).unwrap_err();
         assert!(err.to_string().contains("pass only one"));
         assert_eq!(options["trigger_timeout_ms"], Value::from(5_000u64));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_appears_during_the_capture_is_kept_and_so_is_the_capture() {
+        let dir = std::env::temp_dir().join(format!("bus_badger_cli_race_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("run.sr");
+        let output = CaptureOutput::check(path.clone(), None, false).unwrap();
+
+        let mut engine = SessionEngine::with_defaults();
+        let cfg = CaptureConfig {
+            sample_rate: 1_000_000,
+            sample_count: 1_000,
+            ..CaptureConfig::default()
+        };
+        engine.capture("demo", &cfg).await.unwrap();
+        std::fs::write(&path, "someone else's").unwrap();
+        std::fs::write(dir.join("run-1.sr"), "also taken").unwrap();
+
+        let saved_to = output.save(&engine).unwrap();
+        assert_eq!(saved_to, dir.join("run-2.sr"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "someone else's");
+        assert_eq!(engine.load_sr_file(&saved_to).unwrap().sample_count, 1_000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
