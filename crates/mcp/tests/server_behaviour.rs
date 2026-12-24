@@ -1675,3 +1675,17 @@ async fn an_added_marker_does_not_collide_with_a_loaded_one() {
     assert_eq!(engine.list_markers().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn an_mcp_capture_cannot_ask_for_an_endless_trigger_wait() {
+    let mut engine = SessionEngine::with_defaults();
+    let args = |ms: u64| {
+        json!({ "device": "demo", "sample_count": 1000, "options": { "trigger_timeout_ms": ms } })
+    };
+    for ms in [0, 86_400_001, u64::MAX] {
+        let err = call_err(&mut engine, "capture", args(ms)).await;
+        assert!(err.contains("trigger_timeout_ms"), "{err}");
+        assert!(engine.active_slot_name().is_none());
+    }
+    call_ok(&mut engine, "capture", args(86_400_000)).await;
+}

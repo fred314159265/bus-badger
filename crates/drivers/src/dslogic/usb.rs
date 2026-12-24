@@ -8,7 +8,8 @@
 
 use crate::dslogic::profiles::{load_bitstream, lookup_profile, DsLogicProfile, DS_VENDOR_ID};
 use crate::usb_common::{
-    access_fix, claim_usb_interface, probe_usb_access, usb_access_error, UsbTarget,
+    access_fix, claim_usb_interface, probe_usb_access, trigger_wait_limit, usb_access_error,
+    UsbTarget, DEFAULT_TRIGGER_TIMEOUT_MS,
 };
 use crate::dslogic::protocol::{
     encode_ctl_rd_pre, encode_ctl_wr, CrossDataStreamDecoder, DsLogicCapturePlan, DslSetting,
@@ -815,21 +816,32 @@ impl<T: DslTransport> DsLogicController<T> {
 
         // 6. Wait for the 512-byte `ds_trigger_pos` header (poll in 100ms slices when cancellable
         //    or when emitting acquiring progress for multi-second Buffer captures).
-        let header_timeout_ms = expected_fill_ms.saturating_add(plan.trigger_timeout_ms.max(1_000));
-        let header_timeout = Duration::from_millis(header_timeout_ms);
+        //    `None` waits until the capture is cancelled or the transport fails. Without a
+        //    trigger there is nothing to wait for, so a silent device still times out then.
+        let header_timeout = match trigger_wait_limit(plan.trigger_timeout_ms) {
+            None if has_trigger => None,
+            limit => Some(
+                limit
+                    .unwrap_or(Duration::from_millis(DEFAULT_TRIGGER_TIMEOUT_MS))
+                    .saturating_add(Duration::from_millis(expected_fill_ms)),
+            ),
+        };
         let hdr_start = Instant::now();
         let mut last_wait_emit = Instant::now();
-        let poll_slices = cancel.is_some() || (!plan.stream && expected_fill_ms >= 250 && on_progress.is_some());
+        let poll_slices = cancel.is_some()
+            || header_timeout.is_none()
+            || (!plan.stream && expected_fill_ms >= 250 && on_progress.is_some());
         let hdr_bytes = loop {
             if is_cancelled() {
                 self.abort_and_drain().await;
                 return Err(DriverError::Hardware("Capture cancelled by user".into()));
             }
-            let remaining_wait = header_timeout.saturating_sub(hdr_start.elapsed());
+            let remaining_wait =
+                header_timeout.map_or(Duration::MAX, |t| t.saturating_sub(hdr_start.elapsed()));
             let slice_timeout = if poll_slices {
                 Duration::from_millis(100).min(remaining_wait)
             } else {
-                header_timeout
+                remaining_wait
             };
             match self
                 .transport
@@ -838,11 +850,13 @@ impl<T: DslTransport> DsLogicController<T> {
             {
                 BulkInEvent::Data(buf) => break buf,
                 BulkInEvent::Timeout => {
-                    if !poll_slices || hdr_start.elapsed() >= header_timeout {
+                    if let Some(limit) =
+                        header_timeout.filter(|t| !poll_slices || hdr_start.elapsed() >= *t)
+                    {
                         self.abort_and_drain().await;
                         return Err(DriverError::Hardware(format!(
                             "DSLogic timed out after {} ms waiting for trigger/capture header",
-                            header_timeout_ms
+                            limit.as_millis()
                         )));
                     }
                     if !plan.stream

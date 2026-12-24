@@ -143,7 +143,8 @@ enum Commands {
         pre_trigger: f32,
 
         /// How long to wait for the trigger before giving up, e.g. `30s`, `2m`, `1500ms`
-        /// (a bare number is seconds; minimum 1s). Sets the driver option `trigger_timeout_ms`.
+        /// (a bare number is seconds; minimum 1s, default 30s). `0` waits until the trigger
+        /// fires or you press Ctrl+C. Sets the driver option `trigger_timeout_ms`.
         #[arg(long = "trigger-timeout", value_name = "DURATION")]
         trigger_timeout: Option<String>,
 
@@ -685,6 +686,11 @@ async fn run(cli: Cli) -> Result<()> {
                 options,
             };
 
+            // Without a time limit Ctrl+C is the normal way to end the wait for the trigger, so
+            // stop the device cleanly instead of letting the signal kill the process.
+            let waits_forever = cfg.trigger.is_some()
+                && cfg.options.get("trigger_timeout_ms").and_then(Value::as_u64) == Some(0);
+
             let mut summary = if continuous {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let cancel_flag = std::sync::Arc::clone(&cancel);
@@ -696,6 +702,24 @@ async fn run(cli: Cli) -> Result<()> {
                 });
                 eprintln!("Streaming continuously — press Ctrl+C to stop and save...");
                 engine.capture_cancellable(&device, &cfg, cancel).await?
+            } else if waits_forever {
+                let interrupt = InterruptWatch::install(json).await;
+                eprintln!("Waiting for the trigger without a time limit — press Ctrl+C to give up...");
+                let result = engine
+                    .capture_cancellable(&device, &cfg, interrupt.cancel_flag())
+                    .await;
+                interrupt.output_starts();
+                match result {
+                    Err(err) if interrupt.requested() => {
+                        if json {
+                            print_json_error("interrupted", vec![err.to_string()]);
+                        } else {
+                            eprintln!("Interrupted: {err}");
+                        }
+                        return Err(Interrupted.into());
+                    }
+                    other => other?,
+                }
             } else {
                 engine.capture(&device, &cfg).await?
             };
@@ -1509,8 +1533,8 @@ impl CaptureOutput {
 }
 
 /// Parse `--trigger-timeout` into milliseconds: `1500ms`, `30s`, `2m`, or a bare number of
-/// seconds (fractions allowed). The drivers never time out sooner than one second, so
-/// shorter values are rejected instead of being silently rounded up.
+/// seconds (fractions allowed). `0` means no limit. The drivers never time out sooner than
+/// one second, so shorter values are rejected instead of being silently rounded up.
 fn parse_trigger_timeout_ms(spec: &str) -> Result<u64> {
     let text = spec.trim().to_ascii_lowercase();
     let (number, unit_ms) = if let Some(n) = text.strip_suffix("ms") {
@@ -1526,8 +1550,11 @@ fn parse_trigger_timeout_ms(spec: &str) -> Result<u64> {
         anyhow!("invalid --trigger-timeout '{spec}' (expected e.g. 30s, 2m, 1500ms, or a number of seconds)")
     })?;
     let ms = value * unit_ms;
+    if ms == 0.0 {
+        return Ok(0);
+    }
     if !ms.is_finite() || ms < 1_000.0 {
-        bail!("invalid --trigger-timeout '{spec}': the minimum is 1s");
+        bail!("invalid --trigger-timeout '{spec}': the minimum is 1s (or 0 to wait until Ctrl+C)");
     }
     if ms > u64::MAX as f64 {
         bail!("invalid --trigger-timeout '{spec}': too large");
@@ -1865,7 +1892,11 @@ mod tests {
         assert_eq!(parse_trigger_timeout_ms("1.5").unwrap(), 1_500);
         assert_eq!(parse_trigger_timeout_ms("1500ms").unwrap(), 1_500);
         assert_eq!(parse_trigger_timeout_ms(" 2M ").unwrap(), 120_000);
-        for bad in ["", "soon", "0", "0.5s", "999ms", "-3s", "nan", "inf", "1h"] {
+        // 0 is "no limit", in any unit.
+        for zero in ["0", "0s", "0ms", "0.0"] {
+            assert_eq!(parse_trigger_timeout_ms(zero).unwrap(), 0, "{zero:?}");
+        }
+        for bad in ["", "soon", "0.5s", "999ms", "-3s", "nan", "inf", "1h"] {
             assert!(parse_trigger_timeout_ms(bad).is_err(), "{bad:?}");
         }
 

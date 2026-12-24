@@ -11,7 +11,8 @@ use crate::fx2lafw::profiles::{
     default_user_firmware_dir, lookup_profile, resolve_firmware_path, Fx2LafwProfile,
 };
 use crate::usb_common::{
-    access_fix, claim_usb_interface, os_driver_problem, usb_access_error, UsbTarget,
+    access_fix, claim_usb_interface, os_driver_problem, trigger_wait_limit, usb_access_error,
+    UsbTarget,
 };
 use crate::fx2lafw::protocol::{
     parse_firmware_image, parse_intel_hex, Fx2CapturePlan, Fx2SampleUnpacker, Fx2SoftTrigger,
@@ -1077,7 +1078,8 @@ impl<T: Fx2Transport> Fx2Controller<T> {
         emit_progress(initial_phase, 0, target_samples, CaptureStorageStats::default());
 
         let data_timeout = Duration::from_millis(plan.timeout_ms.max(200));
-        let trigger_timeout = Duration::from_millis(plan.trigger_timeout_ms.max(1_000));
+        // `None` waits until the capture is cancelled or the transport fails or stalls.
+        let trigger_timeout = trigger_wait_limit(plan.trigger_timeout_ms);
         let start_instant = Instant::now();
         let mut idle_start = Instant::now();
         let mut last_emit = Instant::now();
@@ -1246,7 +1248,7 @@ impl<T: Fx2Transport> Fx2Controller<T> {
             }
 
             let waiting_trig = soft_trigger.as_ref().is_some_and(|t| !t.is_triggered());
-            if waiting_trig && start_instant.elapsed() >= trigger_timeout {
+            if waiting_trig && trigger_timeout.is_some_and(|t| start_instant.elapsed() >= t) {
                 self.finish_and_drain(plan).await;
                 return Err(DriverError::Hardware(format!(
                     "FX2LAFW software trigger timed out after {} ms",

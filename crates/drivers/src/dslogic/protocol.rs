@@ -5,6 +5,7 @@
 //! header parsing, and zero-transpose `LA_CROSS_DATA` planar ingest into `CaptureStore`.
 
 use crate::dslogic::profiles::{DsLogicChannelMode, DsLogicProfile};
+use crate::usb_common::trigger_timeout_option;
 use bus_badger_core::{CaptureStore, ChannelInfo, TriggerCondition, TriggerSpec};
 use bus_badger_driver_api::{CaptureConfig, CaptureMode, DriverError, Result};
 
@@ -212,6 +213,7 @@ pub struct DsLogicCapturePlan {
     pub internal_test: bool,
     pub vth_volts: f32,
     pub vth_dac: u8,
+    /// How long to wait for the trigger; `0` waits until the capture is cancelled.
     pub trigger_timeout_ms: u64,
     pub transfer_size: usize,
     pub num_transfers: usize,
@@ -252,11 +254,7 @@ impl DsLogicCapturePlan {
             .and_then(|v| v.as_str())
             .map(|s| s.eq_ignore_ascii_case("falling"))
             .unwrap_or(false);
-        let trigger_timeout_ms = config
-            .options
-            .get("trigger_timeout_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(30_000);
+        let trigger_timeout_ms = trigger_timeout_option(config);
 
         let effective_mode = if internal_test {
             CaptureMode::Buffer

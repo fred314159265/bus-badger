@@ -1,10 +1,30 @@
 //! Cross-platform `nusb` helpers shared by USB logic analyzer drivers.
 
-use bus_badger_driver_api::{AccessStatus, DriverError};
+use bus_badger_driver_api::{AccessStatus, CaptureConfig, DriverError};
 use nusb::{Device, Error, ErrorKind, Interface};
 use std::future::Future;
 use std::time::Duration;
 use tracing::debug;
+
+/// How long a capture waits for its trigger unless the option `trigger_timeout_ms` says
+/// otherwise.
+pub(crate) const DEFAULT_TRIGGER_TIMEOUT_MS: u64 = 30_000;
+
+/// The driver option `trigger_timeout_ms`: a non-negative JSON integer. Any other JSON type
+/// (including a string) counts as not set.
+pub(crate) fn trigger_timeout_option(config: &CaptureConfig) -> u64 {
+    config
+        .options
+        .get("trigger_timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_TRIGGER_TIMEOUT_MS)
+}
+
+/// The wait that `trigger_timeout_ms` stands for: `0` is no limit (`None`, wait until the
+/// capture is cancelled), anything else at least one second.
+pub(crate) fn trigger_wait_limit(trigger_timeout_ms: u64) -> Option<Duration> {
+    (trigger_timeout_ms != 0).then(|| Duration::from_millis(trigger_timeout_ms.max(1_000)))
+}
 
 /// macOS `kIOReturnExclusiveAccess`: another client holds the device open exclusively.
 /// IOKit reports it for a device-level open, which `nusb` surfaces as `ErrorKind::Other`.
