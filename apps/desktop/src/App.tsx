@@ -30,7 +30,6 @@ import {
   pickOpenJsPath,
   pickOpenSrPath,
   pickSavePath,
-  renameChannelBackend,
   sendCrashReportTelemetry,
   setMcpAllowLiveCapture as persistMcpAllowLiveCapture,
   setTelemetryDecision,
@@ -1064,7 +1063,14 @@ export function App() {
     cancelQuit,
     quitWithoutSaving,
     saveAllAndQuit,
-  } = useSaveController({ tabs, tabsRef, capturingTabId, updateTab, notify });
+  } = useSaveController({
+    tabs,
+    tabsRef,
+    capturingTabId,
+    isTabCapturing: capture.isTabCapturing,
+    updateTab,
+    notify,
+  });
 
   const handleSaveSrFile = useCallback(async () => {
     if (activeTab) await saveTab(activeTab.id);
@@ -2340,7 +2346,7 @@ export function App() {
               updateActiveTab((t) => toggleGroupCollapsed(t, gid))
             }
             onRenameChannel={(chIdx, nextName) => {
-              void renameChannelBackend(activeTab.id, chIdx, nextName);
+              void capture.renameChannel(activeTab.id, chIdx, nextName);
               updateActiveTab((t) => renameChannel(t, chIdx, nextName));
             }}
             onCycleChannelColor={(chIdx) => updateActiveTab((t) => cycleChannelColor(t, chIdx))}
@@ -2460,7 +2466,7 @@ export function App() {
           theme={theme}
           activePanel={inspectorPanel}
           mcpTargetTabId={mcpTargetTabId}
-          isCapturing={isCapturing && capturingTabId === activeTab.id}
+          acquiring={captureProgress?.sessionId === activeTab.id}
           mcpConnected={isMcpBridgeAvailable()}
           mcpAllowLiveCapture={mcpAllowLiveCapture}
           mcpLog={mcpLog}

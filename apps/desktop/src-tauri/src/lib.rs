@@ -281,6 +281,9 @@ enum PathAccess {
 /// not pick. The frontend matches on it to fall back to a save dialog.
 const PATH_NOT_ALLOWED_PREFIX: &str = "PATH_NOT_ALLOWED:";
 
+/// Prefix of the error returned instead of saving over a file that was only partly loaded.
+const PARTIAL_SOURCE_PREFIX: &str = "PARTIAL_SOURCE:";
+
 /// Resolve a user-supplied path to the form grants are stored in: absolute, with the
 /// parent directory canonicalized (the file itself may not exist yet for a save).
 fn normalize_user_path(path: &Path) -> Result<PathBuf, String> {
@@ -313,6 +316,9 @@ pub struct DesktopState {
     active_captures: Mutex<HashMap<String, Arc<AtomicBool>>>,
     active_decodes: Mutex<HashMap<(String, String), Arc<AtomicBool>>>,
     path_grants: Mutex<PathGrants>,
+    /// Files that hold more than could be loaded from them (analog channels, ...), by the
+    /// session showing them. That session must never save over its file.
+    partial_sources: Mutex<HashMap<String, PathBuf>>,
     hardware_lock: tokio::sync::Mutex<()>,
 }
 
@@ -343,6 +349,7 @@ impl DesktopState {
             active_captures: Mutex::new(HashMap::new()),
             active_decodes: Mutex::new(HashMap::new()),
             path_grants: Mutex::new(PathGrants::default()),
+            partial_sources: Mutex::new(HashMap::new()),
             hardware_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -562,6 +569,9 @@ impl DesktopState {
             }
         }
         self.cancel_decode(session_id, None);
+        if let Ok(mut sources) = self.partial_sources.lock() {
+            sources.remove(session_id);
+        }
         if let Ok(mut watchers) = self.watchers.lock() {
             watchers.retain(|(sid, _), entry| {
                 if sid == session_id {
@@ -576,6 +586,31 @@ impl DesktopState {
             .write()
             .map(|mut sessions| sessions.remove(session_id).is_some())
             .unwrap_or(false)
+    }
+
+    fn protect_partial_source(&self, session_id: &str, path: &Path) -> Result<(), String> {
+        let path = normalize_user_path(path)?;
+        self.partial_sources
+            .lock()
+            .map_err(|_| "partial source lock poisoned".to_string())?
+            .insert(session_id.to_string(), path);
+        Ok(())
+    }
+
+    /// Refuse to replace the file a session was only partly loaded from, whatever spelling
+    /// or link it is reached through.
+    fn check_save_target(&self, session_id: &str, target: &Path) -> Result<(), String> {
+        let sources = self
+            .partial_sources
+            .lock()
+            .map_err(|_| "partial source lock poisoned".to_string())?;
+        match sources.get(session_id) {
+            Some(source) if *source == normalize_user_path(target)? => Err(format!(
+                "{PARTIAL_SOURCE_PREFIX} '{}' holds data that was not loaded",
+                target.display()
+            )),
+            _ => Ok(()),
+        }
     }
 
     fn grant_path(&self, path: &Path, read: bool, write: bool) {
@@ -1253,6 +1288,7 @@ async fn load_sr_file(
 ) -> Result<CaptureSessionInfo, String> {
     let sid_clone = session_id.clone();
     let app_clone = app.clone();
+    let source = PathBuf::from(&path);
     let (store, info) = log_err(
         "backend:load_sr_file",
         tokio::task::spawn_blocking(move || -> Result<_, String> {
@@ -1290,6 +1326,13 @@ async fn load_sr_file(
         .map_err(|e| format!("load_sr_file worker failed: {e}"))
         .and_then(|r| r),
     )?;
+    let partly_loaded = !info.warnings.is_empty();
+    if partly_loaded {
+        log_err(
+            "backend:load_sr_file",
+            state.protect_partial_source(&session_id, &source),
+        )?;
+    }
     log_err("backend:load_sr_file", state.insert_session(session_id, store))?;
     Ok(info)
 }
@@ -1389,6 +1432,7 @@ async fn save_sr_file(
     session_json: Option<String>,
 ) -> Result<(), String> {
     let session = log_err("backend:save_sr_file", state.get_session(&session_id))?;
+    state.check_save_target(&session_id, Path::new(&path))?;
     let res = tokio::task::spawn_blocking(move || {
         let store = session
             .read()
@@ -1659,7 +1703,8 @@ async fn channel_stats(
     session_id: String,
     channel: usize,
 ) -> Result<ChannelStats, String> {
-    let session = state.get_view_session(&session_id)?;
+    // The finished capture: numbers of one still filling up would be outdated on arrival.
+    let session = state.get_session(&session_id)?;
     tokio::task::spawn_blocking(move || {
         let store = session
             .read()
@@ -3390,6 +3435,33 @@ mod tests {
             let seen = captures.lock().unwrap();
             assert_eq!(seen[0].options.get("trigger_timeout_ms").cloned(), expected);
         }
+    }
+
+    #[test]
+    fn a_partly_loaded_file_is_never_a_save_target_for_its_session() {
+        let state = DesktopState::new();
+        let dir = temp_dir("partial_source");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let source = dir.join("bench.sr");
+        std::fs::write(&source, b"x").unwrap();
+        state.protect_partial_source("tab-1", &source).unwrap();
+
+        let mut aliases = vec![source.clone(), dir.join("sub").join("..").join("bench.sr")];
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.sr");
+            std::os::unix::fs::symlink(&source, &link).unwrap();
+            aliases.push(link);
+        }
+        for alias in aliases {
+            let err = state.check_save_target("tab-1", &alias).unwrap_err();
+            assert!(err.starts_with(PARTIAL_SOURCE_PREFIX), "{err}");
+        }
+        state.check_save_target("tab-1", &dir.join("other.sr")).unwrap();
+        state.check_save_target("tab-2", &source).unwrap();
+        state.close_session("tab-1");
+        assert!(state.partial_sources.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

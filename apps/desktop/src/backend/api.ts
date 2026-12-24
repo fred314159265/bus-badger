@@ -514,6 +514,11 @@ export async function onNativeFileDrop(
   return unlisten;
 }
 
+/** The backend refused to save over a file it could not load completely. */
+export function isPartialSourceError(err: unknown): boolean {
+  return String(err).includes("PARTIAL_SOURCE:");
+}
+
 export async function saveSrFile(
   sessionId: string,
   path: string,

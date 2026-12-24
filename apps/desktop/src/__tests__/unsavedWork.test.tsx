@@ -87,12 +87,17 @@ describe("saving a file that was not fully loaded", () => {
 
   it("refuses the original file even when it is picked in the dialog", async () => {
     installPartialFile();
-    fakeBackend.on("pick_save_path", () => "/caps/bench.sr");
+    // However the path is spelled, the backend recognises the file.
+    fakeBackend.on("pick_save_path", () => "/caps/sub/../bench.sr");
+    fakeBackend.on("save_sr_file", () =>
+      Promise.reject("PARTIAL_SOURCE: '/caps/sub/../bench.sr' holds data that was not loaded")
+    );
     render(<App />);
     await openFile();
+    addMarker();
     pressSave();
     await screen.findByText(/Not saved: bench\.sr holds data that was not loaded/);
-    expect(saves()).toHaveLength(0);
+    expect(isDirty()).toBe(true);
   });
 });
 
@@ -122,6 +127,27 @@ describe("edits made while a save is running", () => {
     expect(JSON.parse(saves()[1].args.sessionJson).markers).toHaveLength(2);
     await act(async () => release());
     await waitFor(() => expect(isDirty()).toBe(false));
+  });
+
+  it("are written after the save that was already running, never under it", async () => {
+    installSrFile("");
+    const release = holdSaves();
+    render(<App />);
+    await openDirtyFile();
+    pressSave();
+    await waitFor(() => expect(saves()).toHaveLength(1));
+    addMarker();
+    fireEvent.click(screen.getByRole("button", { name: /^Close / }));
+    fireEvent.click(await screen.findByRole("button", { name: "Save & Close" }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(saves()).toHaveLength(1);
+
+    await act(async () => release());
+    await waitFor(() => expect(saves()).toHaveLength(2));
+    expect(JSON.parse(saves()[1].args.sessionJson).markers).toHaveLength(2);
+    expect(screen.queryAllByRole("tab")).toHaveLength(1);
+    await act(async () => release());
+    await waitFor(() => expect(screen.queryAllByRole("tab")).toHaveLength(0));
   });
 
   it("do not include moving the view", async () => {
@@ -193,6 +219,34 @@ describe("quitting", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Save All & Quit" }));
     await waitFor(() => expect(fakeBackend.callsTo("confirm_quit")).toHaveLength(1));
     expect(saves()).toHaveLength(2);
+  });
+});
+
+describe("Save All & Quit", () => {
+  it("stays open when an already saved tab changes while another is written", async () => {
+    installSrFile("");
+    const release = holdSaves();
+    render(<App />);
+    await openDirtyFile();
+    fireEvent.click(screen.getByRole("button", { name: "New tab or open capture" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Open .*\.sr/ }));
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(2));
+    await act(async () => {});
+    addMarker();
+    await waitFor(() => expect(screen.getAllByLabelText("Unsaved changes")).toHaveLength(2));
+
+    await act(async () => fakeBackend.emit("quit-requested", null));
+    fireEvent.click(await screen.findByRole("button", { name: "Save All & Quit" }));
+    await waitFor(() => expect(saves()).toHaveLength(1));
+    await act(async () => release());
+    await waitFor(() => expect(saves()).toHaveLength(2));
+    // Back to the first tab, whose file is already written, and edit it.
+    fireEvent.click(screen.getAllByRole("tab")[0]);
+    fireEvent.click(screen.getByRole("button", { name: /cursor A/i }));
+    await act(async () => release());
+
+    await screen.findByText(/something changed meanwhile/);
+    expect(fakeBackend.callsTo("confirm_quit")).toHaveLength(0);
   });
 });
 

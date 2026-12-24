@@ -187,7 +187,7 @@ describe("hardware capture", () => {
     expect(saved.sampleCount).toBe(5_000);
   });
 
-  it("ignores live progress that belongs to another tab's session", async () => {
+  it("ignores live progress of a capture that is not running (any more)", async () => {
     const { pending } = installManualCapture();
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "New Live Hardware Capture" }));
@@ -199,8 +199,8 @@ describe("hardware capture", () => {
 
     act(() =>
       fakeBackend.emit("capture-progress", {
-        session_id: "some-other-session",
-        phase: "acquiring",
+        session_id: pending[0].request.session_id,
+        phase: "streaming",
         sample_rate: 1_000_000,
         samples_captured: 77,
         target_samples: 1000,
@@ -238,6 +238,40 @@ describe("ending a capture", () => {
     expect(fakeBackend.callsTo("stop_capture")).toHaveLength(calls + 1);
   });
 
+  it("never lets a leftover Stop reach the next capture", async () => {
+    const { pending } = installManualCapture();
+    fakeBackend.on("stop_capture", () => false);
+    render(<App />);
+    await openHardwareTab();
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    startCapture(); // Stop
+    await waitFor(() => expect(fakeBackend.callsTo("stop_capture")).toHaveLength(1));
+    await act(async () => pending[0].succeed(1_000));
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(2));
+    const calls = fakeBackend.callsTo("stop_capture").length;
+    await new Promise((r) => setTimeout(r, 250));
+    expect(fakeBackend.callsTo("stop_capture")).toHaveLength(calls);
+  });
+
+  it("refuses to save while capturing, when tab and backend hold different captures", async () => {
+    const { pending } = installManualCapture();
+    render(<App />);
+    await openHardwareTab();
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => pending[0].succeed(1_000));
+    fireEvent.keyDown(document.body, { key: "m" });
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(2));
+    fireEvent.keyDown(document.body, { key: "s", ctrlKey: true });
+    await screen.findByText(/Not saved: .* is still capturing/);
+    expect(fakeBackend.callsTo("save_sr_file")).toHaveLength(0);
+    await act(async () => pending[1].fail("Capture cancelled by user"));
+    expect((await saveAndReadSession(1)).markers).toHaveLength(1);
+  });
+
   async function startRepeatRun(pending: PendingCapture[]): Promise<void> {
     await openHardwareTab();
     fireEvent.click(screen.getByRole("button", { name: "Select capture mode" }));
@@ -253,7 +287,8 @@ describe("ending a capture", () => {
     await waitFor(() => expect(pending).toHaveLength(2));
     await act(async () => pending[1].succeed(1_000));
 
-    startCapture(); // Space in the pause: must stop, not start
+    // A click right after a capture that took no time at all is still a deliberate Stop.
+    fireEvent.click(screen.getByRole("button", { name: /Stop/ }), { detail: 1 });
     await screen.findByText("Capture stopped");
     await new Promise((r) => setTimeout(r, 400));
     expect(pending).toHaveLength(2);
@@ -289,6 +324,39 @@ describe("a re-capture", () => {
         { sessionId: pending[0].request.session_id, channel: 0, name: "D0" },
       ])
     );
+  });
+});
+
+describe("renaming a channel", () => {
+  it("while a new capture receives its names is applied last", async () => {
+    const { pending } = installManualCapture();
+    let releaseFirst!: () => void;
+    fakeBackend.on("rename_channel", () =>
+      fakeBackend.callsTo("rename_channel").length === 1
+        ? new Promise((resolve) => (releaseFirst = () => resolve(null)))
+        : null
+    );
+    render(<App />);
+    await openHardwareTab();
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    const channels = fakeChannels(pending[0].request.enabled_channels.length, 40);
+    channels[0].name = "x0";
+    channels[1].name = "x1";
+    await act(async () => pending[0].succeed(1_000, { channels }));
+    await waitFor(() => expect(fakeBackend.callsTo("rename_channel")).toHaveLength(1));
+
+    fireEvent.doubleClick(screen.getByTitle("D1 (double-click to rename)"));
+    const input = await screen.findByDisplayValue("D1");
+    fireEvent.change(input, { target: { value: "SDA" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await act(async () => releaseFirst());
+    await waitFor(() =>
+      expect(fakeBackend.lastCall("rename_channel")?.args).toMatchObject({ channel: 1, name: "SDA" })
+    );
+    // (Enter also blurs the field, which may repeat the same rename.)
+    const names = fakeBackend.callsTo("rename_channel").map((c) => c.args.name);
+    expect([...new Set(names)]).toEqual(["D0", "D1", "SDA"]);
   });
 });
 
@@ -330,5 +398,30 @@ describe("channel statistics", () => {
     await act(async () => pending[1].succeed(1_000));
     expect((await screen.findAllByText("97e · 25%")).length).toBeGreaterThan(0);
     expect(screen.queryByText("41e · 25%")).toBeNull();
+  });
+
+  it("follow every capture of a Repeat run", async () => {
+    const { pending } = installManualCapture();
+    let edges = 0;
+    fakeBackend.on("channel_stats", (args) => ({
+      channel: args.channel,
+      name: "x",
+      edge_count: edges,
+      duty_cycle: 0.5,
+      min_pulse_us: null,
+      max_pulse_us: null,
+      estimated_freq_hz: null,
+    }));
+    render(<App />);
+    await openHardwareTab();
+    fireEvent.click(screen.getByRole("button", { name: "Timing and Markers" }));
+    fireEvent.click(screen.getByRole("button", { name: "Select capture mode" }));
+    fireEvent.click(await screen.findByText("Repeat (Auto-rearm)"));
+    for (const run of [1, 2]) {
+      await waitFor(() => expect(pending).toHaveLength(run));
+      edges = run * 100;
+      await act(async () => pending[run - 1].succeed(1_000));
+      expect((await screen.findAllByText(`${run * 100}e · 50%`)).length).toBeGreaterThan(0);
+    }
   });
 });

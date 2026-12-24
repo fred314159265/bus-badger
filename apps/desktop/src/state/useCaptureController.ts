@@ -48,27 +48,6 @@ export interface CaptureControllerDeps {
 }
 
 /**
- * A new capture starts with default channel names in the backend. Give it the names shown
- * on the tab, so saves and exports carry them.
- */
-async function syncChannelNames(
-  tabId: string,
-  shown: CaptureTab,
-  captured: { index: number; name: string }[]
-): Promise<void> {
-  const names = new Map(shown.channels.map((c) => [c.index, c.name]));
-  for (const { index, name } of captured) {
-    const wanted = names.get(index);
-    if (!wanted || wanted === name) continue;
-    try {
-      await renameChannelBackend(tabId, index, wanted);
-    } catch (err) {
-      logFrontendEvent("capture.rename", `channel ${index}: ${String(err)}`, "ERROR");
-    }
-  }
-}
-
-/**
  * Runs captures: at most one at a time, on one tab, from Start until the run is over.
  * A Repeat run spans many captures and counts as capturing during the pauses between them.
  */
@@ -89,6 +68,10 @@ export function useCaptureController(deps: CaptureControllerDeps) {
   const pendingDemoCompletionRef = useRef<(() => void) | null>(null);
   const repeatActiveRef = useRef<boolean>(false);
   const forceRestartRef = useRef<boolean>(false);
+  /** Counts captures, so late work can tell whether "its" capture is still the current one. */
+  const captureSeqRef = useRef<number>(0);
+  /** Renames reach the backend in the order they were made. */
+  const lastRenameRef = useRef<Promise<void>>(Promise.resolve());
   /** Set while a run pauses before its next capture. */
   const nextRunTimerRef = useRef<number | null>(null);
 
@@ -140,14 +123,49 @@ export function useCaptureController(deps: CaptureControllerDeps) {
     setIsCapturing(false);
   };
 
+  const renameChannels = (tabId: string, names: [index: number, name: string][]): Promise<void> => {
+    lastRenameRef.current = lastRenameRef.current.then(async () => {
+      for (const [index, name] of names) {
+        try {
+          await renameChannelBackend(tabId, index, name);
+        } catch (err) {
+          logFrontendEvent("capture.rename", `channel ${index}: ${String(err)}`, "ERROR");
+        }
+      }
+    });
+    return lastRenameRef.current;
+  };
+
+  /**
+   * A new capture starts with default channel names in the backend. Give it the names
+   * shown on the tab, so saves and exports carry them.
+   */
+  const syncChannelNames = (
+    tabId: string,
+    shown: CaptureTab,
+    captured: { index: number; name: string }[]
+  ): Promise<void> => {
+    const names = new Map(shown.channels.map((c) => [c.index, c.name]));
+    return renameChannels(
+      tabId,
+      captured.flatMap(({ index, name }): [number, string][] => {
+        const wanted = names.get(index);
+        return wanted && wanted !== name ? [[index, wanted]] : [];
+      })
+    );
+  };
+
   /** Stop the capture in flight, also when its request has not reached the backend yet. */
   const stopHardware = (tabId: string) => {
-    const startedAt = captureStartedAtRef.current;
+    const seq = captureSeqRef.current;
     const attempt = async () => {
-      const stopped = await stopCapture(tabId).catch(() => false);
-      const stillRunning =
-        capturingTabIdRef.current === tabId && captureStartedAtRef.current === startedAt;
-      if (!stopped && stillRunning) window.setTimeout(() => void attempt(), STOP_RETRY_MS);
+      // Never reaches a later capture of the same tab.
+      const current =
+        isCapturingRef.current && captureSeqRef.current === seq && nextRunTimerRef.current === null;
+      if (!current) return;
+      if (!(await stopCapture(tabId).catch(() => false))) {
+        window.setTimeout(() => void attempt(), STOP_RETRY_MS);
+      }
     };
     void attempt();
   };
@@ -162,6 +180,7 @@ export function useCaptureController(deps: CaptureControllerDeps) {
     const isRealHw = !isDemoDeviceId(targetTab.hardware.deviceId);
     isCapturingRef.current = true;
     captureStartedAtRef.current = performance.now();
+    captureSeqRef.current += 1;
     capturingTabIdRef.current = targetTab.id;
     setCapturingTabId(targetTab.id);
     repeatActiveRef.current = runMode === "repeat";
@@ -406,8 +425,11 @@ export function useCaptureController(deps: CaptureControllerDeps) {
 
   const stop = (detail?: number) => {
     // Ignore accidental double-click Stop immediately after Start (pointer clicks only;
-    // keyboard stops pass no detail and are always honored).
+    // keyboard stops pass no detail and are always honored). A Repeat run that is already
+    // between captures is not "just started".
+    const betweenRuns = nextRunTimerRef.current !== null;
     if (
+      !betweenRuns &&
       typeof detail === "number" &&
       captureStartedAtRef.current > 0 &&
       performance.now() - captureStartedAtRef.current < 300
@@ -420,7 +442,6 @@ export function useCaptureController(deps: CaptureControllerDeps) {
     const tab = tabsRef.current.find((t) => t.id === tabId);
     repeatActiveRef.current = false;
     forceRestartRef.current = false;
-    const betweenRuns = nextRunTimerRef.current !== null;
     if (!betweenRuns && tab && !isDemoDeviceId(tab.hardware.deviceId)) {
       stopHardware(tabId);
       notify("Stopping hardware capture…");
@@ -486,5 +507,7 @@ export function useCaptureController(deps: CaptureControllerDeps) {
     forceTrigger,
     releaseTab,
     isTabCapturing,
+    renameChannel: (tabId: string, index: number, name: string) =>
+      renameChannels(tabId, [[index, name]]),
   };
 }

@@ -51,8 +51,8 @@ interface RightInspectorProps {
   theme: ThemeMode;
   activePanel: InspectorTab;
   mcpTargetTabId: string;
-  /** A capture is running on this tab. */
-  isCapturing?: boolean;
+  /** Samples are being acquired for this tab right now (not: a Repeat run is pausing). */
+  acquiring?: boolean;
   mcpConnected?: boolean;
   mcpAllowLiveCapture: boolean;
   mcpLog: McpActivityEntry[];
@@ -162,7 +162,7 @@ export function RightInspector({
   theme,
   activePanel,
   mcpTargetTabId,
-  isCapturing = false,
+  acquiring = false,
   mcpConnected,
   mcpAllowLiveCapture,
   mcpLog,
@@ -275,10 +275,10 @@ export function RightInspector({
   };
 
   // Statistics come from the backend and are reloaded when the capture is replaced, not
-  // on every edit. While samples stream in, the capture in flight is not measured.
+  // on every edit. While a new one is acquired, the numbers of the last one stay (dimmed).
   const statsChannels = tab.channels.filter((c) => c.visible).slice(0, 12);
   const statsRequest =
-    activePanel === "timing" && !isCapturing
+    activePanel === "timing" && !acquiring
       ? JSON.stringify([
           tab.id,
           tab.dataRevision ?? 0,
@@ -288,25 +288,24 @@ export function RightInspector({
       : null;
   const [channelStats, setChannelStats] = useState<{
     request: string;
+    sessionId: string;
     byChannel: Map<number, ChannelStatsSummary>;
   } | null>(null);
+  const latestStatsRequestRef = useRef<string | null>(null);
   useEffect(() => {
-    if (statsRequest === null) return;
+    if (statsRequest === null || latestStatsRequestRef.current === statsRequest) return;
+    latestStatsRequestRef.current = statsRequest;
     const [sessionId, , , indices] = JSON.parse(statsRequest) as [string, number, number, number[]];
-    let stale = false;
     void Promise.allSettled(indices.map((index) => getChannelStats(sessionId, index))).then(
       (results) => {
-        if (stale) return;
+        if (latestStatsRequestRef.current !== statsRequest) return;
         const byChannel = new Map<number, ChannelStatsSummary>();
         results.forEach((r, i) => {
           if (r.status === "fulfilled") byChannel.set(indices[i], r.value);
         });
-        setChannelStats({ request: statsRequest, byChannel });
+        setChannelStats({ request: statsRequest, sessionId, byChannel });
       }
     );
-    return () => {
-      stale = true;
-    };
   }, [statsRequest]);
 
   const copyMcpConfig = async () => {
@@ -1279,7 +1278,7 @@ export function RightInspector({
                   <div style={{ fontWeight: 600, fontSize: 12 }}>Channel Statistics</div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                     {statsChannels.map((ch) => {
-                      const loaded = channelStats?.request === statsRequest ? channelStats : null;
+                      const loaded = channelStats?.sessionId === tab.id ? channelStats : null;
                       const st = loaded?.byChannel.get(ch.index);
                       return (
                         <div
@@ -1296,7 +1295,12 @@ export function RightInspector({
                           <span style={{ color: "var(--text-primary)", fontWeight: 500 }}>
                             D{ch.index} {ch.name}
                           </span>
-                          <span style={{ color: "var(--text-secondary)" }}>
+                          <span
+                            style={{
+                              color: "var(--text-secondary)",
+                              opacity: loaded?.request === statsRequest ? 1 : 0.5,
+                            }}
+                          >
                             {st
                               ? `${st.edgeCount}e · ${(st.dutyCycle * 100).toFixed(0)}%${
                                   st.estimatedFreqHz ? ` · ${formatFrequency(st.estimatedFreqHz)}` : ""

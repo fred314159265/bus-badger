@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 
 import {
   acknowledgeQuitRequest,
   confirmQuit,
+  isPartialSourceError,
   isTauriRuntime,
   onQuitRequested,
   pickSavePath,
@@ -26,14 +27,10 @@ interface SaveControllerDeps {
   tabs: CaptureTab[];
   tabsRef: MutableRefObject<CaptureTab[]>;
   capturingTabId: string | null;
+  /** Current as of the call, not of the last render. */
+  isTabCapturing: (tabId: string) => boolean;
   updateTab: (id: string, updater: (prev: CaptureTab) => CaptureTab) => void;
   notify: (msg: string, opts?: { reportTelemetry?: boolean; durationMs?: number }) => void;
-}
-
-/** Same file, as far as can be told from the text (both paths come from native dialogs). */
-function isSamePath(a: string, b: string): boolean {
-  const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase();
-  return norm(a) === norm(b);
 }
 
 function downloadBlob(blob: Blob, fileName: string): void {
@@ -50,9 +47,17 @@ export function useSaveController({
   tabs,
   tabsRef,
   capturingTabId,
+  isTabCapturing,
   updateTab,
   notify,
 }: SaveControllerDeps) {
+  const isTabCapturingRef = useRef(isTabCapturing);
+  isTabCapturingRef.current = isTabCapturing;
+  /** Writes run one after another, so an older one can never land on top of a newer one. */
+  const lastWriteRef = useRef<Promise<unknown>>(Promise.resolve());
+  /** What each tab contained when it was last written completely. */
+  const writtenRef = useRef(new Map<string, { key: string; dataRevision?: number }>());
+
   /** `tab` as written has reached the disk: record that, unless the tab has moved on. */
   const finishSave = useCallback(
     (written: CaptureTab, saved: { filePath?: string; title?: string } = {}): SaveResult => {
@@ -66,6 +71,7 @@ export function useSaveController({
         const next = markSaved(t, saved);
         return unchanged(t) ? next : { ...next, dirty: true };
       });
+      writtenRef.current.set(written.id, { key, dataRevision: written.dataRevision });
       const latest = tabsRef.current.find((t) => t.id === written.id);
       return !latest || unchanged(latest) ? "saved" : "saved_but_changed";
     },
@@ -77,6 +83,14 @@ export function useSaveController({
     async (tabId: string): Promise<SaveResult> => {
       const requested = tabsRef.current.find((t) => t.id === tabId);
       if (!requested) return "not_saved";
+      // During a capture the tab shows the new acquisition while the backend still holds
+      // the previous one: a file written now would mix the two.
+      const refuseWhileCapturing = () => {
+        if (!isTabCapturingRef.current(tabId)) return false;
+        notify(`Not saved: ${requested.title} is still capturing. Stop it first.`);
+        return true;
+      };
+      if (refuseWhileCapturing()) return "not_saved";
       if (!isTauriRuntime()) {
         const sessionJson = serializeSessionJson(requested);
         const safeTitle = requested.title.replace(/[^a-z0-9_-]/gi, "_");
@@ -116,26 +130,32 @@ export function useSaveController({
           targetPath = (await pickSavePath(defaultName, "sr")) ?? undefined;
           if (!targetPath) return "not_saved";
         }
-        if (original && isSamePath(original, targetPath)) {
+        const destination = targetPath;
+        const write = lastWriteRef.current.then(async (): Promise<SaveResult> => {
+          // Serialized only now, so edits made while the dialog was open or an earlier
+          // write was running are included and script paths can be stored relative to the
+          // capture file.
+          const current = tabsRef.current.find((t) => t.id === tabId);
+          if (!current || refuseWhileCapturing()) return "not_saved";
+          const sessionJson = serializeSessionJson(current, { captureFilePath: destination });
+          await saveSrFile(tabId, destination, sessionJson);
+          const result = finishSave(current, {
+            filePath: destination,
+            title: current.kind === "file" ? pathBasename(destination) : undefined,
+          });
+          notify(`Saved ${pathBasename(destination)} with embedded bus-badger-session.json`);
+          return result;
+        });
+        lastWriteRef.current = write.catch(() => {});
+        return await write;
+      } catch (err) {
+        if (isPartialSourceError(err)) {
           notify(
-            `Not saved: ${pathBasename(original)} holds data that was not loaded, and saving over it would delete that data. Choose another name.`,
+            `Not saved: ${pathBasename(requested.filePath ?? requested.title)} holds data that was not loaded, and saving over it would delete that data. Choose another name.`,
             { reportTelemetry: false, durationMs: 8000 }
           );
           return "not_saved";
         }
-        // Serialized after the destination is known, so edits made while the dialog was
-        // open are included and script paths can be stored relative to the capture file.
-        const current = tabsRef.current.find((t) => t.id === tabId);
-        if (!current) return "not_saved";
-        const sessionJson = serializeSessionJson(current, { captureFilePath: targetPath });
-        await saveSrFile(tabId, targetPath, sessionJson);
-        const result = finishSave(current, {
-          filePath: targetPath,
-          title: current.kind === "file" ? pathBasename(targetPath) : undefined,
-        });
-        notify(`Saved ${pathBasename(targetPath)} with embedded bus-badger-session.json`);
-        return result;
-      } catch (err) {
         notify(`Save .sr failed: ${String(err)}`);
         return "not_saved";
       }
@@ -215,11 +235,26 @@ export function useSaveController({
         }
       }
       setQuitAsked(false);
+      // Tabs saved first may have been edited (a watched script reloading, say) while the
+      // later ones were written.
+      const atRiskNow = tabsRef.current.some((t) => {
+        if (isTabCapturingRef.current(t.id)) return true;
+        const written = writtenRef.current.get(t.id);
+        const onDisk =
+          written !== undefined &&
+          written.dataRevision === t.dataRevision &&
+          written.key === savedContentKey(t);
+        return t.dirty && !onDisk;
+      });
+      if (atRiskNow) {
+        notify("Saved, but something changed meanwhile — staying open so nothing is lost");
+        return;
+      }
       await quit();
     } finally {
       setQuitSaving(false);
     }
-  }, [quit, saveTab, tabsRef]);
+  }, [notify, quit, saveTab, tabsRef]);
 
   return {
     saveTab,
