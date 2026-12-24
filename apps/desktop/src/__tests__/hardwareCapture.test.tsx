@@ -40,9 +40,13 @@ interface PendingCapture {
   fail: (message: string) => void;
 }
 
+/** Captures of the current test, so none outlives it. */
+let captures: PendingCapture[] = [];
+
 /** `run_capture` stays pending until the test decides how the acquisition ends. */
 function installManualCapture(): { pending: PendingCapture[] } {
   const pending: PendingCapture[] = [];
+  captures = pending;
   fakeBackend.on("list_devices", () => [DEMO_DEVICE, HARDWARE]);
   fakeBackend.on("pick_save_path", () => "/caps/live.sr");
   fakeBackend.on("save_sr_file", () => null);
@@ -88,7 +92,11 @@ beforeEach(() => {
   setTauriRuntime(true);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // The app keeps stopping a capture that is still armed when it unmounts; those calls
+  // would reach the next test.
+  await act(async () => captures.forEach((c) => c.fail("Capture cancelled by user")));
+  captures = [];
   cleanup();
   setTauriRuntime(false);
 });
