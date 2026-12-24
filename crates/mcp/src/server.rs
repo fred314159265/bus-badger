@@ -22,6 +22,8 @@ const BATCH_PROTOCOL_VERSION: &str = "2025-03-26";
 const DEFAULT_MAX_CAPTURE_SAMPLES: u64 = 256_000_000;
 /// Environment variable that raises or lowers [`DEFAULT_MAX_CAPTURE_SAMPLES`].
 const MAX_CAPTURE_SAMPLES_ENV: &str = "BUS_BADGER_MCP_MAX_CAPTURE_SAMPLES";
+/// Longest `trigger_timeout_ms` one MCP `capture` call may ask for: 24 hours.
+const MAX_TRIGGER_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1_000;
 const MAX_WAVEFORM_BINS: usize = 4096;
 const MAX_DECODE_LIMIT: usize = 5000;
 /// Frames a decoder may produce in one run unless the call asks for another cap. Decoded
@@ -1427,6 +1429,15 @@ async fn capture_tool(
         _ => None,
     };
     let options = parse_json_map(args_obj.get("options"), "options")?;
+    // `0` means "wait until cancelled" to the drivers. Not every client can cancel, none can
+    // once it has disconnected, and a waiting capture blocks every other tool.
+    if let Some(ms) = options.get("trigger_timeout_ms").and_then(Value::as_u64) {
+        if ms == 0 || ms > MAX_TRIGGER_TIMEOUT_MS {
+            return Err(format!(
+                "invalid `options.trigger_timeout_ms` {ms}: expected 1 to {MAX_TRIGGER_TIMEOUT_MS} (24 hours); waiting for a trigger without a time limit is not available over MCP"
+            ));
+        }
+    }
 
     // Validate demo scenario explicitly instead of silently falling back to `mixed`.
     if is_demo {
@@ -1848,7 +1859,7 @@ fn tool_definitions() -> Value {
                     },
                     "options": {
                         "type": "object",
-                        "description": "Driver-specific options. For `demo`: {\"scenario\": \"mixed\"|\"uart\"|\"spi\"|\"i2c\"}. For `dslogic`: {\"filter\": \"none\"|\"1t\", \"trigger_timeout_ms\": 15000}."
+                        "description": "Driver-specific options. For `demo`: {\"scenario\": \"mixed\"|\"uart\"|\"spi\"|\"i2c\"}. For `dslogic`: {\"filter\": \"none\"|\"1t\", \"trigger_timeout_ms\": 15000}. `trigger_timeout_ms` (`dslogic` and `fx2lafw`, default 30000, 1 to 86400000) limits the wait for the trigger; an unlimited wait (0) is refused."
                     }
                 }
             }
@@ -1962,7 +1973,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "find_glitches",
-            "description": "Detect single-sample spikes, narrow pulses, or anomalous runt pulses across channels within `[start_sample, end_sample)` with per-channel counts and pagination.",
+            "description": "Detect single-sample spikes, narrow pulses, or anomalous runt pulses across channels within `[start_sample, end_sample)` with per-channel counts and pagination. All channels are always scanned. Paging reaches `pageable_matches` matches; if there are more, `truncated_channels` names the noisy channels of which only the earliest matches are listed (quiet channels are listed in full), and counts of `lower_bound_channels` are minimums. Narrow the sample range or `channels` to see the rest.",
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",

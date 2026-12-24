@@ -1510,3 +1510,240 @@ async fn sim_trigger_position_is_bounds_checked_against_the_capture() {
     assert_eq!(store.trigger_sample(), None);
     assert!(warnings.iter().any(|w| w.contains("before the trigger position")), "{warnings:?}");
 }
+
+// ── Pre-trigger limits and the wait for the trigger ───────────────────────────
+
+fn triggered_config(mode: CaptureMode, sample_count: u64, ratio: f32) -> CaptureConfig {
+    CaptureConfig {
+        sample_rate: 1_000_000,
+        sample_count,
+        mode,
+        enabled_channels: vec![0, 1],
+        trigger: Some(TriggerSpec {
+            stages: vec![TriggerStage {
+                conditions: BTreeMap::from([(0, TriggerCondition::Rising)]),
+                repeat_count: 1,
+            }],
+            pre_trigger_ratio: ratio,
+        }),
+        ..CaptureConfig::default()
+    }
+}
+
+#[test]
+fn pre_trigger_cap_is_reported_as_a_warning_not_applied_silently() {
+    let profile = lookup_profile(DS_VENDOR_ID, 0x0029).unwrap();
+    let build = |cfg: &CaptureConfig| DsLogicCapturePlan::build(profile, cfg).unwrap();
+    let programmed = |plan: &DsLogicCapturePlan| {
+        ((plan.setting.tpos_h as u64) << 16) | plan.setting.tpos_l as u64
+    };
+
+    // Stream mode: half of 20M samples requested, 10% of the memory available.
+    let plan = build(&triggered_config(CaptureMode::Stream, 20_000_000, 0.5));
+    let actual = programmed(&plan);
+    assert!(actual <= plan.hw_channel_depth / 10 && actual + 64 > plan.hw_channel_depth / 10);
+    assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+    let text = &plan.warnings[0];
+    assert!(text.contains(&format!("capped at {actual} samples")), "{text}");
+    assert!(text.contains("10000000 were requested"), "{text}");
+    assert!(text.contains("stream mode") && text.contains("10%"), "{text}");
+
+    // Buffer mode, RLE capture longer than the memory: 90% of the memory.
+    let mut rle = triggered_config(CaptureMode::Buffer, 80_000_000, 0.8);
+    rle.rle_compression = true;
+    let plan = build(&rle);
+    assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+    assert!(plan.warnings[0].contains("buffer mode") && plan.warnings[0].contains("90%"));
+
+    // The ratio itself is limited to 0.9.
+    let plan = build(&triggered_config(CaptureMode::Stream, 100_000, 1.0));
+    assert_eq!(programmed(&plan), 90_000 / 64 * 64);
+    assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+    assert!(plan.warnings[0].contains("100000 were requested"), "{:?}", plan.warnings);
+
+    // An open-ended capture: the ratio is a share of one second, which fits here.
+    let mut continuous = triggered_config(CaptureMode::Stream, 0, 0.1);
+    continuous.continuous = true;
+    assert!(build(&continuous).warnings.is_empty());
+
+    // Nothing is lost (only rounded to 64 samples), or there is no trigger: no warning.
+    for ratio in [0.0, 0.1, 0.333, 0.9] {
+        let plan = build(&triggered_config(CaptureMode::Stream, 100_001, ratio));
+        assert!(plan.warnings.is_empty(), "{ratio}: {:?}", plan.warnings);
+    }
+    let mut untriggered = triggered_config(CaptureMode::Stream, 20_000_000, 0.5);
+    untriggered.trigger.as_mut().unwrap().stages.clear();
+    assert!(build(&untriggered).warnings.is_empty());
+    untriggered.trigger = None;
+    assert!(build(&untriggered).warnings.is_empty());
+}
+
+/// Delivers nothing for `quiet`, like a device whose trigger has not fired, then plays the
+/// inner transport's script.
+struct QuietAtFirst {
+    inner: MockDsLogicTransport,
+    quiet: Duration,
+    since: Option<std::time::Instant>,
+}
+
+#[async_trait]
+impl DslTransport for QuietAtFirst {
+    async fn control_out(&self, r: u8, d: &[u8]) -> Result<()> {
+        self.inner.control_out(r, d).await
+    }
+    async fn control_in(&self, r: u8, l: u16) -> Result<Vec<u8>> {
+        self.inner.control_in(r, l).await
+    }
+    async fn bulk_out(&mut self, d: &[u8]) -> Result<()> {
+        self.inner.bulk_out(d).await
+    }
+    fn submit_bulk_in(&mut self, l: usize) {
+        self.inner.submit_bulk_in(l);
+    }
+    fn pending_bulk_in(&self) -> usize {
+        self.inner.pending_bulk_in()
+    }
+    async fn next_bulk_in(&mut self, t: Duration) -> BulkInEvent {
+        let elapsed = self.since.get_or_insert_with(std::time::Instant::now).elapsed();
+        if elapsed < self.quiet && !self.inner.state().cancelled {
+            tokio::time::sleep(t.min(self.quiet - elapsed)).await;
+            return BulkInEvent::Timeout;
+        }
+        self.inner.next_bulk_in(t).await
+    }
+    fn cancel_all_bulk_in(&mut self) {
+        self.inner.cancel_all_bulk_in();
+    }
+    async fn sleep(&self, d: Duration) {
+        self.inner.sleep(d).await;
+    }
+}
+
+async fn quiet_controller(
+    quiet: Duration,
+    script: Vec<BulkInEvent>,
+) -> (DsLogicController<QuietAtFirst>, MockDsLogicTransport) {
+    let sim = MockDsLogicTransport::new(SimState {
+        fpga_done: true,
+        bulk_in_script: script.into(),
+        ..SimState::default()
+    });
+    let profile = lookup_profile(DS_VENDOR_ID, 0x0029).unwrap();
+    let mut ctrl = DsLogicController::new(
+        profile,
+        QuietAtFirst {
+            inner: sim.clone(),
+            quiet,
+            since: None,
+        },
+    );
+    ctrl.initialize_hardware().await.unwrap();
+    (ctrl, sim)
+}
+
+#[tokio::test]
+async fn sim_trigger_timeout_zero_waits_until_the_trigger_a_cancel_or_a_fault() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let profile = lookup_profile(DS_VENDOR_ID, 0x0029).unwrap();
+    let with_timeout = |mut cfg: CaptureConfig, ms: u64| {
+        cfg.options.insert("trigger_timeout_ms".into(), serde_json::json!(ms));
+        DsLogicCapturePlan::build(profile, &cfg).unwrap()
+    };
+    // The ratio is over the limit, to see the plan's warning come out of the controller.
+    let config = triggered_config(CaptureMode::Stream, 1024, 1.0);
+    let forever = with_timeout(config.clone(), 0);
+    let one_second = with_timeout(config.clone(), 1_000);
+    // Longer than the one second that 0 used to mean.
+    let quiet = Duration::from_millis(1_400);
+    let header = || BulkInEvent::Data(make_trigger_header(TRIG_CHECKID, 64, 0, true));
+    let fires = || vec![header(), BulkInEvent::Data(vec![0x55; 256])];
+
+    let late_trigger = async {
+        for cancel in [None, Some(Arc::new(AtomicBool::new(false)))] {
+            let (mut ctrl, _) = quiet_controller(quiet, fires()).await;
+            let store = ctrl
+                .run_capture_with_control(&forever, None, cancel, None)
+                .await
+                .unwrap();
+            assert_eq!(store.sample_count(), 1024);
+            assert_eq!(store.trigger_sample(), Some(64));
+            let warnings = ctrl.take_capture_warnings();
+            assert_eq!(warnings, forever.warnings);
+            assert_eq!(warnings.len(), 1);
+        }
+    };
+    let limited = async {
+        let (mut ctrl, _) = quiet_controller(quiet, fires()).await;
+        let flag = Arc::new(AtomicBool::new(false));
+        let err = ctrl
+            .run_capture_with_control(&one_second, None, Some(flag), None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out after 1000 ms"), "{err}");
+    };
+    let cancelled = async {
+        let (mut ctrl, sim) = quiet_controller(Duration::from_secs(60), vec![]).await;
+        let flag = Arc::new(AtomicBool::new(false));
+        let run = ctrl.run_capture_with_control(&forever, None, Some(flag.clone()), None);
+        let cancel = async {
+            tokio::time::sleep(quiet).await;
+            flag.store(true, Ordering::Relaxed);
+            std::time::Instant::now()
+        };
+        let (res, cancelled_at) = tokio::join!(run, cancel);
+        assert!(res.unwrap_err().to_string().contains("cancelled by user"));
+        assert!(cancelled_at.elapsed() < Duration::from_secs(1));
+        // The device is disarmed again.
+        assert!(sim.state().ctr0_writes.contains(&BM_FORCE_RDY));
+        assert_eq!(sim.state().stop_count, 2);
+    };
+    let faults = async {
+        for fault in [
+            BulkInEvent::Disconnected("unplugged".into()),
+            BulkInEvent::Error("EP 0x86 STALL".into()),
+        ] {
+            let (mut ctrl, _) = quiet_controller(Duration::from_millis(200), vec![fault]).await;
+            let flag = Arc::new(AtomicBool::new(false));
+            let err = ctrl
+                .run_capture_with_control(&forever, None, Some(flag), None)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("header transfer failed"), "{err}");
+        }
+    };
+    let stall_after_trigger = async {
+        // The data timeout still applies once the trigger has fired.
+        let (mut ctrl, _) = quiet_controller(Duration::ZERO, vec![header()]).await;
+        let err = ctrl.run_capture(&forever).await.unwrap_err();
+        assert!(err.to_string().contains("data transfer timed out"), "{err}");
+    };
+    let no_trigger = async {
+        // Without a trigger there is nothing to wait for: a dead device is still noticed.
+        let plan = with_timeout(CaptureConfig { trigger: None, ..config.clone() }, 0);
+        let (mut ctrl, _) = quiet_controller(Duration::ZERO, vec![]).await;
+        let err = ctrl.run_capture(&plan).await.unwrap_err();
+        assert!(err.to_string().contains("timed out after 30000 ms"), "{err}");
+    };
+    tokio::join!(late_trigger, limited, cancelled, faults, stall_after_trigger, no_trigger);
+}
+
+#[test]
+fn trigger_timeout_option_accepts_json_integers_only() {
+    use crate::usb_common::trigger_timeout_option;
+    use serde_json::json;
+
+    let parse = |value: Option<serde_json::Value>| {
+        let mut cfg = CaptureConfig::default();
+        if let Some(value) = value {
+            cfg.options.insert("trigger_timeout_ms".into(), value);
+        }
+        trigger_timeout_option(&cfg)
+    };
+    assert_eq!(parse(Some(json!(0))), 0);
+    assert_eq!(parse(Some(json!(5_000))), 5_000);
+    for ignored in [json!("0"), json!("5000"), json!(0.0), json!(5000.0), json!(-1), json!(null)] {
+        assert_eq!(parse(Some(ignored.clone())), 30_000, "{ignored}");
+    }
+    assert_eq!(parse(None), 30_000);
+}

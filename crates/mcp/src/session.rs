@@ -1,6 +1,7 @@
 use bus_badger_core::{
     export_csv, export_vcd, load_sr_with_session, save_sr_with_session, CaptureStore, ChannelStats,
-    DecodedFrame, Edge, FrameSeverity, GlitchMode, GlitchPulse, PulseMeasurement, SummaryBin,
+    DecodedFrame, Edge, FrameSeverity, GlitchChannelCount, GlitchMode, GlitchPulse, GlitchScan,
+    PulseMeasurement, SummaryBin,
 };
 use bus_badger_decoders::{
     DecodeControl, DecodeProgress, DecodeRequest, DecoderMeta, DecoderRegistry, ProtocolDecoder,
@@ -15,7 +16,7 @@ use bus_badger_script_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -195,11 +196,23 @@ pub struct TimedGlitchPulse {
 pub struct GlitchPageResult {
     pub start_sample: u64,
     pub end_sample: u64,
+    /// Sum of `per_channel_counts`; a lower bound if `lower_bound_channels` is not empty.
     pub total_matches: usize,
+    /// How many matches can be reached by paging (`offset` below this). Smaller than
+    /// `total_matches` when `truncated_channels` is not empty.
+    pub pageable_matches: usize,
     pub offset: usize,
     pub count: usize,
+    /// Whether there are matches after this page, or ones no page can reach.
     pub truncated: bool,
+    /// Matches per channel (channels without any are left out).
     pub per_channel_counts: BTreeMap<usize, usize>,
+    /// Channels with more matches than paging can reach: only their earliest are listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncated_channels: Vec<usize>,
+    /// Channels whose count stopped early, so they have more matches than counted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lower_bound_channels: Vec<usize>,
     pub glitches: Vec<TimedGlitchPulse>,
 }
 
@@ -480,6 +493,13 @@ struct CaptureSlot {
     store: Arc<CaptureStore>,
     session_json: Option<String>,
     markers: Vec<SessionMarker>,
+    /// The `markers` of `session_json` are out of date and must be rewritten on save.
+    markers_changed: bool,
+    /// Each loaded marker as it was in the file, by id: fields this crate does not know
+    /// (e.g. the desktop's `channel`) are kept when the markers are rewritten.
+    marker_originals: BTreeMap<String, serde_json::Map<String, Value>>,
+    /// Entries of the file's marker list without a usable `sample`; written back untouched.
+    unreadable_markers: Vec<Value>,
     source: String,
     next_marker_seq: u64,
     /// Unique per stored capture for the lifetime of the engine; part of every decode
@@ -533,18 +553,42 @@ impl CaptureSlot {
         session_json: Option<String>,
         generation: u64,
     ) -> Self {
-        let markers = session_json
+        let loaded = session_json
             .as_deref()
             .map(|raw| extract_markers_from_session_json(raw, store.sample_rate()))
             .unwrap_or_default();
-        let next_marker_seq = (markers.len() as u64) + 1;
+        // Continue after the highest `M<n>` in the file, so that ids of markers deleted from
+        // the middle are not reused right away. `free_marker_id` guarantees uniqueness.
+        let next_marker_seq = loaded
+            .markers
+            .iter()
+            .filter_map(|m| m.id.strip_prefix('M')?.parse::<u32>().ok())
+            .map(u64::from)
+            .max()
+            .unwrap_or(0)
+            .max(loaded.markers.len() as u64)
+            + 1;
         Self {
             store: Arc::new(store),
             session_json,
-            markers,
+            markers: loaded.markers,
+            markers_changed: loaded.ids_repaired,
+            marker_originals: loaded.originals,
+            unreadable_markers: loaded.unreadable,
             source,
             next_marker_seq,
             generation,
+        }
+    }
+
+    /// The next `M<n>` id that no marker of this capture has.
+    fn free_marker_id(&mut self) -> String {
+        loop {
+            let id = format!("M{}", self.next_marker_seq);
+            self.next_marker_seq += 1;
+            if self.markers.iter().all(|m| m.id != id) {
+                return id;
+            }
         }
     }
 
@@ -559,56 +603,83 @@ impl CaptureSlot {
             .filter(|v| v.is_object())
             .unwrap_or_else(|| json!({ "version": 1 }));
 
-        if let Some(obj) = root.as_object_mut() {
-            if !self.markers.is_empty() {
-                obj.insert(
-                    "markers".into(),
-                    serde_json::to_value(&self.markers).unwrap_or_else(|_| json!([])),
-                );
+        if self.markers_changed {
+            // Written even when empty: otherwise deleting the last marker would leave the
+            // file's old list in place.
+            let mut list: Vec<Value> = Vec::with_capacity(self.markers.len());
+            for marker in &self.markers {
+                let mut entry = self.marker_originals.get(&marker.id).cloned().unwrap_or_default();
+                if let Ok(Value::Object(known)) = serde_json::to_value(marker) {
+                    entry.extend(known);
+                }
+                list.push(Value::Object(entry));
             }
+            list.extend(self.unreadable_markers.iter().cloned());
+            root["markers"] = Value::Array(list);
         }
         serde_json::to_string_pretty(&root).ok()
     }
 }
 
-fn extract_markers_from_session_json(raw: &str, sample_rate: u64) -> Vec<SessionMarker> {
+/// The markers of a session sidecar, each with a unique id.
+#[derive(Default)]
+struct LoadedMarkers {
+    markers: Vec<SessionMarker>,
+    originals: BTreeMap<String, serde_json::Map<String, Value>>,
+    unreadable: Vec<Value>,
+    /// Some ids were missing or duplicated in the file and have been replaced.
+    ids_repaired: bool,
+}
+
+fn extract_markers_from_session_json(raw: &str, sample_rate: u64) -> LoadedMarkers {
+    let mut out = LoadedMarkers::default();
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        return Vec::new();
+        return out;
     };
     let Some(arr) = val.get("markers").and_then(Value::as_array) else {
-        return Vec::new();
+        return out;
     };
     let us_per_sample = if sample_rate > 0 {
         1_000_000.0 / sample_rate as f64
     } else {
         0.0
     };
-    arr.iter()
-        .enumerate()
-        .filter_map(|(i, m)| {
-            let sample = m.get("sample").and_then(Value::as_u64)?;
-            let id = m
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("M{}", i + 1));
-            let label = m
-                .get("label")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| id.clone());
-            let color = m.get("color").and_then(Value::as_str).map(ToOwned::to_owned);
-            let note = m.get("note").and_then(Value::as_str).map(ToOwned::to_owned);
-            Some(SessionMarker {
-                id,
-                label,
-                sample,
-                time_us: sample as f64 * us_per_sample,
-                color,
-                note,
-            })
-        })
-        .collect()
+    let text = |m: &Value, key: &str| m.get(key).and_then(Value::as_str).map(ToOwned::to_owned);
+    let file_id = |m: &Value| text(m, "id").filter(|id| !id.is_empty());
+    // An id that is in the file belongs to the first marker that has it; replacements for
+    // missing and duplicate ids must stay clear of all of them.
+    let mut taken: BTreeSet<String> = arr.iter().filter_map(file_id).collect();
+    let mut next_free = 1u64;
+    for (i, m) in arr.iter().enumerate() {
+        let (Some(sample), Some(original)) =
+            (m.get("sample").and_then(Value::as_u64), m.as_object())
+        else {
+            out.unreadable.push(m.clone());
+            continue;
+        };
+        let id = match file_id(m) {
+            Some(id) if !out.originals.contains_key(&id) => id,
+            _ => {
+                out.ids_repaired = true;
+                let mut id = format!("M{}", i + 1);
+                while !taken.insert(id.clone()) {
+                    id = format!("M{next_free}");
+                    next_free += 1;
+                }
+                id
+            }
+        };
+        out.originals.insert(id.clone(), original.clone());
+        out.markers.push(SessionMarker {
+            label: text(m, "label").unwrap_or_else(|| id.clone()),
+            id,
+            sample,
+            time_us: sample as f64 * us_per_sample,
+            color: text(m, "color"),
+            note: text(m, "note"),
+        });
+    }
+    out
 }
 
 /// The frame types native decoder `id` can emit, as the decoder itself declares them
@@ -1035,12 +1106,7 @@ impl SessionEngine {
     ) -> Result<()> {
         let (_, slot) = self.active_slot_ref()?;
         let path = path.as_ref();
-        let format = format.to_ascii_lowercase();
-        if !matches!(format.as_str(), "sr" | "sigrok" | "vcd" | "csv") {
-            return Err(SessionError::InvalidRequest(format!(
-                "unsupported export format '{format}' (expected sr, vcd, or csv)"
-            )));
-        }
+        let format = normalize_export_format(format)?;
         let reservation = NewFileReservation::acquire(path, overwrite)?;
         match format.as_str() {
             "sr" | "sigrok" => {
@@ -1189,6 +1255,17 @@ impl SessionEngine {
         Ok(slot.store.find_glitches(channels, mode, max_results)?)
     }
 
+    /// Like [`SessionEngine::find_glitches`], but also reports what `max_results` left out.
+    pub fn scan_glitches(
+        &self,
+        channels: &[usize],
+        mode: GlitchMode,
+        max_results: usize,
+    ) -> Result<GlitchScan> {
+        let (_, slot) = self.active_slot_ref()?;
+        Ok(slot.store.scan_glitches_in_range(channels, mode, 0, None, max_results)?)
+    }
+
     pub fn find_glitches_paged(
         &self,
         channels: &[usize],
@@ -1204,17 +1281,26 @@ impl SessionEngine {
             .unwrap_or_else(|| store.sample_count())
             .min(store.sample_count());
 
-        // Scan up to a generous internal cap so total_matches & per_channel_counts are accurate
-        // without allocating unbounded memory on noisy clocks.
+        // Pages are cut from one result with a generous cap, so that they are consistent
+        // with each other without allocating unbounded memory on noisy clocks.
         const SCAN_CAP: usize = 50_000;
-        let all = store.find_glitches_in_range(channels, mode, start_sample, Some(s_end), SCAN_CAP)?;
-        let total_matches = all.len();
-        let mut per_channel_counts: BTreeMap<usize, usize> = BTreeMap::new();
-        for g in &all {
-            *per_channel_counts.entry(g.channel).or_insert(0) += 1;
-        }
+        let scan =
+            store.scan_glitches_in_range(channels, mode, start_sample, Some(s_end), SCAN_CAP)?;
+        let per_channel_counts: BTreeMap<usize, usize> = scan
+            .channels
+            .iter()
+            .filter(|c| c.found > 0)
+            .map(|c| (c.channel, c.found as usize))
+            .collect();
+        let channels_where = |pred: fn(&GlitchChannelCount) -> bool| -> Vec<usize> {
+            scan.channels.iter().filter(|c| pred(c)).map(|c| c.channel).collect()
+        };
+        let truncated_channels = channels_where(GlitchChannelCount::is_truncated);
+        let lower_bound_channels = channels_where(|c| c.found_is_lower_bound);
+        let pageable_matches = scan.glitches.len();
         let us_per_sample = 1_000_000.0 / store.sample_rate() as f64;
-        let page: Vec<TimedGlitchPulse> = all
+        let page: Vec<TimedGlitchPulse> = scan
+            .glitches
             .into_iter()
             .skip(offset)
             .take(limit)
@@ -1230,16 +1316,19 @@ impl SessionEngine {
             })
             .collect();
         let count = page.len();
-        let truncated = offset.saturating_add(count) < total_matches || total_matches >= SCAN_CAP;
+        let truncated = offset.saturating_add(count) < pageable_matches || scan.truncated;
 
         Ok(GlitchPageResult {
             start_sample,
             end_sample: s_end,
-            total_matches,
+            total_matches: per_channel_counts.values().sum(),
+            pageable_matches,
             offset,
             count,
             truncated,
             per_channel_counts,
+            truncated_channels,
+            lower_bound_channels,
             glitches: page,
         })
     }
@@ -1740,8 +1829,7 @@ impl SessionEngine {
     ) -> Result<SessionMarker> {
         let (_, slot) = self.active_slot_mut()?;
         let rate = slot.store.sample_rate();
-        let id = format!("M{}", slot.next_marker_seq);
-        slot.next_marker_seq += 1;
+        let id = slot.free_marker_id();
         let marker = SessionMarker {
             id,
             label,
@@ -1751,6 +1839,7 @@ impl SessionEngine {
             note,
         };
         slot.markers.push(marker.clone());
+        slot.markers_changed = true;
         Ok(marker)
     }
 
@@ -1763,7 +1852,10 @@ impl SessionEngine {
         let (_, slot) = self.active_slot_mut()?;
         let before = slot.markers.len();
         slot.markers.retain(|m| m.id != id);
-        Ok(slot.markers.len() < before)
+        slot.marker_originals.remove(id);
+        let removed = slot.markers.len() < before;
+        slot.markers_changed |= removed;
+        Ok(removed)
     }
 
     pub fn list_captures(&self) -> Vec<CaptureSlotInfo> {
@@ -2359,6 +2451,19 @@ impl ExportJob {
             summary["truncation"] = json!(truncation);
         }
         Ok(Some(summary))
+    }
+}
+
+/// Lower-case a capture export format name, rejecting ones
+/// [`SessionEngine::save_active`] cannot write.
+pub fn normalize_export_format(format: &str) -> Result<String> {
+    let format = format.to_ascii_lowercase();
+    if matches!(format.as_str(), "sr" | "sigrok" | "vcd" | "csv") {
+        Ok(format)
+    } else {
+        Err(SessionError::InvalidRequest(format!(
+            "unsupported export format '{format}' (expected sr, vcd, or csv)"
+        )))
     }
 }
 

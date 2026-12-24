@@ -1036,3 +1036,88 @@ function decode(ctx) {
     assert!(doc["total_frames"].as_u64().unwrap() > 1000, "{doc}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_capture_checks_the_output_before_opening_the_device() {
+    let dir = std::env::temp_dir().join(format!("bus_badger_cli_capout_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let existing = path("existing.sr");
+    std::fs::write(&existing, "precious").unwrap();
+
+    // The device does not exist, so an error about the output proves the output came first.
+    let missing_folder = path("no/such/out.sr");
+    let below_a_file = path("existing.sr/out.sr");
+    let folder = dir.to_string_lossy().to_string();
+    let (wav, sr) = (path("out.wav"), path("out.sr"));
+    for (args, expected) in [
+        (vec!["-o", &wav], "unsupported export format 'wav'"),
+        (vec!["-o", &sr, "--format", "wav"], "unsupported export format 'wav'"),
+        (vec!["-o", &missing_folder], "cannot access the folder"),
+        (vec!["-o", &below_a_file], "cannot"),
+        (vec!["-o", &folder, "--format", "sr", "--force"], "it is a folder"),
+        (vec!["-o", &existing], "refusing to overwrite existing file"),
+    ] {
+        let mut full = vec!["capture", "--device", "no-such-device"];
+        full.extend(args);
+        let run = run_cli(&full);
+        assert_eq!(run.code, Some(1), "{full:?}");
+        assert!(run.stderr.contains(expected), "{full:?}: {}", run.stderr);
+        full.push("--json");
+        let run = run_cli(&full);
+        assert_eq!(run.code, Some(1), "{full:?}");
+        let doc: Value = serde_json::from_str(&run.stdout).expect("JSON error document");
+        assert!(doc["error"]["message"].as_str().unwrap().contains(expected), "{doc}");
+    }
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "precious");
+
+    // --force replaces the file; the hint says so. Relative names and other formats work.
+    let refused = run_cli(&["capture", "-n", "2000", "-o", &existing]);
+    assert!(refused.stderr.contains("pass --force to replace it"), "{}", refused.stderr);
+    run_cli_json(&["capture", "-n", "2000", "-o", &existing, "--force", "--json"]);
+    assert_eq!(run_cli_json(&["info", &existing, "--json"])["sample_count"], 2000);
+    let relative = Command::new(cli_bin())
+        .current_dir(&dir)
+        .args(["capture", "-n", "2000", "-o", "relative.CSV"])
+        .output()
+        .unwrap();
+    assert!(relative.status.success(), "{}", String::from_utf8_lossy(&relative.stderr));
+    assert!(std::fs::read_to_string(path("relative.CSV")).unwrap().contains(','));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_glitches_says_when_and_where_results_are_cut_off() {
+    let dir = std::env::temp_dir().join(format!("bus_badger_cli_cut_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sr = dir.join("noisy.sr").to_string_lossy().to_string();
+    let mut store = bus_badger_core::CaptureStore::with_default_channels(1_000_000, 2).unwrap();
+    for ch in 0..2 {
+        store.fill_range(ch, 0, 1_000, false).unwrap();
+    }
+    for i in 0..50 {
+        store.set_sample(0, 10 + i * 4, true).unwrap();
+    }
+    store.set_sample(1, 900, true).unwrap();
+    bus_badger_core::save_sr(&store, &sr).unwrap();
+
+    let args = ["glitches", &sr, "--mode", "single-sample", "--limit", "10"];
+    let text = run_cli(&args);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert!(text.stdout.contains("Glitches found: 51 (10 shown"), "{}", text.stdout);
+    assert!(text.stdout.contains("first 9 of 50"), "{}", text.stdout);
+    assert!(text.stdout.contains("@900..901"), "the quiet channel is listed: {}", text.stdout);
+
+    let json = run_cli_json(&[&args[..], &["--json"]].concat());
+    assert_eq!(json["count"], 10);
+    assert_eq!(json["truncated"], true);
+    assert_eq!(json["truncated_channels"], serde_json::json!([0]));
+    assert_eq!(json["channels"][0]["found"], 50);
+    assert_eq!(json["channels"][1]["returned"], 1);
+
+    let complete = run_cli(&["glitches", &sr, "--mode", "single-sample"]);
+    assert!(complete.stdout.contains("Glitches found: 51\n"), "{}", complete.stdout);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -12,7 +12,7 @@ pub mod spool;
 pub mod types;
 
 pub use bitplane::{BitChunk, BitPlane, ResolvedChunk, BITPLANE_CHUNK_WORDS};
-pub use capture::{CaptureStorageStats, CaptureStore};
+pub use capture::{CaptureStorageStats, CaptureStore, GLITCH_COUNT_LIMIT};
 pub use compactor::{CaptureCompactor, CompactorConfig, DEFAULT_SPOOL_TRIGGER_CAP_BYTES};
 pub use diagnostics::{
     atomic_write_bytes, default_crashes_dir, default_desktop_log_path, default_diagnostics_dir,
@@ -45,7 +45,8 @@ pub use spool::{
 };
 pub use types::{
     ChannelActivityBounds, ChannelInfo, ChannelStats, DecodedFrame, Edge, FrameSeverity,
-    GlitchMode, GlitchPulse, PulseMeasurement, TriggerCondition, TriggerSpec, TriggerStage,
+    GlitchChannelCount, GlitchMode, GlitchPulse, GlitchScan, PulseMeasurement, TriggerCondition,
+    TriggerSpec, TriggerStage,
 };
 
 #[cfg(test)]
