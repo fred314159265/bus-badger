@@ -29,3 +29,6 @@ tauri = { version = "~2.11.6", features = [] }
 ureq.workspace = true
 tauri-plugin-dialog = "~2.7.3"
 tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

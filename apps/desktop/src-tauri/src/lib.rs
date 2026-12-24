@@ -702,6 +702,10 @@ pub struct RunCaptureRequest {
     pub enabled_channels: Vec<usize>,
     #[serde(default)]
     pub trigger: Option<TriggerSpec>,
+    /// How long to wait for the trigger; `0` waits until the user stops the capture.
+    /// `None` leaves the driver's own default in place.
+    #[serde(default)]
+    pub trigger_timeout_ms: Option<u64>,
 }
 
 /// Decoded frames shared between the per-session cache and an IPC response without
@@ -883,6 +887,55 @@ fn stop_capture(state: State<'_, DesktopState>, session_id: String) -> bool {
     }
 }
 
+/// What a capture that was stopped before it kept any data reports. The frontend matches on
+/// this text to tell a user's Stop from a failure.
+const CAPTURE_CANCELLED: &str = "Capture cancelled by user";
+
+/// Registration of a requested capture in `active_captures`, removed again when the capture
+/// ends in any way. Held from the moment the request arrives, so Stop and closing the tab
+/// also reach a capture that is still waiting for, or opening, its device.
+struct CaptureToken<'a> {
+    state: &'a DesktopState,
+    session_id: String,
+    cancel: Arc<AtomicBool>,
+}
+
+impl<'a> CaptureToken<'a> {
+    fn register(state: &'a DesktopState, session_id: &str) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = state.active_captures.lock() {
+            map.insert(session_id.to_string(), Arc::clone(&cancel));
+        }
+        Self {
+            state,
+            session_id: session_id.to_string(),
+            cancel,
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.cancel.load(Ordering::Relaxed) {
+            append_desktop_log("INFO", "backend:run_capture", CAPTURE_CANCELLED);
+            return Err(CAPTURE_CANCELLED.to_string());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CaptureToken<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.active_captures.lock() {
+            // A newer capture of the same tab may have taken the entry over.
+            if map
+                .get(&self.session_id)
+                .is_some_and(|flag| Arc::ptr_eq(flag, &self.cancel))
+            {
+                map.remove(&self.session_id);
+            }
+        }
+    }
+}
+
 type CaptureProgressSink = Arc<dyn Fn(CaptureProgressEvent) + Send + Sync>;
 
 /// Close a tab's backend session: cancels any in-flight capture, stops the tab's JS file
@@ -942,22 +995,26 @@ async fn run_capture_core(
     let driver_id = request.device.split(':').next().unwrap_or(&request.device);
     // For physical USB devices, cancel any lingering capture and serialize access via
     // `hardware_lock` so rapid Space / Force-Trigger actions never collide on WinUSB.
-    let _hw_guard = if !is_demo {
+    if !is_demo {
         if let Ok(map) = state.active_captures.lock() {
             for flag in map.values() {
                 flag.store(true, Ordering::Relaxed);
             }
         }
+    }
+    let token = CaptureToken::register(state, &request.session_id);
+    let _hw_guard = if !is_demo {
         Some(state.hardware_lock.lock().await)
     } else {
         None
     };
+    token.check()?;
 
-    let mut dev = state
-        .drivers
-        .open_device(&request.device)
-        .await
-        .map_err(|e| match e {
+    let opened = state.drivers.open_device(&request.device).await;
+    // Opening can take seconds (firmware upload); a Stop from that time counts, whether or
+    // not the device opened.
+    token.check()?;
+    let mut dev = opened.map_err(|e| match e {
             bus_badger_driver_api::DriverError::FirmwareRequired {
                 driver_id,
                 model,
@@ -1012,6 +1069,9 @@ async fn run_capture_core(
         trigger: request.trigger,
         options: BTreeMap::new(),
     };
+    if let (true, Some(ms)) = (cfg.trigger.is_some(), request.trigger_timeout_ms) {
+        cfg.options.insert("trigger_timeout_ms".into(), ms.into());
+    }
     if cfg.sample_rate == 0 {
         cfg.sample_rate = 1_000_000;
     }
@@ -1031,22 +1091,12 @@ async fn run_capture_core(
             .map_err(|e| e.to_string())?,
     ));
     let live_has_data = state.begin_live_capture(&session_id, Arc::clone(&live_store))?;
-
-    let cancel = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = state.active_captures.lock() {
-        map.insert(session_id.clone(), cancel.clone());
+    // Closing the tab cancels first and removes the session second, so a close that raced
+    // with publishing the live store is always seen here and leaves no session behind.
+    if let Err(msg) = token.check() {
+        let _ = state.finish_live_capture(&session_id, &live_store, None);
+        return Err(msg);
     }
-    let release_cancel_token = |state: &DesktopState| {
-        if let Ok(mut map) = state.active_captures.lock() {
-            let ours = map
-                .get(&session_id)
-                .map(|flag| Arc::ptr_eq(flag, &cancel))
-                .unwrap_or(false);
-            if ours {
-                map.remove(&session_id);
-            }
-        }
-    };
 
     let sink_for_cb = Arc::clone(&emit_progress);
     let sid_for_cb = session_id.clone();
@@ -1074,12 +1124,12 @@ async fn run_capture_core(
         .capture_streaming(
             &cfg,
             Some(Arc::clone(&live_store)),
-            cancel.clone(),
+            Arc::clone(&token.cancel),
             Some(progress_cb),
         )
         .await;
 
-    release_cancel_token(state);
+    drop(token);
 
     let store = match capture_res {
         Ok(store) => store,
@@ -1087,7 +1137,7 @@ async fn run_capture_core(
             // Drop the partial acquisition; the previous capture is still committed.
             let _ = state.finish_live_capture(&session_id, &live_store, None);
             let msg = e.to_string();
-            if msg.contains("Capture cancelled by user") {
+            if msg.contains(CAPTURE_CANCELLED) {
                 append_desktop_log("INFO", "backend:run_capture", &msg);
             } else {
                 append_desktop_log("ERROR", "backend:run_capture", &msg);
@@ -2666,6 +2716,86 @@ fn open_github_issue_url(url: String) -> Result<(), String> {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// How long the frontend may take to react to a quit request. If it has not by the next
+/// request, it is not going to: let the user out rather than trap them in a hung window.
+const QUIT_ACK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Decides whether closing the app must first ask about unsaved work.
+#[derive(Default)]
+struct QuitGuard {
+    /// Reported by the frontend whenever it changes.
+    unsaved: AtomicBool,
+    /// When the oldest quit request the frontend has not reacted to was made.
+    unanswered_since: Mutex<Option<Instant>>,
+}
+
+impl QuitGuard {
+    /// `true` when the frontend has to be asked, `false` when the app may close right away.
+    fn must_ask(&self, now: Instant) -> bool {
+        if !self.unsaved.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Ok(mut since) = self.unanswered_since.lock() else {
+            return false;
+        };
+        let first = *since.get_or_insert(now);
+        now.saturating_duration_since(first) < QUIT_ACK_TIMEOUT
+    }
+
+    fn acknowledge(&self) {
+        if let Ok(mut since) = self.unanswered_since.lock() {
+            *since = None;
+        }
+    }
+}
+
+/// Ask the frontend about unsaved work if there is any. Returns `false` when there is
+/// nothing to ask and the app may close.
+fn ask_before_quit(app: &AppHandle) -> bool {
+    app.state::<QuitGuard>().must_ask(Instant::now()) && app.emit("quit-requested", ()).is_ok()
+}
+
+#[tauri::command]
+fn set_unsaved_work(guard: State<'_, QuitGuard>, unsaved: bool) {
+    guard.unsaved.store(unsaved, Ordering::Relaxed);
+}
+
+/// The frontend is showing its quit confirmation.
+#[tauri::command]
+fn acknowledge_quit_request(guard: State<'_, QuitGuard>) {
+    guard.acknowledge();
+}
+
+/// Close the app; the user has decided what happens to unsaved work.
+#[tauri::command]
+fn confirm_quit(app: AppHandle) {
+    append_desktop_log("INFO", "backend:quit", "quit confirmed");
+    app.exit(0);
+}
+
+#[cfg(target_os = "macos")]
+const QUIT_MENU_ID: &str = "bus-badger-quit";
+
+/// The default menu with its Quit item replaced. The predefined one (Cmd+Q) terminates the
+/// process without a close request, so unsaved work could not be asked about.
+#[cfg(target_os = "macos")]
+fn build_app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem};
+    let menu = Menu::default(app)?;
+    if let Some(app_menu) = menu.items()?.first().and_then(|item| item.as_submenu().cloned()) {
+        let last = app_menu.items()?.len().saturating_sub(1);
+        app_menu.remove_at(last)?;
+        app_menu.append(&MenuItem::with_id(
+            app,
+            QUIT_MENU_ID,
+            format!("Quit {}", app.package_info().name),
+            true,
+            Some("Cmd+Q"),
+        )?)?;
+    }
+    Ok(menu)
+}
+
 pub fn run() {
     bus_badger_core::diagnostics::install_panic_hook(
         "bus-badger-desktop",
@@ -2673,9 +2803,24 @@ pub fn run() {
         default_desktop_log_path(),
     );
     append_desktop_log("INFO", "backend:startup", "Bus Badger Desktop started");
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(build_app_menu).on_menu_event(|app, event| {
+        if event.id().as_ref() == QUIT_MENU_ID && !ask_before_quit(app) {
+            app.exit(0);
+        }
+    });
+    builder
         .plugin(tauri_plugin_dialog::init())
         .manage(DesktopState::new())
+        .manage(QuitGuard::default())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if ask_before_quit(window.app_handle()) {
+                    api.prevent_close();
+                }
+            }
+        })
         .setup(|app| {
             {
                 let state = app.state::<DesktopState>();
@@ -2722,6 +2867,9 @@ pub fn run() {
             get_host_memory_info,
             run_capture,
             stop_capture,
+            set_unsaved_work,
+            acknowledge_quit_request,
+            confirm_quit,
             close_session,
             load_sr_file,
             load_sr_bytes,
@@ -2986,6 +3134,7 @@ mod tests {
             voltage_threshold_v: None,
             enabled_channels: Vec::new(),
             trigger: None,
+            trigger_timeout_ms: None,
         }
     }
 
@@ -3098,6 +3247,169 @@ mod tests {
         assert!(!Arc::ptr_eq(&before, &replaced));
         let (_, cache_new) = state.get_session_with_cache("tab-1").unwrap();
         assert!(!Arc::ptr_eq(&cache_before, &cache_new));
+    }
+
+    /// A driver whose `open` blocks until the test lets it finish.
+    struct SlowOpenDriver {
+        opening: Arc<tokio::sync::Notify>,
+        finish_open: Arc<tokio::sync::Notify>,
+        captures: Arc<Mutex<Vec<CaptureConfig>>>,
+    }
+
+    fn slow_device_info() -> DeviceInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": "slow:1",
+            "driver_id": "slow",
+            "vendor": "Test",
+            "model": "Slow",
+            "capabilities": {
+                "max_channels": 2,
+                "presets": [],
+                "supports_rle": false,
+                "supports_external_clock": false,
+                "supports_glitch_filter": false,
+                "triggers": {
+                    "hardware_triggers": true,
+                    "max_stages": 1,
+                    "supports_pre_trigger_ratio": true
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    struct SlowOpenDevice {
+        info: DeviceInfo,
+        captures: Arc<Mutex<Vec<CaptureConfig>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl bus_badger_driver_api::LogicDevice for SlowOpenDevice {
+        fn info(&self) -> &DeviceInfo {
+            &self.info
+        }
+        async fn capture(
+            &mut self,
+            config: &CaptureConfig,
+        ) -> bus_badger_driver_api::Result<CaptureStore> {
+            self.captures.lock().unwrap().push(config.clone());
+            Ok(small_store(100))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl bus_badger_driver_api::LogicDriver for SlowOpenDriver {
+        fn id(&self) -> &'static str {
+            "slow"
+        }
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+        fn description(&self) -> &'static str {
+            "slow to open"
+        }
+        async fn scan(&self) -> bus_badger_driver_api::Result<Vec<DeviceInfo>> {
+            Ok(vec![slow_device_info()])
+        }
+        async fn open(
+            &self,
+            _device_id: &str,
+        ) -> bus_badger_driver_api::Result<Box<dyn bus_badger_driver_api::LogicDevice>> {
+            self.opening.notify_one();
+            self.finish_open.notified().await;
+            Ok(Box::new(SlowOpenDevice {
+                info: slow_device_info(),
+                captures: Arc::clone(&self.captures),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_and_close_reach_a_capture_that_is_still_opening_its_device() {
+        for close_tab in [false, true] {
+            let opening = Arc::new(tokio::sync::Notify::new());
+            let finish_open = Arc::new(tokio::sync::Notify::new());
+            let captures = Arc::new(Mutex::new(Vec::new()));
+            let mut drivers = DriverRegistry::default();
+            drivers.register(SlowOpenDriver {
+                opening: Arc::clone(&opening),
+                finish_open: Arc::clone(&finish_open),
+                captures: Arc::clone(&captures),
+            });
+            let state = DesktopState::with_drivers(drivers);
+            let mut request = demo_request("tab-1", 100);
+            request.device = "slow".into();
+
+            let capture = run_capture_core(&state, request, Arc::new(|_| {}));
+            let stop = async {
+                opening.notified().await;
+                let flag = state.active_captures.lock().unwrap().get("tab-1").cloned();
+                if close_tab {
+                    state.close_session("tab-1");
+                } else {
+                    flag.as_ref()
+                        .expect("Stop must find the capture while the device opens")
+                        .store(true, Ordering::Relaxed);
+                }
+                finish_open.notify_one();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(capture, stop)
+            })
+            .await
+            .expect("a stopped capture must end");
+
+            assert_eq!(result.unwrap_err(), CAPTURE_CANCELLED);
+            assert!(captures.lock().unwrap().is_empty(), "nothing may be acquired");
+            assert!(state.sessions.read().unwrap().is_empty());
+            assert!(state.active_captures.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn trigger_timeout_reaches_the_driver_only_with_a_trigger() {
+        for (trigger, expected) in [(true, Some(Value::from(0u64))), (false, None)] {
+            let finish_open = Arc::new(tokio::sync::Notify::new());
+            finish_open.notify_one();
+            let captures = Arc::new(Mutex::new(Vec::new()));
+            let mut drivers = DriverRegistry::default();
+            drivers.register(SlowOpenDriver {
+                opening: Arc::new(tokio::sync::Notify::new()),
+                finish_open,
+                captures: Arc::clone(&captures),
+            });
+            let state = DesktopState::with_drivers(drivers);
+            let mut request = demo_request("tab-1", 100);
+            request.device = "slow".into();
+            request.trigger = trigger.then(|| TriggerSpec {
+                stages: Vec::new(),
+                pre_trigger_ratio: 0.1,
+            });
+            request.trigger_timeout_ms = Some(0);
+            run_capture_core(&state, request, Arc::new(|_| {})).await.unwrap();
+            let seen = captures.lock().unwrap();
+            assert_eq!(seen[0].options.get("trigger_timeout_ms").cloned(), expected);
+        }
+    }
+
+    #[test]
+    fn quitting_asks_only_about_unsaved_work_and_never_traps_the_user() {
+        let guard = QuitGuard::default();
+        let t0 = Instant::now();
+        assert!(!guard.must_ask(t0), "nothing unsaved: close right away");
+
+        guard.unsaved.store(true, Ordering::Relaxed);
+        assert!(guard.must_ask(t0));
+        assert!(guard.must_ask(t0 + Duration::from_secs(1)));
+        // The frontend never reacted: the next request goes through.
+        assert!(!guard.must_ask(t0 + QUIT_ACK_TIMEOUT));
+
+        // A frontend that shows its dialog keeps being asked, however late.
+        guard.acknowledge();
+        let later = t0 + Duration::from_secs(600);
+        assert!(guard.must_ask(later));
+        guard.acknowledge();
+        assert!(guard.must_ask(later + Duration::from_secs(600)));
     }
 
     #[tokio::test]
