@@ -56,16 +56,25 @@ export function useSaveController({
   isTabCapturingRef.current = isTabCapturing;
   /** Writes run one after another, so an older one can never land on top of a newer one. */
   const lastWriteRef = useRef<Promise<unknown>>(Promise.resolve());
-  /** Where each tab was last saved. */
-  const writtenRef = useRef(new Map<string, string>());
+  /** Every file written so far, and the tab it was saved from. */
+  const writesRef = useRef<{ tabId: string; path: string }[]>([]);
 
-  /** Files holding what was saved from other open tabs; replacing one would lose that. */
+  /**
+   * Files holding what was saved from other tabs; replacing one would lose that. Files of
+   * tabs closed since count only if written after `since` (a length of `writesRef`), when the
+   * destination was already chosen: the dialog could not warn about those.
+   */
   const savedFromOtherTabs = useCallback(
-    (tabId: string): string[] =>
-      tabsRef.current.flatMap((t) => {
-        const path = writtenRef.current.get(t.id);
-        return t.id !== tabId && path !== undefined && path === t.filePath ? [path] : [];
-      }),
+    (tabId: string, since: number): string[] => [
+      ...new Set(
+        writesRef.current
+          .filter(
+            (w, i) =>
+              w.tabId !== tabId && (i >= since || tabsRef.current.some((t) => t.id === w.tabId))
+          )
+          .map((w) => w.path)
+      ),
+    ],
     [tabsRef]
   );
 
@@ -76,7 +85,9 @@ export function useSaveController({
       const sameData = (t: CaptureTab) => t.dataRevision === written.dataRevision;
       const unchanged = (t: CaptureTab) => sameData(t) && savedContentKey(t) === key;
       const latest = tabsRef.current.find((t) => t.id === written.id);
-      if (saved.filePath !== undefined) writtenRef.current.set(written.id, saved.filePath);
+      if (saved.filePath !== undefined) {
+        writesRef.current.push({ tabId: written.id, path: saved.filePath });
+      }
       updateTab(written.id, (t) => {
         // The file holds a capture this tab no longer shows; the next save must not
         // replace it.
@@ -142,6 +153,7 @@ export function useSaveController({
           if (!targetPath) return "not_saved";
         }
         const destination = targetPath;
+        const chosenAt = writesRef.current.length;
         const picked = destination !== requested.filePath;
         const write = lastWriteRef.current.then(async (): Promise<SaveResult | "ask_again"> => {
           // Serialized only now, so edits made while the dialog was open or an earlier
@@ -157,7 +169,7 @@ export function useSaveController({
           if (!stillMeant) return "ask_again";
           const sessionJson = serializeSessionJson(current, { captureFilePath: destination });
           try {
-            await saveSrFile(tabId, destination, sessionJson, savedFromOtherTabs(tabId));
+            await saveSrFile(tabId, destination, sessionJson, savedFromOtherTabs(tabId, chosenAt));
           } catch (err) {
             if (!isSharedTargetError(err)) throw err;
             notify(

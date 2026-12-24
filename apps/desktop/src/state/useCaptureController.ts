@@ -116,8 +116,13 @@ export function useCaptureController(deps: CaptureControllerDeps) {
       if (!isCapturingRef.current || capturingTabIdRef.current === null) return;
       repeatActiveRef.current = false;
       forceRestartRef.current = false;
-      if (acquisitionIdRef.current !== null) stopHardware(capturingTabIdRef.current);
-      else finish();
+      if (acquisitionIdRef.current !== null) {
+        stopHardware(capturingTabIdRef.current);
+      } else if (pendingDemoCompletionRef.current !== null || nextRunTimerRef.current !== null) {
+        finish();
+      }
+      // Otherwise the backend has a new capture that the tab is about to adopt. The run ends
+      // by itself then; ending it here would let a queued save mix the two.
     },
     []
   );

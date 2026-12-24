@@ -639,4 +639,64 @@ describe("a save that waits for an earlier one", () => {
     expect(JSON.parse(last.sessionJson).sampleCount).toBe(2_000);
     await act(async () => release());
   });
+
+  it("still protects its file from other tabs when its tab is captured anew", async () => {
+    const { pending } = installManualCapture();
+    fakeBackend.on("pick_save_path", () => "/caps/both.sr");
+    render(<App />);
+    await openHardwareTab();
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => pending[0].succeed(1_000));
+    fireEvent.click(screen.getByRole("button", { name: "New tab or open capture" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Hardware/ }));
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(2));
+    await act(async () => {});
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(2));
+    await act(async () => pending[1].succeed(2_000));
+
+    let release!: () => void;
+    fakeBackend.on("save_sr_file", () => new Promise((r) => (release = () => r(null))));
+    fireEvent.click(screen.getAllByRole("tab")[0]);
+    await act(async () => {});
+    await saveAndReadSession(1);
+    fireEvent.click(screen.getAllByRole("tab")[1]);
+    await act(async () => {});
+    fireEvent.keyDown(document.body, { key: "s", ctrlKey: true }); // waits for the first
+    await act(async () => {});
+    fireEvent.click(screen.getAllByRole("tab")[0]);
+    await act(async () => {});
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(3));
+    await act(async () => release());
+
+    await waitFor(() => expect(fakeBackend.callsTo("save_sr_file")).toHaveLength(2));
+    const [first, second] = fakeBackend.callsTo("save_sr_file").map((c) => c.args);
+    expect(second.sessionId).not.toBe(first.sessionId);
+    expect(second.otherSavedPaths).toEqual(["/caps/both.sr"]);
+    await act(async () => release());
+  });
+
+  it("never mixes two captures when the UI goes away under a demo re-capture", async () => {
+    const { pending } = installManualCapture();
+    const view = render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open Demo Capture" }));
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => pending[0].succeed(1_000));
+    await screen.findByRole("tab");
+    await act(async () => {});
+    let release!: () => void;
+    fakeBackend.on("save_sr_file", () => new Promise((r) => (release = () => r(null))));
+    await saveAndReadSession(1);
+    fireEvent.keyDown(document.body, { key: "s", ctrlKey: true }); // waits for the first
+    fakeBackend.on("find_glitches", () => new Promise(() => {}));
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(2));
+    await act(async () => pending[1].succeed(3_000));
+    view.unmount();
+    await act(async () => release());
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fakeBackend.callsTo("save_sr_file")).toHaveLength(1);
+  });
 });
