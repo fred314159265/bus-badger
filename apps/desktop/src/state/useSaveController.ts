@@ -56,16 +56,14 @@ export function useSaveController({
   isTabCapturingRef.current = isTabCapturing;
   /** Writes run one after another, so an older one can never land on top of a newer one. */
   const lastWriteRef = useRef<Promise<unknown>>(Promise.resolve());
-  /** What each tab contained when it was last written completely. */
-  const writtenRef = useRef(
-    new Map<string, { key: string; dataRevision?: number; filePath?: string }>()
-  );
+  /** Where each tab was last saved. */
+  const writtenRef = useRef(new Map<string, string>());
 
   /** Files holding what was saved from other open tabs; replacing one would lose that. */
   const savedFromOtherTabs = useCallback(
     (tabId: string): string[] =>
       tabsRef.current.flatMap((t) => {
-        const path = writtenRef.current.get(t.id)?.filePath;
+        const path = writtenRef.current.get(t.id);
         return t.id !== tabId && path !== undefined && path === t.filePath ? [path] : [];
       }),
     [tabsRef]
@@ -77,6 +75,8 @@ export function useSaveController({
       const key = savedContentKey(written);
       const sameData = (t: CaptureTab) => t.dataRevision === written.dataRevision;
       const unchanged = (t: CaptureTab) => sameData(t) && savedContentKey(t) === key;
+      const latest = tabsRef.current.find((t) => t.id === written.id);
+      if (saved.filePath !== undefined) writtenRef.current.set(written.id, saved.filePath);
       updateTab(written.id, (t) => {
         // The file holds a capture this tab no longer shows; the next save must not
         // replace it.
@@ -84,12 +84,6 @@ export function useSaveController({
         const next = markSaved(t, saved);
         return unchanged(t) ? next : { ...next, dirty: true };
       });
-      writtenRef.current.set(written.id, {
-        key,
-        dataRevision: written.dataRevision,
-        filePath: saved.filePath,
-      });
-      const latest = tabsRef.current.find((t) => t.id === written.id);
       return !latest || unchanged(latest) ? "saved" : "saved_but_changed";
     },
     [tabsRef, updateTab]
@@ -271,15 +265,7 @@ export function useSaveController({
       setQuitAsked(false);
       // Tabs saved first may have been edited (a watched script reloading, say) while the
       // later ones were written.
-      const atRiskNow = tabsRef.current.some((t) => {
-        if (isTabCapturingRef.current(t.id)) return true;
-        const written = writtenRef.current.get(t.id);
-        const onDisk =
-          written !== undefined &&
-          written.dataRevision === t.dataRevision &&
-          written.key === savedContentKey(t);
-        return t.dirty && !onDisk;
-      });
+      const atRiskNow = tabsRef.current.some((t) => t.dirty || isTabCapturingRef.current(t.id));
       if (atRiskNow) {
         notify("Saved, but something changed meanwhile — staying open so nothing is lost");
         return;

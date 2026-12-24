@@ -110,11 +110,14 @@ export function useCaptureController(deps: CaptureControllerDeps) {
     };
   }, []);
 
-  // Without this component (after a UI crash) nobody could stop a Repeat run any more.
+  // Without this component (after a UI crash) nobody could stop the run any more.
   useEffect(
     () => () => {
+      if (!isCapturingRef.current || capturingTabIdRef.current === null) return;
       repeatActiveRef.current = false;
-      if (nextRunTimerRef.current !== null) window.clearTimeout(nextRunTimerRef.current);
+      forceRestartRef.current = false;
+      if (acquisitionIdRef.current !== null) stopHardware(capturingTabIdRef.current);
+      else finish();
     },
     []
   );

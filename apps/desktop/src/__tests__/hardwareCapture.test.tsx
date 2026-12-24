@@ -314,6 +314,36 @@ describe("ending a capture", () => {
     expect(pending).toHaveLength(2);
   });
 
+  it("stops an armed capture together with the UI", async () => {
+    const { pending } = installManualCapture();
+    const view = render(<App />);
+    await startRepeatRun(pending);
+    await waitFor(() => expect(pending).toHaveLength(2));
+    view.unmount();
+    await waitFor(() => expect(fakeBackend.callsTo("stop_capture")).toHaveLength(1));
+    expect(fakeBackend.lastCall("stop_capture")?.args.captureId).toBe(
+      pending[1].request.capture_id
+    );
+    await act(async () => pending[1].succeed(1_000));
+    await new Promise((r) => setTimeout(r, 400));
+    expect(pending).toHaveLength(2);
+  });
+
+  it("does not let the device change under a running capture", async () => {
+    const { pending } = installManualCapture();
+    render(<App />);
+    await openHardwareTab();
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Device and Trigger" }));
+    fireEvent.click((await screen.findAllByText(/Demo Simulator/)).at(-1)!);
+    await screen.findByText("Stop the capture before switching to another device");
+    await act(async () => pending[0].succeed(1_000));
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(2));
+    expect(pending[1].request.device).toBe("dslogic:1");
+  });
+
   it("ends a Repeat run together with the UI", async () => {
     const { pending } = installManualCapture();
     const view = render(<App />);
@@ -576,6 +606,37 @@ describe("a save that waits for an earlier one", () => {
     await waitFor(() => expect(fakeBackend.callsTo("save_sr_file")).toHaveLength(3));
     const paths = fakeBackend.callsTo("save_sr_file").map((c) => c.args.path);
     expect(paths).toEqual(["/caps/live.sr", "/caps/live.sr", "/caps/second.sr"]);
+    await act(async () => release());
+  });
+
+  it("is not fooled when it runs before the new capture is drawn", async () => {
+    const { pending } = installManualCapture();
+    render(<App />);
+    await openHardwareTab();
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => pending[0].succeed(1_000));
+    await saveAndReadSession(1);
+    await act(async () => {});
+
+    let release!: () => void;
+    fakeBackend.on("save_sr_file", () => new Promise((r) => (release = () => r(null))));
+    fakeBackend.on("pick_save_path", () => "/caps/second.sr");
+    await saveAndReadSession(2);
+    fireEvent.keyDown(document.body, { key: "s", ctrlKey: true });
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(2));
+    // Both end in the same act(), so nothing is rendered in between.
+    await act(async () => {
+      pending[1].succeed(2_000);
+      for (let i = 0; i < 40; i += 1) await Promise.resolve();
+      release();
+      for (let i = 0; i < 40; i += 1) await Promise.resolve();
+    });
+    await waitFor(() => expect(fakeBackend.callsTo("save_sr_file")).toHaveLength(3));
+    const last = fakeBackend.lastCall("save_sr_file")!.args;
+    expect(last.path).toBe("/caps/second.sr");
+    expect(JSON.parse(last.sessionJson).sampleCount).toBe(2_000);
     await act(async () => release());
   });
 });

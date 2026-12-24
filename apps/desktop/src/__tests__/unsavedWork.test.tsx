@@ -286,6 +286,30 @@ describe("two tabs showing the same file", () => {
     );
   });
 
+  it("know a file picked for one tab before the next tab is written", async () => {
+    installPartialFile();
+    const release = holdSaves();
+    fakeBackend.on("pick_save_path", () => "/caps/both.sr");
+    render(<App />);
+    await openDirtyFile();
+    pressSave();
+    await waitFor(() => expect(saves()).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "New tab or open capture" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Open .*\.sr/ }));
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(2));
+    await act(async () => {});
+    addMarker();
+    pressSave(); // waits for the first one
+    await act(async () => {});
+    await act(async () => {
+      release();
+      for (let i = 0; i < 40; i += 1) await Promise.resolve();
+    });
+    await waitFor(() => expect(saves()).toHaveLength(2));
+    expect(saves()[1].args.otherSavedPaths).toEqual(["/caps/both.sr"]);
+    await act(async () => release());
+  });
+
   it("keep the app open when no other file is chosen", async () => {
     fakeBackend.on("pick_save_path", () => null);
     await openBothAndEdit();

@@ -3,7 +3,6 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
-  useReducer,
   useRef,
   useState,
 } from "react";
@@ -104,6 +103,7 @@ import {
   showAllChannels,
   switchDevice,
   tabsReducer,
+  type TabsAction,
   toggleChannelVisible,
   toggleCursors,
   toggleGroupCollapsed,
@@ -234,21 +234,33 @@ export function App() {
   });
   // Tab/session state lives in a pure reducer (state/tabsStore.ts); every change goes
   // through `openTab` / `updateTab` / `dispatchTabs`.
-  const [tabsState, dispatchTabs] = useReducer(tabsReducer, EMPTY_TABS_STATE);
+  const [tabsState, setTabsState] = useState(EMPTY_TABS_STATE);
+  /**
+   * The tabs as of the last change, not of the last render: work that finishes between two
+   * renders (a capture, a save) must see what the one before it did.
+   */
+  const tabsRef = useRef<CaptureTab[]>(EMPTY_TABS_STATE.tabs);
+  const tabsStateRef = useRef(EMPTY_TABS_STATE);
+  const dispatchTabs = useCallback((action: TabsAction) => {
+    const next = tabsReducer(tabsStateRef.current, action);
+    tabsStateRef.current = next;
+    tabsRef.current = next.tabs;
+    setTabsState(next);
+  }, []);
   const tabs = tabsState.tabs;
   const activeTabId = tabsState.activeTabId;
   const updateTab = useCallback(
     (id: string, update: (tab: CaptureTab) => CaptureTab) =>
       dispatchTabs({ type: "tab_updated", id, update }),
-    []
+    [dispatchTabs]
   );
   const openTab = useCallback(
     (tab: CaptureTab) => dispatchTabs({ type: "tab_opened", tab }),
-    []
+    [dispatchTabs]
   );
   const setActiveTabId = useCallback(
     (id: string) => dispatchTabs({ type: "tab_selected", id }),
-    []
+    [dispatchTabs]
   );
   // The browser-only preview opens one demo capture; the desktop app starts empty.
   const [booting, setBooting] = useState<boolean>(() => !isTauriRuntime());
@@ -325,8 +337,6 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const jsFileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingJsAnalyzerIdRef = useRef<string | null>(null);
-  const tabsRef = useRef<CaptureTab[]>(tabs);
-  tabsRef.current = tabs;
   const captureActionsRef = useRef<{
     isCapturing: boolean;
     canCapture: boolean;
@@ -1484,6 +1494,11 @@ export function App() {
   const handleSelectDevice = useCallback(
     (dev: BackendDeviceInfo) => {
       const current = tabsRef.current.find((t) => t.id === activeTabIdResolved);
+      if (current && current.id === capturingTabId && dev.id !== current.hardware.deviceId) {
+        // The capture under way, Force and Repeat all belong to the current device.
+        notify("Stop the capture before switching to another device");
+        return;
+      }
       if (
         current &&
         dev.driver_id !== "demo" &&
@@ -1560,7 +1575,7 @@ export function App() {
       });
       notify(`Selected ${dev.model} (${dev.driver_id})`);
     },
-    [activeTabIdResolved, effectiveBudgetForTab, notify, updateActiveTab]
+    [activeTabIdResolved, capturingTabId, effectiveBudgetForTab, notify, updateActiveTab]
   );
 
   // Handlers
