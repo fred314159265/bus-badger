@@ -369,16 +369,18 @@ impl DsLogicCapturePlan {
         let total_channels = profile.total_channels;
         if config.enabled_channels.is_empty() && enabled_channels.len() < total_channels {
             let mode = if channel_mode.stream { "stream" } else { "buffer" };
-            let full_rate = profile
+            let full_mode = profile
                 .modes
                 .iter()
                 .filter(|m| {
                     m.stream == channel_mode.stream && m.max_enabled_channels >= total_channels
                 })
-                .map(|m| m.max_samplerate)
-                .max();
-            let advice = full_rate.map_or(String::new(), |rate| {
-                format!(" All {total_channels} channels need a sample rate of {rate} Hz or less.")
+                .max_by_key(|m| m.max_samplerate);
+            let advice = full_mode.map_or(String::new(), |m| {
+                format!(
+                    " All {total_channels} channels need a sample rate from {} to {} Hz.",
+                    m.min_samplerate, m.max_samplerate
+                )
             });
             warnings.push(format!(
                 "Only channels 0 to {} of {total_channels} were captured: no channels were chosen, \

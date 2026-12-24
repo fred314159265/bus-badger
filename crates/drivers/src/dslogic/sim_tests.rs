@@ -1546,10 +1546,10 @@ fn fewer_channels_than_the_device_has_are_reported_unless_chosen() {
     let reduced = warnings(0x0029, CaptureMode::Stream, 100_000_000, vec![]);
     assert_eq!(reduced.len(), 1, "{reduced:?}");
     assert!(reduced[0].contains("Only channels 0 to 2 of 16"), "{reduced:?}");
-    assert!(reduced[0].contains("20000000 Hz or less"), "{reduced:?}");
+    assert!(reduced[0].contains("from 50000 to 20000000 Hz"), "{reduced:?}");
     let plus = warnings(0x0020, CaptureMode::Buffer, 400_000_000, vec![]);
     assert!(plus[0].contains("in buffer mode"), "{plus:?}");
-    assert!(plus[0].contains("100000000 Hz or less"), "{plus:?}");
+    assert!(plus[0].contains("from 50000 to 100000000 Hz"), "{plus:?}");
 
     assert!(warnings(0x0029, CaptureMode::Stream, 100_000_000, vec![0, 1, 2]).is_empty());
     assert!(warnings(0x0029, CaptureMode::Stream, 20_000_000, vec![]).is_empty());
