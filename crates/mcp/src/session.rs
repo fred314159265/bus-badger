@@ -586,7 +586,12 @@ impl CaptureSlot {
         loop {
             let id = format!("M{}", self.next_marker_seq);
             self.next_marker_seq += 1;
-            if self.markers.iter().all(|m| m.id != id) {
+            let in_use = self.markers.iter().any(|m| m.id == id)
+                || self
+                    .unreadable_markers
+                    .iter()
+                    .any(|m| m.get("id").and_then(Value::as_str) == Some(id.as_str()));
+            if !in_use {
                 return id;
             }
         }
@@ -649,6 +654,11 @@ fn extract_markers_from_session_json(raw: &str, sample_rate: u64) -> LoadedMarke
     // An id that is in the file belongs to the first marker that has it; replacements for
     // missing and duplicate ids must stay clear of all of them.
     let mut taken: BTreeSet<String> = arr.iter().filter_map(file_id).collect();
+    // Entries that cannot be read are written back untouched, so their ids are not available.
+    let readable =
+        |m: &Value| m.is_object() && m.get("sample").and_then(Value::as_u64).is_some();
+    let reserved: BTreeSet<String> =
+        arr.iter().filter(|m| !readable(m)).filter_map(file_id).collect();
     let mut next_free = 1u64;
     for (i, m) in arr.iter().enumerate() {
         let (Some(sample), Some(original)) =
@@ -658,7 +668,7 @@ fn extract_markers_from_session_json(raw: &str, sample_rate: u64) -> LoadedMarke
             continue;
         };
         let id = match file_id(m) {
-            Some(id) if !out.originals.contains_key(&id) => id,
+            Some(id) if !out.originals.contains_key(&id) && !reserved.contains(&id) => id,
             _ => {
                 out.ids_repaired = true;
                 let mut id = format!("M{}", i + 1);

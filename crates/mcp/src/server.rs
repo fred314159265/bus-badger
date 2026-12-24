@@ -1431,10 +1431,11 @@ async fn capture_tool(
     let options = parse_json_map(args_obj.get("options"), "options")?;
     // `0` means "wait until cancelled" to the drivers. Not every client can cancel, none can
     // once it has disconnected, and a waiting capture blocks every other tool.
-    if let Some(ms) = options.get("trigger_timeout_ms").and_then(Value::as_u64) {
-        if ms == 0 || ms > MAX_TRIGGER_TIMEOUT_MS {
+    // The drivers ignore anything but an integer, so say so instead of using the default.
+    if let Some(value) = options.get("trigger_timeout_ms").filter(|v| !v.is_null()) {
+        if !value.as_u64().is_some_and(|ms| (1..=MAX_TRIGGER_TIMEOUT_MS).contains(&ms)) {
             return Err(format!(
-                "invalid `options.trigger_timeout_ms` {ms}: expected 1 to {MAX_TRIGGER_TIMEOUT_MS} (24 hours); waiting for a trigger without a time limit is not available over MCP"
+                "invalid `options.trigger_timeout_ms` {value}: expected an integer from 1 to {MAX_TRIGGER_TIMEOUT_MS} (24 hours); waiting for a trigger without a time limit is not available over MCP"
             ));
         }
     }

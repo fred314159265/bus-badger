@@ -429,6 +429,11 @@ struct InterruptWatch {
 
 impl InterruptWatch {
     async fn install(json: bool) -> Self {
+        Self::install_with_notice(json, "Interrupted: stopping").await
+    }
+
+    /// `notice` is what the first Ctrl+C says is happening.
+    async fn install_with_notice(json: bool, notice: &'static str) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let printing = Arc::new(AtomicBool::new(false));
         let mut first = Box::pin(tokio::signal::ctrl_c());
@@ -444,7 +449,7 @@ impl InterruptWatch {
                 return;
             }
             cancel_flag.store(true, Ordering::SeqCst);
-            eprintln!("\nInterrupted: stopping (press Ctrl+C again to quit at once)...");
+            eprintln!("\n{notice} (press Ctrl+C again to quit at once)...");
             if tokio::signal::ctrl_c().await.is_ok() && !printing_flag.load(Ordering::SeqCst) {
                 if json {
                     print_json_error(
@@ -686,30 +691,31 @@ async fn run(cli: Cli) -> Result<()> {
                 options,
             };
 
-            // Without a time limit Ctrl+C is the normal way to end the wait for the trigger, so
-            // stop the device cleanly instead of letting the signal kill the process.
+            // Ctrl+C is the normal way to end a continuous stream or a wait for the trigger
+            // without a time limit, so stop the device cleanly instead of letting the signal
+            // kill the process.
             let waits_forever = cfg.trigger.is_some()
                 && cfg.options.get("trigger_timeout_ms").and_then(Value::as_u64) == Some(0);
 
-            let mut summary = if continuous {
-                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let cancel_flag = std::sync::Arc::clone(&cancel);
-                tokio::spawn(async move {
-                    if tokio::signal::ctrl_c().await.is_ok() {
-                        eprintln!("\nStopping continuous stream...");
-                        cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                });
-                eprintln!("Streaming continuously — press Ctrl+C to stop and save...");
-                engine.capture_cancellable(&device, &cfg, cancel).await?
-            } else if waits_forever {
-                let interrupt = InterruptWatch::install(json).await;
-                eprintln!("Waiting for the trigger without a time limit — press Ctrl+C to give up...");
+            let mut summary = if continuous || waits_forever {
+                let notice = if continuous {
+                    "Stopping continuous stream"
+                } else {
+                    "Interrupted: stopping"
+                };
+                let interrupt = InterruptWatch::install_with_notice(json, notice).await;
+                if waits_forever {
+                    eprintln!("Waiting for the trigger without a time limit — press Ctrl+C to give up...");
+                }
+                if continuous {
+                    eprintln!("Streaming continuously — press Ctrl+C to stop and save...");
+                }
                 let result = engine
                     .capture_cancellable(&device, &cfg, interrupt.cancel_flag())
                     .await;
                 interrupt.output_starts();
                 match result {
+                    // Stopped before there was anything to keep.
                     Err(err) if interrupt.requested() => {
                         if json {
                             print_json_error("interrupted", vec![err.to_string()]);
@@ -1475,6 +1481,16 @@ impl CaptureOutput {
             .or_else(|| path.extension().and_then(|e| e.to_str()))
             .unwrap_or("sr");
         let format = normalize_export_format(format)?;
+
+        // `Path` ignores a trailing `/` or `/.`, but creating the file would fail on it.
+        let text = path.to_string_lossy();
+        let stem = text.strip_suffix('.').unwrap_or(&text);
+        if path.file_name().is_none()
+            || text.ends_with(std::path::is_separator)
+            || stem.ends_with(std::path::is_separator)
+        {
+            bail!("cannot write '{}': it names a folder, not a file", path.display());
+        }
 
         let folder = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,

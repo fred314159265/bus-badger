@@ -1051,12 +1051,16 @@ fn cli_capture_checks_the_output_before_opening_the_device() {
     let below_a_file = path("existing.sr/out.sr");
     let folder = dir.to_string_lossy().to_string();
     let (wav, sr) = (path("out.wav"), path("out.sr"));
+    let (slash, dot, file_slash) = (path("sub/"), path("sub/."), path("existing.sr/"));
     for (args, expected) in [
         (vec!["-o", &wav], "unsupported export format 'wav'"),
         (vec!["-o", &sr, "--format", "wav"], "unsupported export format 'wav'"),
         (vec!["-o", &missing_folder], "cannot access the folder"),
         (vec!["-o", &below_a_file], "cannot"),
         (vec!["-o", &folder, "--format", "sr", "--force"], "it is a folder"),
+        (vec!["-o", &slash], "names a folder"),
+        (vec!["-o", &dot, "--format", "sr"], "names a folder"),
+        (vec!["-o", &file_slash, "--format", "sr", "--force"], "names a folder"),
         (vec!["-o", &existing], "refusing to overwrite existing file"),
     ] {
         let mut full = vec!["capture", "--device", "no-such-device"];

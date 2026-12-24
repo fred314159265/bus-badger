@@ -1677,15 +1677,52 @@ async fn an_added_marker_does_not_collide_with_a_loaded_one() {
 }
 
 #[tokio::test]
+async fn marker_ids_stay_clear_of_entries_the_server_cannot_read() {
+    let dir = scratch_dir("marker_ids_unreadable");
+    let (before, after) = (dir.join("before.sr"), dir.join("after.sr"));
+    sr_with_session(
+        &before,
+        &json!({
+            "markers": [
+                { "id": "M1", "sample": 10 },
+                { "id": "M1", "sample": 10.5 },
+                { "id": "M3", "sample": "soon" },
+            ]
+        }),
+    );
+    let mut engine = SessionEngine::with_defaults();
+    call_ok(&mut engine, "load_capture", json!({ "path": before })).await;
+    for sample in [40, 50, 60] {
+        let add = json!({ "action": "add_marker", "sample": sample, "label": "new" });
+        session_action(&mut engine, add).await;
+    }
+    call_ok(&mut engine, "save_capture", json!({ "path": after, "format": "sr" })).await;
+    let saved = saved_session(&after);
+    let entries = saved["markers"].as_array().unwrap();
+    let ids: std::collections::BTreeSet<_> =
+        entries.iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!((entries.len(), ids.len()), (6, 6), "{entries:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn an_mcp_capture_cannot_ask_for_an_endless_trigger_wait() {
     let mut engine = SessionEngine::with_defaults();
-    let args = |ms: u64| {
+    let args = |ms: Value| {
         json!({ "device": "demo", "sample_count": 1000, "options": { "trigger_timeout_ms": ms } })
     };
-    for ms in [0, 86_400_001, u64::MAX] {
+    // The drivers would quietly use their default for anything but an integer.
+    for ms in [
+        json!(0),
+        json!(86_400_001),
+        json!(u64::MAX),
+        json!(-1),
+        json!(5000.0),
+        json!("5000"),
+    ] {
         let err = call_err(&mut engine, "capture", args(ms)).await;
         assert!(err.contains("trigger_timeout_ms"), "{err}");
         assert!(engine.active_slot_name().is_none());
     }
-    call_ok(&mut engine, "capture", args(86_400_000)).await;
+    call_ok(&mut engine, "capture", args(json!(86_400_000))).await;
 }
