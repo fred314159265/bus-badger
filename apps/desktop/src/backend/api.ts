@@ -216,6 +216,8 @@ export async function runBackendCapture(params: {
   trigger?: BackendTriggerSpec | null;
   /** How long to wait for the trigger; 0 waits until the capture is stopped. */
   triggerTimeoutMs?: number;
+  /** Names this one acquisition in its progress events and for {@link stopCapture}. */
+  captureId?: string;
 }): Promise<CaptureSummaryResult> {
   if (isTauriRuntime()) {
     const info = await invoke<{
@@ -252,6 +254,7 @@ export async function runBackendCapture(params: {
         enabled_channels: params.enabledChannels ?? [],
         trigger: params.trigger ?? null,
         trigger_timeout_ms: params.triggerTimeoutMs ?? null,
+        capture_id: params.captureId ?? null,
       },
     });
     return {
@@ -519,16 +522,24 @@ export function isPartialSourceError(err: unknown): boolean {
   return String(err).includes("PARTIAL_SOURCE:");
 }
 
+/** The save was refused: `path` is a file that was saved from another open tab. */
+export function isSharedTargetError(err: unknown): boolean {
+  return String(err).includes("SHARED_TARGET:");
+}
+
+/** Refuses to replace any of `otherSavedPaths`, however `path` is spelled. */
 export async function saveSrFile(
   sessionId: string,
   path: string,
-  sessionJson?: string
+  sessionJson?: string,
+  otherSavedPaths: string[] = []
 ): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("save_sr_file", {
     sessionId,
     path,
     sessionJson: sessionJson ?? null,
+    otherSavedPaths,
   });
 }
 
@@ -1219,6 +1230,7 @@ export async function onMcpActivity(
 
 export interface CaptureProgressEvent {
   sessionId: string;
+  captureId?: string;
   phase:
     | "arming"
     | "waiting_trigger"
@@ -1238,9 +1250,10 @@ export interface CaptureProgressEvent {
   compressionRatio: number;
 }
 
-export async function stopCapture(sessionId: string): Promise<boolean> {
+/** Stops only the named acquisition: a Stop delivered late must not end the next one. */
+export async function stopCapture(sessionId: string, captureId: string): Promise<boolean> {
   if (!isTauriRuntime()) return false;
-  return invoke<boolean>("stop_capture", { sessionId });
+  return invoke<boolean>("stop_capture", { sessionId, captureId });
 }
 
 /** Tell the backend whether closing the app would lose something. */
@@ -1271,6 +1284,7 @@ export async function onCaptureProgress(
   }
   const unlisten = await listen<{
     session_id: string;
+    capture_id?: string | null;
     phase: CaptureProgressEvent["phase"];
     sample_rate: number;
     samples_captured: number;
@@ -1284,6 +1298,7 @@ export async function onCaptureProgress(
   }>("capture-progress", (ev) => {
     handler({
       sessionId: ev.payload.session_id,
+      captureId: ev.payload.capture_id ?? undefined,
       phase: ev.payload.phase,
       sampleRate: ev.payload.sample_rate,
       samplesCaptured: ev.payload.samples_captured,

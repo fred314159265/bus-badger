@@ -289,21 +289,35 @@ export function RightInspector({
   const [channelStats, setChannelStats] = useState<{
     request: string;
     sessionId: string;
+    seq: number;
     byChannel: Map<number, ChannelStatsSummary>;
   } | null>(null);
   const latestStatsRequestRef = useRef<string | null>(null);
+  const statsSeqRef = useRef(0);
+  const statsTabIdRef = useRef(tab.id);
+  statsTabIdRef.current = tab.id;
   useEffect(() => {
     if (statsRequest === null || latestStatsRequestRef.current === statsRequest) return;
     latestStatsRequestRef.current = statsRequest;
+    const seq = ++statsSeqRef.current;
     const [sessionId, , , indices] = JSON.parse(statsRequest) as [string, number, number, number[]];
     void Promise.allSettled(indices.map((index) => getChannelStats(sessionId, index))).then(
       (results) => {
-        if (latestStatsRequestRef.current !== statsRequest) return;
+        // Repeat may replace the capture faster than statistics are computed. Show the
+        // newest ones there are (dimmed) rather than none until the run ends.
+        if (statsTabIdRef.current !== sessionId) {
+          if (latestStatsRequestRef.current === statsRequest) latestStatsRequestRef.current = null;
+          return;
+        }
         const byChannel = new Map<number, ChannelStatsSummary>();
         results.forEach((r, i) => {
           if (r.status === "fulfilled") byChannel.set(indices[i], r.value);
         });
-        setChannelStats({ request: statsRequest, sessionId, byChannel });
+        setChannelStats((shown) =>
+          shown?.sessionId === sessionId && shown.seq > seq
+            ? shown
+            : { request: statsRequest, sessionId, seq, byChannel }
+        );
       }
     );
   }, [statsRequest]);

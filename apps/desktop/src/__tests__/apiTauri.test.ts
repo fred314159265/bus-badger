@@ -84,6 +84,7 @@ describe("desktop bridge — session lifecycle", () => {
       disk_spool_limit_bytes: null,
       rle_enabled: true,
       voltage_threshold_v: null,
+      capture_id: null,
       enabled_channels: [0, 1],
       trigger: {
         pre_trigger_ratio: 0.1,

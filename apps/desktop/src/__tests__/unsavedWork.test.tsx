@@ -250,6 +250,52 @@ describe("Save All & Quit", () => {
   });
 });
 
+describe("two tabs showing the same file", () => {
+  async function openBothAndEdit(): Promise<void> {
+    installSrFile("");
+    // As the backend does: never replace a file saved from another open tab.
+    fakeBackend.on("save_sr_file", (args) =>
+      args.otherSavedPaths.includes(args.path)
+        ? Promise.reject(`SHARED_TARGET: '${args.path}' was saved from another open tab`)
+        : null
+    );
+    render(<App />);
+    await openDirtyFile();
+    fireEvent.click(screen.getByRole("button", { name: "New tab or open capture" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Open .*\.sr/ }));
+    await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(2));
+    await act(async () => {});
+    addMarker();
+    addMarker();
+    await waitFor(() => expect(screen.getAllByLabelText("Unsaved changes")).toHaveLength(2));
+    await act(async () => fakeBackend.emit("quit-requested", null));
+    fireEvent.click(await screen.findByRole("button", { name: "Save All & Quit" }));
+  }
+
+  it("are saved to different files before quitting", async () => {
+    fakeBackend.on("pick_save_path", () => "/caps/bench-2.sr");
+    await openBothAndEdit();
+    await waitFor(() => expect(fakeBackend.callsTo("confirm_quit")).toHaveLength(1));
+    const [first, refused, second] = saves();
+    expect(first.args.path).toBe("/caps/bench.sr");
+    expect(refused.args).toMatchObject({ path: "/caps/bench.sr" });
+    expect(refused.args.otherSavedPaths).toEqual(["/caps/bench.sr"]);
+    expect(second.args.path).toBe("/caps/bench-2.sr");
+    expect(JSON.parse(second.args.sessionJson).markers.length).toBeGreaterThan(
+      JSON.parse(first.args.sessionJson).markers.length
+    );
+  });
+
+  it("keep the app open when no other file is chosen", async () => {
+    fakeBackend.on("pick_save_path", () => null);
+    await openBothAndEdit();
+    await screen.findByText(/holds what you saved from another tab/);
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(fakeBackend.callsTo("confirm_quit")).toHaveLength(0);
+    expect(isDirty()).toBe(true);
+  });
+});
+
 describe("reloading the page", () => {
   it("is blocked on every reload key, and guarded while something is unsaved", async () => {
     installDemoCapture();

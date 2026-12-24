@@ -283,6 +283,38 @@ const PATH_NOT_ALLOWED_PREFIX: &str = "PATH_NOT_ALLOWED:";
 
 /// Prefix of the error returned instead of saving over a file that was only partly loaded.
 const PARTIAL_SOURCE_PREFIX: &str = "PARTIAL_SOURCE:";
+/// Prefix of the error returned instead of saving over what was saved from another open tab.
+const SHARED_TARGET_PREFIX: &str = "SHARED_TARGET:";
+
+/// A file that holds more than was loaded from it.
+struct PartialSource {
+    path: PathBuf,
+    /// The file itself, which stays recognisable when it is renamed or reached through a hard
+    /// link. Keeping it open also keeps the system from giving its identity to a new file.
+    file: Option<same_file::Handle>,
+}
+
+impl PartialSource {
+    /// Call before loading, so this is the file the data comes from.
+    fn new(path: &Path) -> Result<Self, String> {
+        Ok(Self {
+            path: normalize_user_path(path)?,
+            file: same_file::Handle::from_path(path).ok(),
+        })
+    }
+
+    fn is(&self, target: &Path) -> Result<bool, String> {
+        Ok(self.path == normalize_user_path(target)?
+            || (self.file.is_some() && self.file == same_file::Handle::from_path(target).ok()))
+    }
+}
+
+/// A requested capture that has not ended yet.
+struct ActiveCapture {
+    /// The frontend's id for this one acquisition, so a late Stop cannot hit the next.
+    capture_id: Option<String>,
+    cancel: Arc<AtomicBool>,
+}
 
 /// Resolve a user-supplied path to the form grants are stored in: absolute, with the
 /// parent directory canonicalized (the file itself may not exist yet for a save).
@@ -313,12 +345,12 @@ pub struct DesktopState {
     /// JS file watchers keyed by `(session_id, analyzer_id)` so closing a tab can stop
     /// exactly its own watchers.
     watchers: Mutex<HashMap<(String, String), WatchEntry>>,
-    active_captures: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    active_captures: Mutex<HashMap<String, ActiveCapture>>,
     active_decodes: Mutex<HashMap<(String, String), Arc<AtomicBool>>>,
     path_grants: Mutex<PathGrants>,
     /// Files that hold more than could be loaded from them (analog channels, ...), by the
     /// session showing them. That session must never save over its file.
-    partial_sources: Mutex<HashMap<String, PathBuf>>,
+    partial_sources: Mutex<HashMap<String, PartialSource>>,
     hardware_lock: tokio::sync::Mutex<()>,
 }
 
@@ -564,8 +596,8 @@ impl DesktopState {
     /// Returns whether the session existed.
     pub fn close_session(&self, session_id: &str) -> bool {
         if let Ok(mut map) = self.active_captures.lock() {
-            if let Some(flag) = map.remove(session_id) {
-                flag.store(true, Ordering::Relaxed);
+            if let Some(active) = map.remove(session_id) {
+                active.cancel.store(true, Ordering::Relaxed);
             }
         }
         self.cancel_decode(session_id, None);
@@ -588,29 +620,46 @@ impl DesktopState {
             .unwrap_or(false)
     }
 
-    fn protect_partial_source(&self, session_id: &str, path: &Path) -> Result<(), String> {
-        let path = normalize_user_path(path)?;
+    fn protect_partial_source(&self, session_id: &str, source: PartialSource) -> Result<(), String> {
         self.partial_sources
             .lock()
             .map_err(|_| "partial source lock poisoned".to_string())?
-            .insert(session_id.to_string(), path);
+            .insert(session_id.to_string(), source);
         Ok(())
     }
 
     /// Refuse to replace the file a session was only partly loaded from, whatever spelling
-    /// or link it is reached through.
-    fn check_save_target(&self, session_id: &str, target: &Path) -> Result<(), String> {
+    /// or link it is reached through, or one of `others`: files saved from other open tabs.
+    fn check_save_target(
+        &self,
+        session_id: &str,
+        target: &Path,
+        others: &[String],
+    ) -> Result<(), String> {
         let sources = self
             .partial_sources
             .lock()
             .map_err(|_| "partial source lock poisoned".to_string())?;
-        match sources.get(session_id) {
-            Some(source) if *source == normalize_user_path(target)? => Err(format!(
-                "{PARTIAL_SOURCE_PREFIX} '{}' holds data that was not loaded",
-                target.display()
-            )),
-            _ => Ok(()),
+        if let Some(source) = sources.get(session_id) {
+            if source.is(target)? {
+                return Err(format!(
+                    "{PARTIAL_SOURCE_PREFIX} '{}' holds data that was not loaded",
+                    target.display()
+                ));
+            }
         }
+        let normalized = normalize_user_path(target)?;
+        let shared = others.iter().map(Path::new).any(|other| {
+            normalize_user_path(other).is_ok_and(|other| other == normalized)
+                || same_file::is_same_file(other, target).unwrap_or(false)
+        });
+        if shared {
+            return Err(format!(
+                "{SHARED_TARGET_PREFIX} '{}' was saved from another open tab",
+                target.display()
+            ));
+        }
+        Ok(())
     }
 
     fn grant_path(&self, path: &Path, read: bool, write: bool) {
@@ -741,6 +790,9 @@ pub struct RunCaptureRequest {
     /// `None` leaves the driver's own default in place.
     #[serde(default)]
     pub trigger_timeout_ms: Option<u64>,
+    /// Names this one acquisition in progress events and for `stop_capture`.
+    #[serde(default)]
+    pub capture_id: Option<String>,
 }
 
 /// Decoded frames shared between the per-session cache and an IPC response without
@@ -889,6 +941,8 @@ fn list_native_decoders(state: State<'_, DesktopState>) -> Vec<DecoderMeta> {
 #[derive(Debug, Clone, Serialize)]
 pub struct CaptureProgressEvent {
     pub session_id: String,
+    /// `capture_id` of the request this belongs to.
+    pub capture_id: Option<String>,
     pub phase: String,
     pub sample_rate: u64,
     pub samples_captured: u64,
@@ -902,23 +956,34 @@ pub struct CaptureProgressEvent {
 }
 
 #[tauri::command]
-fn stop_capture(state: State<'_, DesktopState>, session_id: String) -> bool {
+fn stop_capture(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    capture_id: Option<String>,
+) -> bool {
+    stop_capture_core(&state, &session_id, capture_id.as_deref())
+}
+
+/// Stop the capture of `session_id`, or every capture if that is empty. With a `capture_id`,
+/// only that acquisition: commands may arrive in another order than they were sent.
+fn stop_capture_core(state: &DesktopState, session_id: &str, capture_id: Option<&str>) -> bool {
     let Ok(map) = state.active_captures.lock() else {
         return false;
     };
     if session_id.is_empty() {
         let mut any = false;
-        for flag in map.values() {
-            flag.store(true, Ordering::Relaxed);
+        for active in map.values() {
+            active.cancel.store(true, Ordering::Relaxed);
             any = true;
         }
         return any;
     }
-    if let Some(flag) = map.get(&session_id) {
-        flag.store(true, Ordering::Relaxed);
-        true
-    } else {
-        false
+    match map.get(session_id) {
+        Some(active) if capture_id.is_none() || active.capture_id.as_deref() == capture_id => {
+            active.cancel.store(true, Ordering::Relaxed);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -936,10 +1001,14 @@ struct CaptureToken<'a> {
 }
 
 impl<'a> CaptureToken<'a> {
-    fn register(state: &'a DesktopState, session_id: &str) -> Self {
+    fn register(state: &'a DesktopState, session_id: &str, capture_id: Option<String>) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         if let Ok(mut map) = state.active_captures.lock() {
-            map.insert(session_id.to_string(), Arc::clone(&cancel));
+            let active = ActiveCapture {
+                capture_id,
+                cancel: Arc::clone(&cancel),
+            };
+            map.insert(session_id.to_string(), active);
         }
         Self {
             state,
@@ -963,7 +1032,7 @@ impl Drop for CaptureToken<'_> {
             // A newer capture of the same tab may have taken the entry over.
             if map
                 .get(&self.session_id)
-                .is_some_and(|flag| Arc::ptr_eq(flag, &self.cancel))
+                .is_some_and(|active| Arc::ptr_eq(&active.cancel, &self.cancel))
             {
                 map.remove(&self.session_id);
             }
@@ -1032,12 +1101,12 @@ async fn run_capture_core(
     // `hardware_lock` so rapid Space / Force-Trigger actions never collide on WinUSB.
     if !is_demo {
         if let Ok(map) = state.active_captures.lock() {
-            for flag in map.values() {
-                flag.store(true, Ordering::Relaxed);
+            for active in map.values() {
+                active.cancel.store(true, Ordering::Relaxed);
             }
         }
     }
-    let token = CaptureToken::register(state, &request.session_id);
+    let token = CaptureToken::register(state, &request.session_id, request.capture_id.clone());
     let _hw_guard = if !is_demo {
         Some(state.hardware_lock.lock().await)
     } else {
@@ -1135,6 +1204,7 @@ async fn run_capture_core(
 
     let sink_for_cb = Arc::clone(&emit_progress);
     let sid_for_cb = session_id.clone();
+    let capture_id_for_cb = request.capture_id.clone();
     let progress_cb = Arc::new(move |p: CaptureProgress| {
         if p.samples_captured > 0 {
             // From here on the waveform follows the new acquisition.
@@ -1142,6 +1212,7 @@ async fn run_capture_core(
         }
         sink_for_cb(CaptureProgressEvent {
             session_id: sid_for_cb.clone(),
+            capture_id: capture_id_for_cb.clone(),
             phase: p.phase,
             sample_rate: p.sample_rate,
             samples_captured: p.samples_captured,
@@ -1243,6 +1314,7 @@ async fn run_capture_core(
     }
     emit_progress(CaptureProgressEvent {
         session_id,
+        capture_id: request.capture_id,
         phase: "done".into(),
         sample_rate: info.sample_rate,
         samples_captured: info.sample_count,
@@ -1288,7 +1360,7 @@ async fn load_sr_file(
 ) -> Result<CaptureSessionInfo, String> {
     let sid_clone = session_id.clone();
     let app_clone = app.clone();
-    let source = PathBuf::from(&path);
+    let source = PartialSource::new(Path::new(&path));
     let (store, info) = log_err(
         "backend:load_sr_file",
         tokio::task::spawn_blocking(move || -> Result<_, String> {
@@ -1330,7 +1402,7 @@ async fn load_sr_file(
     if partly_loaded {
         log_err(
             "backend:load_sr_file",
-            state.protect_partial_source(&session_id, &source),
+            source.and_then(|source| state.protect_partial_source(&session_id, source)),
         )?;
     }
     log_err("backend:load_sr_file", state.insert_session(session_id, store))?;
@@ -1430,9 +1502,10 @@ async fn save_sr_file(
     session_id: String,
     path: String,
     session_json: Option<String>,
+    other_saved_paths: Vec<String>,
 ) -> Result<(), String> {
     let session = log_err("backend:save_sr_file", state.get_session(&session_id))?;
-    state.check_save_target(&session_id, Path::new(&path))?;
+    state.check_save_target(&session_id, Path::new(&path), &other_saved_paths)?;
     let res = tokio::task::spawn_blocking(move || {
         let store = session
             .read()
@@ -3180,6 +3253,7 @@ mod tests {
             enabled_channels: Vec::new(),
             trigger: None,
             trigger_timeout_ms: None,
+            capture_id: None,
         }
     }
 
@@ -3207,7 +3281,13 @@ mod tests {
             .active_captures
             .lock()
             .unwrap()
-            .insert("tab-a".into(), cancel_a.clone());
+            .insert(
+                "tab-a".into(),
+                ActiveCapture {
+                    capture_id: None,
+                    cancel: cancel_a.clone(),
+                },
+            );
 
         // Both tabs watch a script under the *same* analyzer id (starter analyzers share ids).
         let dir = temp_dir("close_session");
@@ -3384,17 +3464,25 @@ mod tests {
             let state = DesktopState::with_drivers(drivers);
             let mut request = demo_request("tab-1", 100);
             request.device = "slow".into();
+            request.capture_id = Some("run-2".into());
 
             let capture = run_capture_core(&state, request, Arc::new(|_| {}));
             let stop = async {
                 opening.notified().await;
-                let flag = state.active_captures.lock().unwrap().get("tab-1").cloned();
+                // A Stop meant for an earlier capture of this tab, delivered late.
+                assert!(!stop_capture_core(&state, "tab-1", Some("run-1")));
+                let active = |s: &DesktopState| {
+                    let map = s.active_captures.lock().unwrap();
+                    map["tab-1"].cancel.load(Ordering::Relaxed)
+                };
+                assert!(!active(&state));
                 if close_tab {
                     state.close_session("tab-1");
                 } else {
-                    flag.as_ref()
-                        .expect("Stop must find the capture while the device opens")
-                        .store(true, Ordering::Relaxed);
+                    assert!(
+                        stop_capture_core(&state, "tab-1", Some("run-2")),
+                        "Stop must find the capture while the device opens"
+                    );
                 }
                 finish_open.notify_one();
             };
@@ -3444,7 +3532,9 @@ mod tests {
         std::fs::create_dir(dir.join("sub")).unwrap();
         let source = dir.join("bench.sr");
         std::fs::write(&source, b"x").unwrap();
-        state.protect_partial_source("tab-1", &source).unwrap();
+        state
+            .protect_partial_source("tab-1", PartialSource::new(&source).unwrap())
+            .unwrap();
 
         let mut aliases = vec![source.clone(), dir.join("sub").join("..").join("bench.sr")];
         #[cfg(unix)]
@@ -3453,14 +3543,42 @@ mod tests {
             std::os::unix::fs::symlink(&source, &link).unwrap();
             aliases.push(link);
         }
-        for alias in aliases {
-            let err = state.check_save_target("tab-1", &alias).unwrap_err();
+        let hard = dir.join("hard.sr");
+        std::fs::hard_link(&source, &hard).unwrap();
+        aliases.push(hard);
+        let refuses = |alias: &Path| {
+            let err = state.check_save_target("tab-1", alias, &[]).unwrap_err();
             assert!(err.starts_with(PARTIAL_SOURCE_PREFIX), "{err}");
-        }
-        state.check_save_target("tab-1", &dir.join("other.sr")).unwrap();
-        state.check_save_target("tab-2", &source).unwrap();
+        };
+        aliases.iter().for_each(|alias| refuses(alias));
+        state.check_save_target("tab-1", &dir.join("other.sr"), &[]).unwrap();
+        state.check_save_target("tab-2", &source, &[]).unwrap();
+
+        // Renaming the file while it is open does not make it safe to replace.
+        let renamed = dir.join("renamed.sr");
+        std::fs::rename(&source, &renamed).unwrap();
+        refuses(&renamed);
+        refuses(&source);
         state.close_session("tab-1");
         assert!(state.partial_sources.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_saved_from_another_tab_is_not_a_save_target() {
+        let state = DesktopState::new();
+        let dir = temp_dir("shared_target");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let saved = dir.join("bench.sr");
+        std::fs::write(&saved, b"x").unwrap();
+        let hard = dir.join("hard.sr");
+        std::fs::hard_link(&saved, &hard).unwrap();
+        let others = [saved.to_string_lossy().into_owned()];
+        for alias in [&saved, &dir.join("sub").join("..").join("bench.sr"), &hard] {
+            let err = state.check_save_target("tab-2", alias, &others).unwrap_err();
+            assert!(err.starts_with(SHARED_TARGET_PREFIX), "{err}");
+        }
+        state.check_save_target("tab-2", &dir.join("new.sr"), &others).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

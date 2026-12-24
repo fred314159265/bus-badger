@@ -70,6 +70,10 @@ export function useCaptureController(deps: CaptureControllerDeps) {
   const forceRestartRef = useRef<boolean>(false);
   /** Counts captures, so late work can tell whether "its" capture is still the current one. */
   const captureSeqRef = useRef<number>(0);
+  /** The acquisition the backend is running for us right now, if any. */
+  const acquisitionIdRef = useRef<string | null>(null);
+  /** What the run started on; the tab's device may be changed while it is under way. */
+  const onHardwareRef = useRef<boolean>(false);
   /** Renames reach the backend in the order they were made. */
   const lastRenameRef = useRef<Promise<void>>(Promise.resolve());
   /** Set while a run pauses before its next capture. */
@@ -80,7 +84,9 @@ export function useCaptureController(deps: CaptureControllerDeps) {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     onCaptureProgress((ev) => {
-      if (disposed) return;
+      // Only the acquisition in flight may drive the live preview: a late event must not
+      // overwrite a capture that is complete, nor a tab restored after a failed one.
+      if (disposed || !ev.captureId || ev.captureId !== acquisitionIdRef.current) return;
       if (ev.phase === "done") {
         setCaptureProgress(null);
         return;
@@ -90,9 +96,6 @@ export function useCaptureController(deps: CaptureControllerDeps) {
         (ev.phase === "streaming" || ev.phase === "downloading") &&
         ev.samplesCaptured > 0
       ) {
-        // Only the capture in flight may drive the live preview; a late event must not
-        // overwrite a tab that was already restored after a failed capture.
-        if (capturingTabIdRef.current !== ev.sessionId) return;
         depsRef.current.updateTab(ev.sessionId, (t) => applyCaptureProgress(t, ev));
       }
     })
@@ -106,6 +109,15 @@ export function useCaptureController(deps: CaptureControllerDeps) {
       if (unlisten) unlisten();
     };
   }, []);
+
+  // Without this component (after a UI crash) nobody could stop a Repeat run any more.
+  useEffect(
+    () => () => {
+      repeatActiveRef.current = false;
+      if (nextRunTimerRef.current !== null) window.clearTimeout(nextRunTimerRef.current);
+    },
+    []
+  );
 
   /** The run is over (or never started): nothing is capturing and nothing is scheduled. */
   const finish = () => {
@@ -157,13 +169,10 @@ export function useCaptureController(deps: CaptureControllerDeps) {
 
   /** Stop the capture in flight, also when its request has not reached the backend yet. */
   const stopHardware = (tabId: string) => {
-    const seq = captureSeqRef.current;
+    const id = acquisitionIdRef.current;
     const attempt = async () => {
-      // Never reaches a later capture of the same tab.
-      const current =
-        isCapturingRef.current && captureSeqRef.current === seq && nextRunTimerRef.current === null;
-      if (!current) return;
-      if (!(await stopCapture(tabId).catch(() => false))) {
+      if (id === null || acquisitionIdRef.current !== id) return;
+      if (!(await stopCapture(tabId, id).catch(() => false))) {
         window.setTimeout(() => void attempt(), STOP_RETRY_MS);
       }
     };
@@ -179,6 +188,7 @@ export function useCaptureController(deps: CaptureControllerDeps) {
     const targetTab = currentTab;
     const isRealHw = !isDemoDeviceId(targetTab.hardware.deviceId);
     isCapturingRef.current = true;
+    onHardwareRef.current = isRealHw;
     captureStartedAtRef.current = performance.now();
     captureSeqRef.current += 1;
     capturingTabIdRef.current = targetTab.id;
@@ -221,6 +231,8 @@ export function useCaptureController(deps: CaptureControllerDeps) {
       // puts its markers, glitches, trigger position and viewport back.
       const preCaptureSnapshot = targetTab;
       updateTab(targetTab.id, (t) => beginHardwareCapture(t, hw));
+      const acquisitionId = `${Date.now()}-${captureSeqRef.current}`;
+      acquisitionIdRef.current = acquisitionId;
 
       void (async () => {
         let shouldRepeat = false;
@@ -248,6 +260,9 @@ export function useCaptureController(deps: CaptureControllerDeps) {
             enabledChannels,
             trigger: triggerSpec,
             triggerTimeoutMs: triggerTimeoutMs(hw.trigger),
+            captureId: acquisitionId,
+          }).finally(() => {
+            acquisitionIdRef.current = null;
           });
           committed = true;
           // Adopt the new samples right away, with the old capture's decoded frames
@@ -368,7 +383,10 @@ export function useCaptureController(deps: CaptureControllerDeps) {
     };
     updateDemoProgress();
     demoProgressTimerRef.current = window.setInterval(updateDemoProgress, 40);
+    const seq = captureSeqRef.current;
     const completeDemoCapture = async () => {
+      // From here on the backend replaces its capture; the run ends when the tab has it too.
+      pendingDemoCompletionRef.current = null;
       try {
         const fresh = await createDemoTab({
           id: targetTab.id,
@@ -412,7 +430,8 @@ export function useCaptureController(deps: CaptureControllerDeps) {
           notify(`Capture failed: ${String(err)}`);
         }
       } finally {
-        finish();
+        // Closing the tab ended this run early; another one may have started since.
+        if (captureSeqRef.current === seq) finish();
       }
     };
     pendingDemoCompletionRef.current = () => {
@@ -436,15 +455,19 @@ export function useCaptureController(deps: CaptureControllerDeps) {
     ) {
       return;
     }
-    const { tabsRef, notify } = depsRef.current;
+    const { notify } = depsRef.current;
     const tabId = capturingTabIdRef.current;
     if (!isCapturingRef.current || tabId === null) return;
-    const tab = tabsRef.current.find((t) => t.id === tabId);
     repeatActiveRef.current = false;
     forceRestartRef.current = false;
-    if (!betweenRuns && tab && !isDemoDeviceId(tab.hardware.deviceId)) {
+    if (!betweenRuns && onHardwareRef.current) {
       stopHardware(tabId);
       notify("Stopping hardware capture…");
+      return;
+    }
+    if (!betweenRuns && pendingDemoCompletionRef.current === null) {
+      // Too late to call the demo capture off: the backend is already replacing the old one.
+      notify("Finishing the demo capture…");
       return;
     }
     finish();
@@ -461,7 +484,7 @@ export function useCaptureController(deps: CaptureControllerDeps) {
       start("immediate", tabId ?? undefined);
       return;
     }
-    if (isCapturingRef.current && tab && !isDemoDeviceId(tab.hardware.deviceId)) {
+    if (isCapturingRef.current && tab && onHardwareRef.current) {
       // Cleanly abort the armed trigger wait and restart immediately once USB releases.
       repeatActiveRef.current = false;
       forceRestartRef.current = true;
@@ -487,11 +510,10 @@ export function useCaptureController(deps: CaptureControllerDeps) {
   /** The tab is being closed: call off whatever capture it is running or about to run. */
   const releaseTab = (tabId: string) => {
     if (capturingTabIdRef.current !== tabId) return;
-    const tab = depsRef.current.tabsRef.current.find((t) => t.id === tabId);
     repeatActiveRef.current = false;
     forceRestartRef.current = false;
     const betweenRuns = nextRunTimerRef.current !== null;
-    if (betweenRuns || !tab || isDemoDeviceId(tab.hardware.deviceId)) finish();
+    if (betweenRuns || !onHardwareRef.current) finish();
     // Otherwise close_session cancels the hardware capture; its pending request then
     // rejects and `start` finishes the run.
   };

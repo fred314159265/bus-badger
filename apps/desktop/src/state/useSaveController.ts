@@ -3,6 +3,7 @@ import {
   acknowledgeQuitRequest,
   confirmQuit,
   isPartialSourceError,
+  isSharedTargetError,
   isTauriRuntime,
   onQuitRequested,
   pickSavePath,
@@ -56,7 +57,19 @@ export function useSaveController({
   /** Writes run one after another, so an older one can never land on top of a newer one. */
   const lastWriteRef = useRef<Promise<unknown>>(Promise.resolve());
   /** What each tab contained when it was last written completely. */
-  const writtenRef = useRef(new Map<string, { key: string; dataRevision?: number }>());
+  const writtenRef = useRef(
+    new Map<string, { key: string; dataRevision?: number; filePath?: string }>()
+  );
+
+  /** Files holding what was saved from other open tabs; replacing one would lose that. */
+  const savedFromOtherTabs = useCallback(
+    (tabId: string): string[] =>
+      tabsRef.current.flatMap((t) => {
+        const path = writtenRef.current.get(t.id)?.filePath;
+        return t.id !== tabId && path !== undefined && path === t.filePath ? [path] : [];
+      }),
+    [tabsRef]
+  );
 
   /** `tab` as written has reached the disk: record that, unless the tab has moved on. */
   const finishSave = useCallback(
@@ -71,7 +84,11 @@ export function useSaveController({
         const next = markSaved(t, saved);
         return unchanged(t) ? next : { ...next, dirty: true };
       });
-      writtenRef.current.set(written.id, { key, dataRevision: written.dataRevision });
+      writtenRef.current.set(written.id, {
+        key,
+        dataRevision: written.dataRevision,
+        filePath: saved.filePath,
+      });
       const latest = tabsRef.current.find((t) => t.id === written.id);
       return !latest || unchanged(latest) ? "saved" : "saved_but_changed";
     },
@@ -80,7 +97,7 @@ export function useSaveController({
 
   // Save one tab's capture + session sidecar (a download in the browser preview).
   const saveTab = useCallback(
-    async (tabId: string): Promise<SaveResult> => {
+    async (tabId: string, askForPath = false): Promise<SaveResult> => {
       const requested = tabsRef.current.find((t) => t.id === tabId);
       if (!requested) return "not_saved";
       // During a capture the tab shows the new acquisition while the backend still holds
@@ -119,7 +136,7 @@ export function useSaveController({
       }
       try {
         const original = requested.partiallyLoaded ? requested.filePath : undefined;
-        let targetPath = original ? undefined : requested.filePath;
+        let targetPath = original || askForPath ? undefined : requested.filePath;
         if (!targetPath) {
           const base = requested.title.replace(/\.sr$/i, "");
           const defaultName = original
@@ -131,14 +148,30 @@ export function useSaveController({
           if (!targetPath) return "not_saved";
         }
         const destination = targetPath;
-        const write = lastWriteRef.current.then(async (): Promise<SaveResult> => {
+        const picked = destination !== requested.filePath;
+        const write = lastWriteRef.current.then(async (): Promise<SaveResult | "ask_again"> => {
           // Serialized only now, so edits made while the dialog was open or an earlier
           // write was running are included and script paths can be stored relative to the
           // capture file.
           const current = tabsRef.current.find((t) => t.id === tabId);
           if (!current || refuseWhileCapturing()) return "not_saved";
+          // A capture that replaced the requested one meanwhile must not go to the file
+          // chosen for the old one.
+          const stillMeant = picked
+            ? current.dataRevision === requested.dataRevision
+            : current.filePath === destination;
+          if (!stillMeant) return "ask_again";
           const sessionJson = serializeSessionJson(current, { captureFilePath: destination });
-          await saveSrFile(tabId, destination, sessionJson);
+          try {
+            await saveSrFile(tabId, destination, sessionJson, savedFromOtherTabs(tabId));
+          } catch (err) {
+            if (!isSharedTargetError(err)) throw err;
+            notify(
+              `${pathBasename(destination)} holds what you saved from another tab. Choose another name for ${current.title}.`,
+              { reportTelemetry: false, durationMs: 8000 }
+            );
+            return "ask_again";
+          }
           const result = finishSave(current, {
             filePath: destination,
             title: current.kind === "file" ? pathBasename(destination) : undefined,
@@ -147,7 +180,8 @@ export function useSaveController({
           return result;
         });
         lastWriteRef.current = write.catch(() => {});
-        return await write;
+        const result = await write;
+        return result === "ask_again" ? await saveTab(tabId, true) : result;
       } catch (err) {
         if (isPartialSourceError(err)) {
           notify(
@@ -160,7 +194,7 @@ export function useSaveController({
         return "not_saved";
       }
     },
-    [finishSave, notify, tabsRef]
+    [finishSave, notify, savedFromOtherTabs, tabsRef]
   );
 
   const [quitAsked, setQuitAsked] = useState(false);

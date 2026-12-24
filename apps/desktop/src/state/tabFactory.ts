@@ -260,12 +260,13 @@ export async function createDemoTab(params: {
 
   const glitchRule: GlitchRule = { mode: "runt_ratio", ratio: 0.2 };
   const glitchScope = "non_clock" as const;
+  // The backend already holds the new capture, so a failed scan must not discard the tab.
   const glitches = await findGlitches(
     params.id,
     selectGlitchChannels(channels, glitchScope),
     glitchRule,
     cap.sampleRate
-  );
+  ).catch(() => []);
 
   // Frame initial viewport tightly around the trigger + active protocol bursts
   const origin = cap.triggerSample ?? 0;

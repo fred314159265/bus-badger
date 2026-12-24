@@ -460,6 +460,7 @@ dependencies = [
  "bus-badger-mcp",
  "bus-badger-script-runtime",
  "rustls",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",
