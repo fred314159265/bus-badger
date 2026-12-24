@@ -70,6 +70,7 @@ describe("desktop bridge — session lifecycle", () => {
         pre_trigger_ratio: 0.1,
         stages: [{ conditions: { 0: "rising" }, repeat_count: 1 }],
       },
+      triggerTimeoutMs: 30_000,
     });
     expect(fakeBackend.lastCall("run_capture")?.args.request).toEqual({
       session_id: "tab-1",
@@ -88,6 +89,7 @@ describe("desktop bridge — session lifecycle", () => {
         pre_trigger_ratio: 0.1,
         stages: [{ conditions: { 0: "rising" }, repeat_count: 1 }],
       },
+      trigger_timeout_ms: 30_000,
     });
     expect(result).toMatchObject({
       sessionId: "tab-1",

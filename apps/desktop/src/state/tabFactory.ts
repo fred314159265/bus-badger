@@ -428,6 +428,7 @@ export async function hydrateLoadedSrFromSummary(
       title,
       kind: "file",
       filePath,
+      partiallyLoaded: (cap.warnings ?? []).length > 0,
       dirty: false,
       recordedSampleRate: cap.sampleRate,
       recordedSampleCount: cap.sampleCount,

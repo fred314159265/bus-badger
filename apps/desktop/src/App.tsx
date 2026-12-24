@@ -23,28 +23,22 @@ import {
   isTauriRuntime,
   listDevices,
   logFrontendEvent,
-  onCaptureProgress,
   onJsFileChanged,
   onMcpActivity,
   onNativeFileDrop,
   onSrLoadProgress,
-  parseFirmwareRequiredError,
   pickOpenJsPath,
   pickOpenSrPath,
   pickSavePath,
   renameChannelBackend,
-  runBackendCapture,
-  saveSrFile,
   sendCrashReportTelemetry,
   setMcpAllowLiveCapture as persistMcpAllowLiveCapture,
   setTelemetryDecision,
-  stopCapture,
   triggerTestMcpActivity,
   unwatchJsFile,
   watchJsFile,
   writeTextFile,
   type BackendDeviceInfo,
-  type CaptureProgressEvent,
   type CrashReport,
   type FirmwareRequiredPayload,
   type HostMemoryInfo,
@@ -60,6 +54,7 @@ import { EmptyWorkspace } from "./components/EmptyWorkspace";
 import { ExportModal } from "./components/ExportModal";
 import { FirmwareInstallModal } from "./components/FirmwareInstallModal";
 import { MinimapStrip } from "./components/MinimapStrip";
+import { QuitConfirmModal } from "./components/QuitConfirmModal";
 import { RightInspector } from "./components/RightInspector";
 import {
   JS_STUDIO_CHANNEL,
@@ -71,7 +66,6 @@ import { TopTabBar } from "./components/TopTabBar";
 import { TriggerMatrixDrawer } from "./components/TriggerMatrixDrawer";
 import { WaveformViewport } from "./components/WaveformViewport";
 import {
-  mergeRunResults,
   rerunAnalyzers,
   runAnalyzer,
   withDescendantIds,
@@ -81,12 +75,8 @@ import {
   addMarker,
   analyzerTreeIds,
   applyAnalyzerResults,
-  applyCaptureProgress,
-  applyDemoCaptureResult,
-  applyHardwareCaptureResult,
   applyHardwareSettings,
   assignChannelToGroup,
-  beginHardwareCapture,
   centerViewportOn,
   clearTrigger,
   createGroup,
@@ -98,7 +88,6 @@ import {
   emptyTriggerStage,
   hideIdleChannels,
   jumpViewportTo,
-  markSaved,
   moveCursor,
   moveMarker,
   nudgeCursor,
@@ -108,7 +97,6 @@ import {
   removeMarker,
   renameChannel,
   renameGroup,
-  restoreAfterFailedCapture,
   setAnalyzerEnabled,
   setAnalyzerParent,
   setGlitches,
@@ -128,6 +116,8 @@ import {
   zoomToFit,
   zoomViewport,
 } from "./state/tabsStore";
+import { useCaptureController } from "./state/useCaptureController";
+import { useSaveController } from "./state/useSaveController";
 import {
   createDemoTab,
   createReadyHardwareTab,
@@ -151,20 +141,17 @@ import {
   writePersistedSetting,
 } from "./utils/diagnostics";
 import { sanitizeHardwareSettings } from "./utils/hardwareLimits";
-import { getSyntheticCapture } from "./backend/browserFallback";
-import { serializeSessionJson } from "./utils/sessionFile";
-import { buildSrArchiveBytes } from "./utils/srWriter";
-import { getMaxTriggerStages, toBackendTriggerSpec } from "./utils/triggerSpec";
+import { getMaxTriggerStages } from "./utils/triggerSpec";
 import {
   appendWarnings,
-  captureToastMessage,
-  isCaptureFault,
   toastDurationMs,
 } from "./utils/captureMessages";
 import type { PaletteActions } from "./utils/commandPalette";
 import {
   cycleTabId,
   globalShortcut,
+  hasPrimaryModifier,
+  isReloadKey,
   isTextEntryTarget,
   type WaveformKeyAction,
 } from "./utils/keyboard";
@@ -285,7 +272,6 @@ export function App() {
     }
   });
   const [triggerDrawerOpen, setTriggerDrawerOpen] = useState<boolean>(false);
-  const [isCapturing, setIsCapturing] = useState<boolean>(false);
 
   const [inspectorPanel, setInspectorPanel] = useState<InspectorTab>(() =>
     window.innerWidth >= 1100 ? "analyzers" : null
@@ -303,7 +289,6 @@ export function App() {
     initialParams.get("workbench") === "js_studio" ? 290 : 218
   );
   const [workbenchWidth, setWorkbenchWidth] = useState<number>(440);
-  const [capturingTabId, setCapturingTabId] = useState<string | null>(null);
 
   const [autoRunJs, setAutoRunJs] = useState<boolean>(() =>
     readPersistedBool("bus-badger-auto-run-js", true)
@@ -324,7 +309,6 @@ export function App() {
   const [availableDevices, setAvailableDevices] = useState<BackendDeviceInfo[]>([]);
   const [hostMemory, setHostMemory] = useState<HostMemoryInfo | null>(null);
   const [loadingSr, setLoadingSr] = useState<SrLoadingState | null>(null);
-  const [captureProgress, setCaptureProgress] = useState<CaptureProgressEvent | null>(null);
   const [newlyAddedAnalyzerId, setNewlyAddedAnalyzerId] = useState<string | null>(null);
   const [decodingAnalyzerId, setDecodingAnalyzerId] = useState<string | null>(null);
 
@@ -334,18 +318,9 @@ export function App() {
   const [mcpLog, setMcpLog] = useState<McpActivityEntry[]>([]);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const captureTimerRef = useRef<number | null>(null);
-  const demoProgressTimerRef = useRef<number | null>(null);
-  const repeatTimerRef = useRef<number | null>(null);
-  const isCapturingRef = useRef<boolean>(false);
-  const capturingTabIdRef = useRef<string | null>(null);
-  const captureStartedAtRef = useRef<number>(0);
-  const pendingDemoCompletionRef = useRef<(() => void) | null>(null);
   const lastStandaloneRevRef = useRef<number>(0);
   const standaloneSourceForcedRef = useRef<boolean>(false);
   const nextTabNumberRef = useRef<number>(isTauriRuntime() ? 1 : 2);
-  const repeatActiveRef = useRef<boolean>(false);
-  const forceRestartRef = useRef<boolean>(false);
   const jsDebounceRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -356,7 +331,7 @@ export function App() {
   const captureActionsRef = useRef<{
     isCapturing: boolean;
     canCapture: boolean;
-    start: () => void;
+    start: (mode?: CaptureRunMode) => void;
     stop: () => void;
   }>({
     isCapturing: false,
@@ -639,6 +614,17 @@ export function App() {
     [activeTab, jumpToSampleInTab]
   );
 
+  // The webview's reload keys would throw away every open capture. Claimed everywhere,
+  // including in text fields and behind dialogs.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const onReloadKey = (e: KeyboardEvent) => {
+      if (isReloadKey(e)) e.preventDefault();
+    };
+    window.addEventListener("keydown", onReloadKey, true);
+    return () => window.removeEventListener("keydown", onReloadKey, true);
+  }, []);
+
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -681,6 +667,15 @@ export function App() {
       const onInteractiveControl =
         target?.closest('button, select, a[href], [role="tab"], [role="menuitem"]') != null;
       if (isSpaceKey && onInteractiveControl) return;
+
+      // Ctrl+F5 captures right away, without waiting for the trigger
+      if (e.key === "F5" && hasPrimaryModifier(e) && !e.altKey) {
+        if (captureActionsRef.current.canCapture) {
+          e.preventDefault();
+          if (!captureActionsRef.current.isCapturing) captureActionsRef.current.start("immediate");
+        }
+        return;
+      }
 
       // Space / F5 toggles Start / Stop capture on live & demo tabs
       if (
@@ -1032,73 +1027,47 @@ export function App() {
     pendingCloseTabId,
   ]);
 
-  // Save one tab's capture + session sidecar. Resolves true when it was written (or
-  // downloaded, in the browser preview) and false when the user cancelled or it failed.
-  const saveTab = useCallback(
-    async (tab: CaptureTab): Promise<boolean> => {
-      if (!isTauriRuntime()) {
-        const sessionJson = serializeSessionJson(tab);
-        const safeTitle = tab.title.replace(/[^a-z0-9_-]/gi, "_");
-        const cap = getSyntheticCapture(tab.id);
-        if (cap) {
-          const bytes = buildSrArchiveBytes({
-            sampleRate: cap.sampleRate || tab.recordedSampleRate,
-            sampleCount: cap.sampleCount || tab.recordedSampleCount,
-            channelNames:
-              cap.channelNames.length > 0 ? cap.channelNames : tab.channels.map((c) => c.name),
-            planes: cap.planes,
-            sessionJson,
-          });
-          const blob = new Blob([bytes], { type: "application/zip" });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = `${safeTitle}.sr`;
-          a.click();
-          URL.revokeObjectURL(url);
-          updateTab(tab.id, (t) => markSaved(t));
-          notify(`Saved ${safeTitle}.sr with embedded bus-badger-session.json`);
-          return true;
-        }
-        const blob = new Blob([sessionJson], { type: "application/json" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `${safeTitle}.bus-badger-session.json`;
-        a.click();
-        URL.revokeObjectURL(url);
-        updateTab(tab.id, (t) => markSaved(t));
-        notify("Exported session JSON (no synthetic capture buffer for this session)");
-        return true;
-      }
-      try {
-        const defaultName = tab.title.endsWith(".sr")
-          ? tab.title
-          : `${tab.title.replace(/[^a-z0-9_-]/gi, "_")}.sr`;
-        const targetPath = tab.filePath ?? (await pickSavePath(defaultName, "sr"));
-        if (!targetPath) return false;
-        // Serialized after the destination is known so decoder script paths can be
-        // stored relative to the capture file.
-        const sessionJson = serializeSessionJson(tab, { captureFilePath: targetPath });
-        await saveSrFile(tab.id, targetPath, sessionJson);
-        updateTab(tab.id, (t) =>
-          markSaved(t, {
-            filePath: targetPath,
-            title: t.kind === "file" ? pathBasename(targetPath) : t.title,
-          })
-        );
-        notify(`Saved ${pathBasename(targetPath)} with embedded bus-badger-session.json`);
-        return true;
-      } catch (err) {
-        notify(`Save .sr failed: ${String(err)}`);
-        return false;
-      }
+  const effectiveBudgetForTab = useCallback(
+    (t: CaptureTab): number | undefined => {
+      if (!hostMemory) return undefined;
+      const ramBudget = Math.min(
+        Math.floor(hostMemory.totalBytes * 0.8),
+        hostMemory.recommendedBudgetBytes + (t.memoryBytes || 0)
+      );
+      return ramBudget + (hostMemory.recommendedDiskBudgetBytes || 0);
     },
-    [notify, updateTab]
+    [hostMemory]
   );
 
+  const refreshHostMemory = useCallback(() => {
+    getHostMemoryInfo()
+      .then((info) => setHostMemory(info))
+      .catch(() => {});
+  }, []);
+
+  const capture = useCaptureController({
+    tabsRef,
+    activeTabId: activeTab?.id,
+    updateTab,
+    notify,
+    availableDevices,
+    effectiveBudgetForTab,
+    refreshHostMemory,
+    scheduleBackgroundGlitchScan,
+    onFirmwareRequired: (payload, retryMode) => setFirmwarePrompt({ payload, retryMode }),
+  });
+  const { isCapturing, capturingTabId, captureProgress } = capture;
+
+  const {
+    saveTab,
+    pendingQuit,
+    cancelQuit,
+    quitWithoutSaving,
+    saveAllAndQuit,
+  } = useSaveController({ tabs, tabsRef, capturingTabId, updateTab, notify });
+
   const handleSaveSrFile = useCallback(async () => {
-    if (activeTab) await saveTab(activeTab);
+    if (activeTab) await saveTab(activeTab.id);
   }, [activeTab, saveTab]);
 
   // Cmd/Ctrl+K command palette, Cmd/Ctrl+S save, and tab switching
@@ -1482,24 +1451,6 @@ export function App() {
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, []);
 
-  const effectiveBudgetForTab = useCallback(
-    (t: CaptureTab): number | undefined => {
-      if (!hostMemory) return undefined;
-      const ramBudget = Math.min(
-        Math.floor(hostMemory.totalBytes * 0.8),
-        hostMemory.recommendedBudgetBytes + (t.memoryBytes || 0)
-      );
-      return ramBudget + (hostMemory.recommendedDiskBudgetBytes || 0);
-    },
-    [hostMemory]
-  );
-
-  const refreshHostMemory = useCallback(() => {
-    getHostMemoryInfo()
-      .then((info) => setHostMemory(info))
-      .catch(() => {});
-  }, []);
-
   const handleRescanDevices = useCallback(async () => {
     try {
       const found = await listDevices();
@@ -1510,38 +1461,6 @@ export function App() {
       notify(`USB scan error: ${String(err)}`);
     }
   }, [notify, refreshHostMemory]);
-
-  // Subscribe to real-time hardware capture progress so waveforms stream onto the canvas live
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    onCaptureProgress((ev) => {
-      if (disposed) return;
-      if (ev.phase === "done") {
-        setCaptureProgress(null);
-        return;
-      }
-      setCaptureProgress(ev);
-      if (
-        (ev.phase === "streaming" || ev.phase === "downloading") &&
-        ev.samplesCaptured > 0
-      ) {
-        // Only the capture in flight may drive the live preview; a late event must not
-        // overwrite a tab that was already restored after a failed capture.
-        if (capturingTabIdRef.current !== ev.sessionId) return;
-        updateTab(ev.sessionId, (t) => applyCaptureProgress(t, ev));
-      }
-    })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
-    return () => {
-      disposed = true;
-      if (unlisten) unlisten();
-    };
-  }, [updateTab]);
 
   useEffect(() => {
     refreshHostMemory();
@@ -1639,338 +1558,11 @@ export function App() {
   );
 
   // Handlers
-  const handleStartCapture = (mode?: CaptureRunMode) => {
-    const currentTab = tabsRef.current.find((t) => t.id === activeTabId) ?? activeTab;
-    if (!currentTab) return;
-    if (isCapturingRef.current) return;
-    const runMode = mode ?? currentTab.hardware.runMode;
-    const targetTab = currentTab;
-    const isRealHw = !isDemoDeviceId(targetTab.hardware.deviceId);
-    isCapturingRef.current = true;
-    captureStartedAtRef.current = performance.now();
-    capturingTabIdRef.current = targetTab.id;
-    setCapturingTabId(targetTab.id);
-    repeatActiveRef.current = runMode === "repeat";
-    forceRestartRef.current = false;
-    setIsCapturing(true);
-    if (captureTimerRef.current) window.clearTimeout(captureTimerRef.current);
-    if (demoProgressTimerRef.current) {
-      window.clearInterval(demoProgressTimerRef.current);
-      demoProgressTimerRef.current = null;
-    }
-    if (repeatTimerRef.current) {
-      window.clearTimeout(repeatTimerRef.current);
-      repeatTimerRef.current = null;
-    }
-
-    if (isRealHw) {
-      const matchedDevice =
-        availableDevices.find((d) => d.id === targetTab.hardware.deviceId) ?? null;
-      const hw = sanitizeHardwareSettings(targetTab.hardware, matchedDevice, {
-        hostMemoryBudgetBytes: effectiveBudgetForTab(targetTab),
-      });
-      if (hw.continuous) {
-        repeatActiveRef.current = false;
-      }
-
-      // Real physical USB hardware capture — prepare channels to match selected tier & stream live
-      setCaptureProgress({
-        sessionId: targetTab.id,
-        phase: "arming",
-        sampleRate: hw.sampleRateHz,
-        samplesCaptured: 0,
-        targetSamples: hw.continuous ? 0 : hw.sampleCount,
-        percent: 0,
-        continuous: hw.continuous,
-        memoryBytes: 0,
-        memoryLimitBytes: 0,
-        diskBytes: 0,
-        compressionRatio: 1.0,
-      });
-      // The tab as it was before this capture: if the capture fails or is cancelled
-      // before producing data the backend keeps the previous capture, and this snapshot
-      // puts its markers, glitches, trigger position and viewport back.
-      const preCaptureSnapshot = targetTab;
-      updateTab(targetTab.id, (t) => beginHardwareCapture(t, hw));
-
-      void (async () => {
-        let shouldRepeat = false;
-        // True once the backend has replaced the capture; from then on the previous
-        // capture is gone and must not be "restored" on a later error.
-        let committed = false;
-        try {
-          const enabledChannels = Array.from({ length: hw.channelTier }, (_, idx) => idx);
-          const triggerSpec = toBackendTriggerSpec(
-            hw.trigger,
-            runMode,
-            hw.channelTier,
-            getMaxTriggerStages(matchedDevice)
-          );
-          const cap = await runBackendCapture({
-            sessionId: targetTab.id,
-            device: hw.deviceId,
-            channelCount: hw.channelTier,
-            sampleRate: hw.sampleRateHz,
-            sampleCount: hw.sampleCount,
-            mode: hw.acqMode === "stream" ? "stream" : "buffer",
-            continuous: hw.continuous,
-            rleEnabled: hw.acqMode === "buffer_rle",
-            voltageThresholdV: hw.vthVolts,
-            enabledChannels,
-            trigger: triggerSpec,
-          });
-          committed = true;
-          // Adopt the new samples right away, with the old capture's decoded frames
-          // cleared, so the tab never shows old annotations over new data — even if
-          // decoding below is slow or goes wrong.
-          const withoutStaleFrames = (t: CaptureTab) =>
-            applyHardwareCaptureResult(
-              t,
-              cap,
-              hw,
-              t.analyzers.map((an) => (an.frames.length > 0 ? { ...an, frames: [] } : an))
-            );
-          const latest = tabsRef.current.find((t) => t.id === targetTab.id);
-          updateTab(targetTab.id, withoutStaleFrames);
-
-          // Re-run the user's decoder stack (including edits made while capturing) on
-          // the freshly captured data, then fold the results in without touching the
-          // view the user may already have moved.
-          if (latest) {
-            const nextTab = withoutStaleFrames(latest);
-            const { analyzers: decoded } = await rerunAnalyzers(targetTab.id, latest.analyzers, {
-              freshData: true,
-            });
-            updateTab(targetTab.id, (t) => applyAnalyzerResults(t, decoded));
-            scheduleBackgroundGlitchScan(nextTab);
-            shouldRepeat = repeatActiveRef.current;
-            const totalEdges = nextTab.channels.reduce((acc, c) => acc + c.edgeCount, 0);
-            const summaryMsg = `${cap.sampleCount.toLocaleString()} Sa @ ${(cap.sampleRate / 1e6).toFixed(2)} MHz on ${hw.deviceName} (${totalEdges.toLocaleString()} edges)`;
-            notify(
-              appendWarnings(captureToastMessage(cap.stopReason, summaryMsg), cap.warnings),
-              { durationMs: toastDurationMs(cap.stopReason, cap.warnings) }
-            );
-            // A capture cut short by a USB or device fault must not silently re-arm.
-            if (isCaptureFault(cap.stopReason)) {
-              shouldRepeat = false;
-              repeatActiveRef.current = false;
-            }
-          }
-        } catch (err) {
-          const fwReq = parseFirmwareRequiredError(err);
-          const msg = String(err);
-          repeatActiveRef.current = false;
-          const tabStillOpen = tabsRef.current.some((t) => t.id === targetTab.id);
-          if (!committed) {
-            // No new data was committed: show the previous capture again, markers included.
-            updateTab(targetTab.id, (t) => restoreAfterFailedCapture(t, preCaptureSnapshot));
-          }
-          if (!tabStillOpen) {
-            // The tab was closed mid-capture; its session is already released.
-          } else if (fwReq) {
-            setFirmwarePrompt({ payload: fwReq, retryMode: runMode });
-          } else if (/Capture cancelled by user/i.test(msg)) {
-            if (!forceRestartRef.current) {
-              notify("Capture stopped");
-            }
-          } else {
-            const kept =
-              !committed && preCaptureSnapshot.recordedSampleCount > 0
-                ? " — previous capture kept"
-                : "";
-            notify(
-              committed
-                ? `Captured, but decoding failed: ${msg}`
-                : `Hardware capture failed: ${msg}${kept}`,
-              { reportTelemetry: false }
-            );
-          }
-        } finally {
-          const doForceRestart = forceRestartRef.current;
-          forceRestartRef.current = false;
-          isCapturingRef.current = false;
-          capturingTabIdRef.current = null;
-          setCapturingTabId(null);
-          pendingDemoCompletionRef.current = null;
-          setCaptureProgress(null);
-          setIsCapturing(false);
-          refreshHostMemory();
-          if (doForceRestart) {
-            repeatTimerRef.current = window.setTimeout(() => {
-              repeatTimerRef.current = null;
-              handleStartCapture("immediate");
-            }, 30);
-          } else if (shouldRepeat && repeatActiveRef.current) {
-            repeatTimerRef.current = window.setTimeout(() => {
-              repeatTimerRef.current = null;
-              if (repeatActiveRef.current) handleStartCapture("repeat");
-            }, 180);
-          }
-        }
-      })();
-      return;
-    }
-
-    // Built-in Demo Simulator capture
-    const delay = runMode === "immediate" ? 120 : 280;
-    const requestedSamples = targetTab.hardware.sampleCount;
-    const cappedSamples = Math.min(300_000, requestedSamples);
-    const visibleBeforeCapture = targetTab.channels.filter((c) => c.visible).length;
-    const captureStartMs = Date.now();
-    const updateDemoProgress = () => {
-      const pct = Math.min(95, Math.round(((Date.now() - captureStartMs) / delay) * 100));
-      setCaptureProgress({
-        sessionId: targetTab.id,
-        phase: "acquiring",
-        sampleRate: targetTab.hardware.sampleRateHz,
-        samplesCaptured: Math.round((pct / 100) * cappedSamples),
-        targetSamples: cappedSamples,
-        percent: pct,
-        continuous: false,
-        memoryBytes: 0,
-        memoryLimitBytes: 0,
-        diskBytes: 0,
-        compressionRatio: 1.0,
-      });
-    };
-    updateDemoProgress();
-    demoProgressTimerRef.current = window.setInterval(updateDemoProgress, 40);
-    const completeDemoCapture = async () => {
-      try {
-        const fresh = await createDemoTab({
-          id: targetTab.id,
-          title: targetTab.title,
-          channelCount: targetTab.hardware.channelTier <= 8 ? 8 : 16,
-          sampleRate: targetTab.hardware.sampleRateHz,
-          sampleCount: cappedSamples,
-          mode: targetTab.hardware.acqMode === "stream" ? "stream" : "buffer",
-          rleEnabled: targetTab.hardware.acqMode === "buffer_rle",
-          voltageThresholdV: targetTab.hardware.vthVolts,
-        });
-        const latestT = tabsRef.current.find((x) => x.id === targetTab.id);
-        if (!latestT) {
-          // The tab was closed while the simulated capture ran: release what it created.
-          void closeSession(targetTab.id).catch(() => {});
-          return;
-        }
-        // Preserve the user's analyzer stack (added/edited/configured/deleted,
-        // enabled/radix/channels/options/source/fileName/watching) and re-run it
-        // against the freshly generated data instead of discarding it for fresh defaults.
-        const { analyzers: decoded } = await rerunAnalyzers(targetTab.id, latestT.analyzers, {
-          freshData: true,
-        });
-        updateTab(targetTab.id, (t) =>
-          applyDemoCaptureResult(t, fresh, mergeRunResults(t.analyzers, decoded))
-        );
-        const capNote =
-          cappedSamples < requestedSamples
-            ? ` (demo simulator caps at 300,000; requested ${requestedSamples.toLocaleString()})`
-            : "";
-        const visNote =
-          visibleBeforeCapture === 0
-            ? " — note: 0 channels visible, unhide channels to view the waveform"
-            : "";
-        notify(
-          `Captured ${fresh.recordedSampleCount.toLocaleString()} samples on ${targetTab.hardware.deviceName}${capNote}${visNote}`
-        );
-      } catch (err) {
-        if (tabsRef.current.some((t) => t.id === targetTab.id)) {
-          notify(`Capture failed: ${String(err)}`);
-        }
-      } finally {
-        if (demoProgressTimerRef.current) {
-          window.clearInterval(demoProgressTimerRef.current);
-          demoProgressTimerRef.current = null;
-        }
-        setCaptureProgress(null);
-        isCapturingRef.current = false;
-        capturingTabIdRef.current = null;
-        setCapturingTabId(null);
-        pendingDemoCompletionRef.current = null;
-        setIsCapturing(false);
-      }
-    };
-    pendingDemoCompletionRef.current = () => {
-      void completeDemoCapture();
-    };
-    captureTimerRef.current = window.setTimeout(() => {
-      void completeDemoCapture();
-    }, delay);
-  };
-
-  const handleStopCapture = (detail?: number) => {
-    // Ignore accidental double-click Stop immediately after Start (pointer clicks only;
-    // keyboard stops pass no detail and are always honored).
-    if (
-      typeof detail === "number" &&
-      captureStartedAtRef.current > 0 &&
-      performance.now() - captureStartedAtRef.current < 300
-    ) {
-      return;
-    }
-    const capTabId = capturingTabIdRef.current ?? activeTab?.id;
-    const capTab = capTabId
-      ? (tabsRef.current.find((t) => t.id === capTabId) ?? activeTab)
-      : activeTab;
-    repeatActiveRef.current = false;
-    forceRestartRef.current = false;
-    if (captureTimerRef.current) window.clearTimeout(captureTimerRef.current);
-    if (demoProgressTimerRef.current) {
-      window.clearInterval(demoProgressTimerRef.current);
-      demoProgressTimerRef.current = null;
-    }
-    if (repeatTimerRef.current) {
-      window.clearTimeout(repeatTimerRef.current);
-      repeatTimerRef.current = null;
-    }
-    if (capTabId && capTab && !isDemoDeviceId(capTab.hardware.deviceId)) {
-      void stopCapture(capTabId);
-      notify("Stopping hardware capture…");
-      return;
-    }
-    isCapturingRef.current = false;
-    capturingTabIdRef.current = null;
-    setCapturingTabId(null);
-    pendingDemoCompletionRef.current = null;
-    setCaptureProgress(null);
-    setIsCapturing(false);
-    notify("Capture stopped");
-  };
-
-  const handleForceTrigger = () => {
-    if (!activeTab) return;
-    const capTabId = capturingTabIdRef.current;
-    const capTab = capTabId
-      ? (tabsRef.current.find((t) => t.id === capTabId) ?? activeTab)
-      : activeTab;
-    if (isCapturingRef.current && capTab && !isDemoDeviceId(capTab.hardware.deviceId)) {
-      // Cleanly abort the armed trigger wait and restart immediately once USB releases.
-      repeatActiveRef.current = false;
-      forceRestartRef.current = true;
-      void stopCapture(capTab?.id ?? activeTab.id);
-      notify("Forcing immediate capture…");
-      return;
-    }
-    if (isCapturingRef.current && capTabId && pendingDemoCompletionRef.current) {
-      // Demo capture is only waiting on its timer: complete it immediately.
-      if (captureTimerRef.current) {
-        window.clearTimeout(captureTimerRef.current);
-        captureTimerRef.current = null;
-      }
-      const pending = pendingDemoCompletionRef.current;
-      pendingDemoCompletionRef.current = null;
-      pending();
-      notify("Forcing immediate capture…");
-      return;
-    }
-    handleStartCapture("immediate");
-  };
-
   captureActionsRef.current = {
     isCapturing,
     canCapture: Boolean(activeTab && activeTab.kind !== "file"),
-    start: () => handleStartCapture(),
-    stop: handleStopCapture,
+    start: capture.start,
+    stop: capture.stop,
   };
 
   const handleNewTab = async (kind: "live" | "demo", customTitle?: string) => {
@@ -2019,34 +1611,7 @@ export function App() {
   // Close a tab and release everything it owns: backend capture buffers, cached decoder
   // output, an in-flight capture and the tab's JS file watchers (`close_session`).
   const performCloseTab = (id: string) => {
-    const closing = tabsRef.current.find((t) => t.id === id);
-    if (capturingTabIdRef.current === id) {
-      repeatActiveRef.current = false;
-      forceRestartRef.current = false;
-      if (captureTimerRef.current) {
-        window.clearTimeout(captureTimerRef.current);
-        captureTimerRef.current = null;
-      }
-      if (repeatTimerRef.current) {
-        window.clearTimeout(repeatTimerRef.current);
-        repeatTimerRef.current = null;
-      }
-      if (demoProgressTimerRef.current) {
-        window.clearInterval(demoProgressTimerRef.current);
-        demoProgressTimerRef.current = null;
-      }
-      pendingDemoCompletionRef.current = null;
-      if (!closing || isDemoDeviceId(closing.hardware.deviceId)) {
-        // A simulated capture is only a timer; nothing else will reset these flags.
-        isCapturingRef.current = false;
-        capturingTabIdRef.current = null;
-        setCapturingTabId(null);
-        setCaptureProgress(null);
-        setIsCapturing(false);
-      }
-      // A hardware capture is cancelled by close_session; its pending request then
-      // rejects and resets the capture flags in handleStartCapture's `finally`.
-    }
+    capture.releaseTab(id);
     setTabUiStateById((prev) => {
       const copy = { ...prev };
       delete copy[id];
@@ -2064,7 +1629,7 @@ export function App() {
     if (!tab) return;
     // Unsaved work (a hardware capture, or edits to markers/decoders/scripts/channels
     // since the last save) or a capture still running: ask before discarding it.
-    if (tab.dirty || capturingTabIdRef.current === id) {
+    if (tab.dirty || capture.isTabCapturing(id)) {
       setPendingCloseTabId(id);
       return;
     }
@@ -2388,8 +1953,8 @@ export function App() {
   paletteActionsRef.current = {
     openFile: () => void handleOpenSrFile(),
     save: () => void handleSaveSrFile(),
-    startCapture: () => handleStartCapture(),
-    stopCapture: () => handleStopCapture(),
+    startCapture: () => capture.start(),
+    stopCapture: () => capture.stop(),
     newLive: () => void handleNewTab("live"),
     openDemo: () => void handleNewTab("demo"),
     openExport: () => setExportOpen(true),
@@ -2541,10 +2106,25 @@ export function App() {
       onDiscard={() => performCloseTab(pendingCloseTab.id)}
       onSaveAndClose={() => {
         const closingId = pendingCloseTab.id;
-        void saveTab(pendingCloseTab).then((saved) => {
-          if (saved) performCloseTab(closingId);
+        void saveTab(closingId).then((result) => {
+          if (result === "saved") performCloseTab(closingId);
+          else if (result === "saved_but_changed") {
+            notify("Saved, but the tab changed meanwhile — it stays open so nothing is lost");
+            setPendingCloseTabId((cur) => (cur === closingId ? null : cur));
+          }
         });
       }}
+    />
+  );
+
+  // Unsaved-changes confirmation before the app quits
+  const quitConfirmModal = pendingQuit && (
+    <QuitConfirmModal
+      tabs={pendingQuit.tabs}
+      saving={pendingQuit.saving}
+      onCancel={cancelQuit}
+      onDiscard={quitWithoutSaving}
+      onSaveAll={saveAllAndQuit}
     />
   );
 
@@ -2675,9 +2255,9 @@ export function App() {
         }
         onToggleTriggerEnabled={() => updateActiveTab(toggleTriggerEnabled)}
         onClearTrigger={() => updateActiveTab(clearTrigger)}
-        onStartCapture={handleStartCapture}
-        onStopCapture={handleStopCapture}
-        onForceTrigger={handleForceTrigger}
+        onStartCapture={(mode) => capture.start(mode)}
+        onStopCapture={capture.stop}
+        onForceTrigger={capture.forceTrigger}
         onSaveSr={() => void handleSaveSrFile()}
         onOpenSr={() => void handleOpenSrFile()}
         onReCaptureLive={() => void handleNewTab("live")}
@@ -2880,6 +2460,7 @@ export function App() {
           theme={theme}
           activePanel={inspectorPanel}
           mcpTargetTabId={mcpTargetTabId}
+          isCapturing={isCapturing && capturingTabId === activeTab.id}
           mcpConnected={isMcpBridgeAvailable()}
           mcpAllowLiveCapture={mcpAllowLiveCapture}
           mcpLog={mcpLog}
@@ -3038,13 +2619,14 @@ export function App() {
               `Installed ${res.installed_files.length} FX2LAFW firmware file(s) — retrying capture…`
             );
             window.setTimeout(() => {
-              handleStartCapture(retryMode);
+              capture.start(retryMode);
             }, 40);
           }}
         />
       )}
 
       {closeConfirmModal}
+      {quitConfirmModal}
       {commandPalette}
       {dropOverlay}
       {toastBanner}

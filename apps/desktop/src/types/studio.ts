@@ -11,6 +11,8 @@ export interface TriggerStageConfig {
 export interface TriggerPipelineConfig {
   enabled: boolean;
   preTriggerPercent: number;
+  /** Give up when the trigger has not fired after this long; unset waits until Stop. */
+  timeoutSeconds?: number;
   stages: TriggerStageConfig[];
 }
 
@@ -137,6 +139,11 @@ export interface CaptureTab {
   title: string;
   kind: "live" | "file" | "demo";
   filePath?: string;
+  /**
+   * `filePath` holds more than this app could load (analog channels, an unusable sample
+   * rate, ...). Saving over it would destroy that, so Save asks for another file.
+   */
+  partiallyLoaded?: boolean;
   dirty: boolean;
   recordedSampleRate: number;
   recordedSampleCount: number;

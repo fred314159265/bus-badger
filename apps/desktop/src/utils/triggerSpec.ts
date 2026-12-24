@@ -23,6 +23,11 @@ export function getMaxTriggerStages(
   return Number.isFinite(max) && max >= 0 ? Math.floor(max) : null;
 }
 
+/** Time limit for the trigger wait as the backend takes it; 0 waits until Stop. */
+export function triggerTimeoutMs(trigger: TriggerPipelineConfig): number {
+  return Math.round(Math.max(0, trigger.timeoutSeconds ?? 0) * 1000);
+}
+
 /**
  * Translate the trigger matrix into the capture request. Within a stage every
  * condition must hold at once (the core trigger model has no per-stage OR), stages

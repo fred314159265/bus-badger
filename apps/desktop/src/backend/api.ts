@@ -214,6 +214,8 @@ export async function runBackendCapture(params: {
   voltageThresholdV?: number;
   enabledChannels?: number[];
   trigger?: BackendTriggerSpec | null;
+  /** How long to wait for the trigger; 0 waits until the capture is stopped. */
+  triggerTimeoutMs?: number;
 }): Promise<CaptureSummaryResult> {
   if (isTauriRuntime()) {
     const info = await invoke<{
@@ -249,6 +251,7 @@ export async function runBackendCapture(params: {
         voltage_threshold_v: params.voltageThresholdV ?? null,
         enabled_channels: params.enabledChannels ?? [],
         trigger: params.trigger ?? null,
+        trigger_timeout_ms: params.triggerTimeoutMs ?? null,
       },
     });
     return {
@@ -812,8 +815,29 @@ export async function findGlitches(
   return findSyntheticGlitches(sessionId, channels, rule);
 }
 
-export function getChannelStatsSync(sessionId: string, channel: number): ChannelStatsSummary {
-  return computeSyntheticStats(sessionId, channel);
+export async function getChannelStats(
+  sessionId: string,
+  channel: number
+): Promise<ChannelStatsSummary> {
+  if (!isTauriRuntime()) return computeSyntheticStats(sessionId, channel);
+  const st = await invoke<{
+    channel: number;
+    name: string;
+    edge_count: number;
+    duty_cycle: number;
+    min_pulse_us: number | null;
+    max_pulse_us: number | null;
+    estimated_freq_hz: number | null;
+  }>("channel_stats", { sessionId, channel });
+  return {
+    channel: st.channel,
+    name: st.name,
+    edgeCount: st.edge_count,
+    dutyCycle: st.duty_cycle,
+    minPulseUs: st.min_pulse_us,
+    maxPulseUs: st.max_pulse_us,
+    estimatedFreqHz: st.estimated_freq_hz,
+  };
 }
 
 export async function runNativeDecoder(
@@ -1212,6 +1236,26 @@ export interface CaptureProgressEvent {
 export async function stopCapture(sessionId: string): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   return invoke<boolean>("stop_capture", { sessionId });
+}
+
+/** Tell the backend whether closing the app would lose something. */
+export async function setUnsavedWork(unsaved: boolean): Promise<void> {
+  if (isTauriRuntime()) await invoke("set_unsaved_work", { unsaved });
+}
+
+/** The quit confirmation is on its way to the user (see {@link onQuitRequested}). */
+export async function acknowledgeQuitRequest(): Promise<void> {
+  if (isTauriRuntime()) await invoke("acknowledge_quit_request");
+}
+
+export async function confirmQuit(): Promise<void> {
+  if (isTauriRuntime()) await invoke("confirm_quit");
+}
+
+/** The user tried to close the app while the backend knew about unsaved work. */
+export async function onQuitRequested(handler: () => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return listen("quit-requested", () => handler());
 }
 
 export async function onCaptureProgress(

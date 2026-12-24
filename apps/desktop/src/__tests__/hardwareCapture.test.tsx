@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { installDomStubs } from "./helpers/domStubs";
@@ -209,5 +209,126 @@ describe("hardware capture", () => {
     );
     const session = await saveAndReadSession(1);
     expect(session.sampleCount).toBe(20_000);
+  });
+});
+
+async function openHardwareTab(): Promise<void> {
+  fireEvent.click(await screen.findByRole("button", { name: "New Live Hardware Capture" }));
+  await screen.findByRole("tab", { name: /DSLogic Plus/ });
+}
+
+describe("ending a capture", () => {
+  it("repeats Stop until the backend knows the capture", async () => {
+    const { pending } = installManualCapture();
+    let known = false;
+    fakeBackend.on("stop_capture", () => known);
+    render(<App />);
+    await openHardwareTab();
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(1));
+
+    startCapture(); // Space again: Stop
+    await waitFor(() => expect(fakeBackend.callsTo("stop_capture").length).toBeGreaterThan(1));
+    known = true;
+    const calls = fakeBackend.callsTo("stop_capture").length;
+    await waitFor(() => expect(fakeBackend.callsTo("stop_capture")).toHaveLength(calls + 1));
+    await act(async () => pending[0].fail("Capture cancelled by user"));
+    await screen.findByText("Capture stopped");
+    await new Promise((r) => setTimeout(r, 250));
+    expect(fakeBackend.callsTo("stop_capture")).toHaveLength(calls + 1);
+  });
+
+  async function startRepeatRun(pending: PendingCapture[]): Promise<void> {
+    await openHardwareTab();
+    fireEvent.click(screen.getByRole("button", { name: "Select capture mode" }));
+    fireEvent.click(await screen.findByText("Repeat (Auto-rearm)"));
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => pending[0].succeed(1_000));
+  }
+
+  it("keeps repeating, and Stop works in the pause between two captures", async () => {
+    const { pending } = installManualCapture();
+    render(<App />);
+    await startRepeatRun(pending);
+    await waitFor(() => expect(pending).toHaveLength(2));
+    await act(async () => pending[1].succeed(1_000));
+
+    startCapture(); // Space in the pause: must stop, not start
+    await screen.findByText("Capture stopped");
+    await new Promise((r) => setTimeout(r, 400));
+    expect(pending).toHaveLength(2);
+  });
+
+  it("closing the tab in the pause starts nothing more", async () => {
+    const { pending } = installManualCapture();
+    render(<App />);
+    await startRepeatRun(pending);
+    fireEvent.click(screen.getByRole("button", { name: /^Close / }));
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Stop & Close" }));
+    await waitFor(() => expect(screen.queryAllByRole("tab")).toHaveLength(0));
+    await new Promise((r) => setTimeout(r, 400));
+    expect(pending).toHaveLength(1);
+    expect(fakeBackend.callsTo("close_session")).toHaveLength(1);
+  });
+});
+
+describe("a re-capture", () => {
+  it("gives the new capture the channel names shown on the tab", async () => {
+    const { pending } = installManualCapture();
+    render(<App />);
+    await openHardwareTab();
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    const channels = fakeChannels(pending[0].request.enabled_channels.length, 40);
+    // The first capture reports a named channel; the tab keeps showing "D0".
+    channels[0].name = "from-driver";
+    await act(async () => pending[0].succeed(1_000, { channels }));
+    await waitFor(() =>
+      expect(fakeBackend.callsTo("rename_channel").map((c) => c.args)).toEqual([
+        { sessionId: pending[0].request.session_id, channel: 0, name: "D0" },
+      ])
+    );
+  });
+});
+
+describe("trigger wait", () => {
+  it("has no limit unless one is chosen", async () => {
+    const { pending } = installManualCapture();
+    render(<App />);
+    await openHardwareTab();
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    expect(pending[0].request.trigger_timeout_ms).toBe(0);
+  });
+});
+
+describe("channel statistics", () => {
+  it("come from the backend and are reloaded for a new capture", async () => {
+    const { pending } = installManualCapture();
+    let edges = 41;
+    fakeBackend.on("channel_stats", (args) => ({
+      channel: args.channel,
+      name: "x",
+      edge_count: edges,
+      duty_cycle: 0.25,
+      min_pulse_us: null,
+      max_pulse_us: null,
+      estimated_freq_hz: null,
+    }));
+    render(<App />);
+    await openHardwareTab();
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => pending[0].succeed(1_000));
+    fireEvent.click(screen.getByRole("button", { name: "Timing and Markers" }));
+    expect((await screen.findAllByText("41e · 25%")).length).toBeGreaterThan(0);
+
+    edges = 97;
+    startCapture();
+    await waitFor(() => expect(pending).toHaveLength(2));
+    await act(async () => pending[1].succeed(1_000));
+    expect((await screen.findAllByText("97e · 25%")).length).toBeGreaterThan(0);
+    expect(screen.queryByText("41e · 25%")).toBeNull();
   });
 });
