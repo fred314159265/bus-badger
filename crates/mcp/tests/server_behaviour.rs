@@ -1566,3 +1566,112 @@ async fn glitch_counts_cover_quiet_channels_behind_a_noisy_one() {
     assert_eq!(quiet["total_matches"], 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Save a small capture with `session` as its sidecar.
+fn sr_with_session(path: &std::path::Path, session: &Value) {
+    let mut store = CaptureStore::with_default_channels(1_000_000, 1).unwrap();
+    store.fill_range(0, 0, 1000, false).unwrap();
+    bus_badger_core::save_sr_with_session(&store, path, Some(&session.to_string())).unwrap();
+}
+
+fn saved_session(path: &std::path::Path) -> Value {
+    let (_, session) = bus_badger_core::load_sr_with_session(path).unwrap();
+    serde_json::from_str(&session.expect("sidecar")).unwrap()
+}
+
+async fn session_action(engine: &mut SessionEngine, args: Value) -> Value {
+    call_ok(engine, "manage_session", args).await
+}
+
+#[tokio::test]
+async fn deleting_the_last_marker_survives_saving_and_reloading() {
+    let dir = scratch_dir("marker_delete");
+    let (before, after) = (dir.join("before.sr"), dir.join("after.sr"));
+    let session = json!({
+        "version": 3,
+        "cursors": { "a": 5 },
+        "markers": [{ "id": "M1", "label": "only", "sample": 10, "channel": 0 }],
+        "analyzers": [{ "id": "uart" }]
+    });
+    sr_with_session(&before, &session);
+
+    let mut engine = SessionEngine::with_defaults();
+    call_ok(&mut engine, "load_capture", json!({ "path": before })).await;
+    session_action(&mut engine, json!({ "action": "remove_marker", "id": "M1" })).await;
+    call_ok(&mut engine, "save_capture", json!({ "path": after, "format": "sr" })).await;
+
+    let reloaded = call_ok(&mut engine, "load_capture", json!({ "path": after })).await;
+    assert!(reloaded.get("markers").is_none(), "{}", reloaded["markers"]);
+    let mut expected = session;
+    expected["markers"] = json!([]);
+    assert_eq!(saved_session(&after), expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn marker_ids_stay_unique_even_if_the_file_has_duplicate_or_missing_ones() {
+    let dir = scratch_dir("marker_ids");
+    let (before, after) = (dir.join("before.sr"), dir.join("after.sr"));
+    let unreadable = json!({ "id": "odd", "sample": "soon" });
+    sr_with_session(
+        &before,
+        &json!({
+            "markers": [
+                { "id": "M2", "label": "first", "sample": 10, "channel": 0 },
+                { "id": "M2", "label": "second", "sample": 20 },
+                { "label": "no id", "sample": 30 },
+                unreadable,
+            ]
+        }),
+    );
+
+    let mut engine = SessionEngine::with_defaults();
+    let loaded = call_ok(&mut engine, "load_capture", json!({ "path": before })).await;
+    let ids = |markers: &Value| -> Vec<String> {
+        let ids = markers.as_array().unwrap().iter();
+        ids.map(|m| m["id"].as_str().unwrap().to_string()).collect()
+    };
+    let loaded_ids = ids(&loaded["markers"]);
+    assert_eq!(loaded_ids[0], "M2");
+    let unique: std::collections::BTreeSet<_> = loaded_ids.iter().collect();
+    assert_eq!(unique.len(), 3, "{loaded_ids:?}");
+
+    // New markers get ids of their own, and removing one removes only that one.
+    let mut all = loaded_ids.clone();
+    for sample in [40, 50] {
+        let added = session_action(
+            &mut engine,
+            json!({ "action": "add_marker", "sample": sample, "label": "new" }),
+        )
+        .await;
+        all.push(added["marker"]["id"].as_str().unwrap().to_string());
+    }
+    assert_eq!(all.iter().collect::<std::collections::BTreeSet<_>>().len(), 5, "{all:?}");
+    session_action(&mut engine, json!({ "action": "remove_marker", "id": all[1] })).await;
+    all.remove(1);
+
+    call_ok(&mut engine, "save_capture", json!({ "path": after, "format": "sr" })).await;
+    let reloaded = call_ok(&mut engine, "load_capture", json!({ "path": after })).await;
+    assert_eq!(ids(&reloaded["markers"]), all);
+    let saved = saved_session(&after);
+    // What this server does not understand is still in the file.
+    assert_eq!(saved["markers"][0]["channel"], 0);
+    assert_eq!(saved["markers"].as_array().unwrap().last(), Some(&unreadable));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn an_added_marker_does_not_collide_with_a_loaded_one() {
+    // One marker, `M2` (M1 was deleted before saving): the next id used to be `M2` as well.
+    let dir = scratch_dir("marker_collision");
+    let path = dir.join("m2.sr");
+    sr_with_session(&path, &json!({ "markers": [{ "id": "M2", "label": "a", "sample": 1 }] }));
+    let mut engine = SessionEngine::with_defaults();
+    call_ok(&mut engine, "load_capture", json!({ "path": path })).await;
+    let add = json!({ "action": "add_marker", "sample": 9, "label": "b" });
+    let added = session_action(&mut engine, add).await;
+    assert_eq!(added["marker"]["id"], "M3");
+    session_action(&mut engine, json!({ "action": "remove_marker", "id": "M2" })).await;
+    assert_eq!(engine.list_markers().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
