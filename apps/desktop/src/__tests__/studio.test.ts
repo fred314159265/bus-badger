@@ -28,7 +28,7 @@ import {
   runSyntheticScriptDecoder,
 } from "../backend/browserFallback";
 import { serializeSessionJson } from "../components/ExportModal";
-import { formatFrameByRadix } from "../components/WaveformViewport";
+import { formatFrameByRadix } from "../components/waveform/frameLabels";
 import {
   buildLlmDecoderPrompt,
   RAW_GLITCH_DECODER_SOURCE,

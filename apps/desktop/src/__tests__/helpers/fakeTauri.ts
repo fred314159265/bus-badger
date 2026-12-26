@@ -85,6 +85,9 @@ function defaultHandlers(): Map<string, CommandHandler> {
     events_dropped_rate_limit: 0,
   }));
   h.set("list_pending_crash_reports", () => []);
+  h.set("list_recoverable_captures", () => []);
+  h.set("back_up_capture", () => null);
+  h.set("delete_capture_backup", () => null);
   h.set("get_desktop_log_path", () => null);
   h.set("get_fx2_firmware_status", () => ({
     install_dir: null,

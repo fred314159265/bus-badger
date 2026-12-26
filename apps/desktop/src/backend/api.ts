@@ -307,32 +307,30 @@ export async function runBackendCapture(params: {
   };
 }
 
-export async function loadSrFile(
-  sessionId: string,
-  path: string
-): Promise<CaptureSummaryResult & { sessionJson?: string | null }> {
-  if (!isTauriRuntime()) {
-    throw new Error("Local path .sr loading requires the desktop Tauri runtime");
-  }
-  const info = await invoke<{
-    session_id: string;
-    sample_rate: number;
-    sample_count: number;
-    trigger_sample: number | null;
-    memory_bytes: number;
-    disk_bytes?: number;
-    compression_ratio?: number;
-    warnings?: string[];
-    session_json: string | null;
-    channels: {
-      index: number;
-      name: string;
-      initial_level: 0 | 1;
-      final_level: 0 | 1;
-      edge_count: number;
-      stuck_level: 0 | 1 | null;
-    }[];
-  }>("load_sr_file", { sessionId, path });
+/** What the backend answers when it has loaded a capture from a file. */
+interface LoadedCaptureInfo {
+  session_id: string;
+  sample_rate: number;
+  sample_count: number;
+  trigger_sample: number | null;
+  memory_bytes: number;
+  disk_bytes?: number;
+  compression_ratio?: number;
+  warnings?: string[];
+  session_json: string | null;
+  channels: {
+    index: number;
+    name: string;
+    initial_level: 0 | 1;
+    final_level: 0 | 1;
+    edge_count: number;
+    stuck_level: 0 | 1 | null;
+  }[];
+}
+
+export type LoadedCapture = CaptureSummaryResult & { sessionJson?: string | null };
+
+function toLoadedCapture(info: LoadedCaptureInfo): LoadedCapture {
   return {
     sessionId: info.session_id,
     sampleRate: info.sample_rate,
@@ -352,6 +350,18 @@ export async function loadSrFile(
       stuckLevel: c.stuck_level,
     })),
   };
+}
+
+export async function loadSrFile(
+  sessionId: string,
+  path: string
+): Promise<LoadedCapture> {
+  if (!isTauriRuntime()) {
+    throw new Error("Local path .sr loading requires the desktop Tauri runtime");
+  }
+  return toLoadedCapture(
+    await invoke<LoadedCaptureInfo>("load_sr_file", { sessionId, path })
+  );
 }
 
 export interface SrLoadProgressEvent {
@@ -398,46 +408,11 @@ export async function loadSrBytes(
   sessionId: string,
   bytes: Uint8Array,
   onProgress?: (event: SrLoadProgressEvent) => void
-): Promise<CaptureSummaryResult & { sessionJson?: string | null }> {
+): Promise<LoadedCapture> {
   if (isTauriRuntime()) {
-    const info = await invoke<{
-      session_id: string;
-      sample_rate: number;
-      sample_count: number;
-      trigger_sample: number | null;
-      memory_bytes: number;
-      disk_bytes?: number;
-      compression_ratio?: number;
-      warnings?: string[];
-      session_json: string | null;
-      channels: {
-        index: number;
-        name: string;
-        initial_level: 0 | 1;
-        final_level: 0 | 1;
-        edge_count: number;
-        stuck_level: 0 | 1 | null;
-      }[];
-    }>("load_sr_bytes", { sessionId, bytes: Array.from(bytes) });
-    return {
-      sessionId: info.session_id,
-      sampleRate: info.sample_rate,
-      sampleCount: info.sample_count,
-      triggerSample: info.trigger_sample ?? null,
-      memoryBytes: info.memory_bytes,
-      diskBytes: info.disk_bytes ?? 0,
-      compressionRatio: info.compression_ratio ?? 1.0,
-      warnings: info.warnings ?? [],
-      sessionJson: info.session_json,
-      channels: info.channels.map((c) => ({
-        index: c.index,
-        name: c.name,
-        initialLevel: c.initial_level,
-        finalLevel: c.final_level,
-        edgeCount: c.edge_count,
-        stuckLevel: c.stuck_level,
-      })),
-    };
+    return toLoadedCapture(
+    await invoke<LoadedCaptureInfo>("load_sr_bytes", { sessionId, bytes: Array.from(bytes) })
+  );
   }
 
   const { capture, sessionJson } = await loadSyntheticSrBytes(sessionId, bytes, (p) => {
@@ -541,6 +516,63 @@ export async function saveSrFile(
     sessionJson: sessionJson ?? null,
     otherSavedPaths,
   });
+}
+
+/** An unsaved capture of an earlier run that can be restored. */
+export interface RecoverableCapture {
+  id: string;
+  title: string;
+  savedAtMs: number;
+  sampleRate: number;
+  sampleCount: number;
+}
+
+/**
+ * Keep the unsaved capture of a tab, in case the app does not get to save it. The backend
+ * only writes the samples when they changed since the last call.
+ */
+export async function backUpCapture(
+  sessionId: string,
+  title: string,
+  sessionJson: string
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("back_up_capture", { sessionId, title, sessionJson });
+}
+
+/** The capture was saved, or its tab closed on purpose. */
+export async function deleteCaptureBackup(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("delete_capture_backup", { sessionId });
+}
+
+/** Call before any tab is open: backups of this process that nobody shows are listed too. */
+export async function listRecoverableCaptures(): Promise<RecoverableCapture[]> {
+  if (!isTauriRuntime()) return [];
+  const found = await invoke<
+    {
+      id: string;
+      title: string;
+      saved_at_ms: number;
+      sample_rate: number;
+      sample_count: number;
+    }[]
+  >("list_recoverable_captures");
+  return found.map((c) => ({
+    id: c.id,
+    title: c.title,
+    savedAtMs: c.saved_at_ms,
+    sampleRate: c.sample_rate,
+    sampleCount: c.sample_count,
+  }));
+}
+
+export async function restoreCapture(id: string, sessionId: string): Promise<LoadedCapture> {
+  return toLoadedCapture(await invoke<LoadedCaptureInfo>("restore_capture", { id, sessionId }));
+}
+
+export async function discardRecoverableCapture(id: string): Promise<void> {
+  await invoke("discard_recoverable_capture", { id });
 }
 
 export async function exportCaptureFile(
@@ -1257,7 +1289,7 @@ export async function stopCapture(sessionId: string, captureId: string): Promise
 }
 
 /** Tell the backend whether closing the app would lose something. */
-export async function setUnsavedWork(unsaved: boolean): Promise<void> {
+export async function setUnsavedWork(unsaved: boolean | null): Promise<void> {
   if (isTauriRuntime()) await invoke("set_unsaved_work", { unsaved });
 }
 
@@ -1266,8 +1298,8 @@ export async function acknowledgeQuitRequest(): Promise<void> {
   if (isTauriRuntime()) await invoke("acknowledge_quit_request");
 }
 
-export async function confirmQuit(): Promise<void> {
-  if (isTauriRuntime()) await invoke("confirm_quit");
+export async function confirmQuit(openTabs: string[] | null): Promise<void> {
+  if (isTauriRuntime()) await invoke("confirm_quit", { openTabs });
 }
 
 /** The user tried to close the app while the backend knew about unsaved work. */

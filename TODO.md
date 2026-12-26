@@ -57,4 +57,6 @@
 - [x] Vitest automated frontend unit tests in `apps/desktop` (wired into CI)
 - [x] Live MCP-to-Desktop activity stream bridge (NDJSON tailer + Tauri `mcp-activity` event)
 - [x] Release packaging workflow (`.msi` / `.dmg` / `.AppImage` + signed artifacts) (code signing & notarization still pending)
+- [x] Automatic backup of unsaved captures, offered for restore on the next launch
+- [ ] Back up captures that are still running (Repeat and Continuous runs are backed up when they end)
 - [x] Keyboard-first command palette (`Ctrl+K` / `Cmd+K`) for jumping to markers, frames, glitches, and actions

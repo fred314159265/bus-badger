@@ -34,7 +34,7 @@ import {
 import { saveGeneratedFile } from "../backend/api";
 import { framesToCsv, framesToJson, safeJsonStringify } from "../utils/frameExport";
 import { compileFrameFilter } from "../utils/frameFilter";
-import { formatFrameByRadix } from "./WaveformViewport";
+import { formatFrameByRadix } from "./waveform/frameLabels";
 
 export { safeJsonStringify };
 
