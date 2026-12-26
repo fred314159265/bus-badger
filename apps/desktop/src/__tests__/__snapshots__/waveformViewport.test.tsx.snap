@@ -1,0 +1,766 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`waveform drawing > draws the browser demo without a backend > pulse 1`] = `"SCLHIGHW: 17.0 µs · T: 26.0 µs · f: 38.46 kHz · Duty: 65%"`;
+
+exports[`waveform drawing > draws the browser demo without a backend > waveform 1`] = `
+"549 calls, checksum 2bc89cff
+fillText("0x48 W ACK",76.8,113.75)
+22 calls, checksum 59ad5ebd
+fillText("0x41 ACK",177.6,113.75)
+22 calls, checksum e074bd8b
+fillText("0x0D NACK",283.2,113.75)
+22 calls, checksum 94419f57
+fillText("c",350.4,113.75)
+16 calls, checksum 7bd8acb1
+fillText("S",17.8,113.75)
+33 calls, checksum 8fdcbd9e
+fillText("TMP102: 25.0 °C and rising",180,138.75)
+42 calls, checksum 787a417e
+fillText("GLITCH 1.0 µs",61,161.5)
+15 calls, checksum e931e099
+fillText("GLITCH 3.0 µs",349,161.5)
+46 calls, checksum bc85beb4"
+`;
+
+exports[`waveform drawing > draws the same picture: collapsed group > overlays 1`] = `
+[
+  "ruler-gutter-head [width: 216px;] ChannelsT = +1.20 ms",
+  "cursor-span-pill [left: 216px;] A↔BΔt: 300.0 µs(3.33 kHz)Zoom+M",
+  "bus-group-row [height: 22px;] Sensor bus2ch",
+  "channel-row-gutter [height: 38px;] D2IRQL",
+  "gutter-resizer [] ",
+  "activity-jump-btn pinned [top: 41px; left: 6px; --jump-accent: #fbbf24;] ◀-800.0 µs",
+  "activity-jump-btn pinned [top: 41px; right: 6px; --jump-accent: #fbbf24;] +7.00 ms▶",
+]
+`;
+
+exports[`waveform drawing > draws the same picture: collapsed group > ruler 1`] = `
+"35 calls, checksum 6e44d94a
+fillText("0 µs",100.5,34)
+12 calls, checksum 298283a4
+fillText("+500.0 µs",340.5,34)
+16 calls, checksum 8c9ad4da
+fillText("T",96,13.5)
+17 calls, checksum e59b592c
+fillText("M1",192,13)
+17 calls, checksum b8720da7
+fillText("Reset",432,13)
+17 calls, checksum ac031ca2
+fillText("A",144,13.5)
+17 calls, checksum d0c148fc
+fillText("B",288,13.5)
+1 calls, checksum 1df713ed"
+`;
+
+exports[`waveform drawing > draws the same picture: collapsed group > waveform 1`] = `
+"3054 calls, checksum c4a8652
+fillText("GLITCH 1.0 µs",61,35.5)
+15 calls, checksum 62b6ca95
+fillText("GLITCH 3.0 µs",349,35.5)
+39 calls, checksum 397506be"
+`;
+
+exports[`waveform drawing > draws the same picture: cursors close together > overlays 1`] = `
+[
+  "ruler-gutter-head [width: 216px;] ChannelsT = +1.20 ms",
+  "cursor-span-pill [left: 146.4px;] A↔BΔt: 10.0 µs(100.00 kHz)Zoom+M",
+  "bus-group-row [height: 22px;] Sensor bus2ch",
+  "channel-row-gutter [height: 38px;] D0SCLL",
+  "channel-row-gutter [height: 38px;] D1SDAL",
+  "decoder-row-gutter [height: 25px;] I2C0HEX",
+  "decoder-row-gutter hla [height: 25px;] temp",
+  "channel-row-gutter [height: 38px;] D2IRQL",
+  "gutter-resizer [] ",
+  "activity-jump-btn [top: 41px; right: 342px; --jump-accent: #38bdf8;] ◀-1.10 ms",
+  "activity-jump-btn [top: 41px; left: 438px; --jump-accent: #38bdf8;] +7.10 ms▶",
+  "activity-jump-btn pinned [top: 79px; left: 6px; --jump-accent: #f472b6;] ◀-800.0 µs",
+  "activity-jump-btn pinned [top: 79px; right: 6px; --jump-accent: #f472b6;] +7.00 ms▶",
+  "activity-jump-btn pinned [top: 167px; left: 6px; --jump-accent: #fbbf24;] ◀-800.0 µs",
+  "activity-jump-btn pinned [top: 167px; right: 6px; --jump-accent: #fbbf24;] +7.00 ms▶",
+]
+`;
+
+exports[`waveform drawing > draws the same picture: cursors close together > ruler 1`] = `
+"35 calls, checksum 6e44d94a
+fillText("0 µs",100.5,34)
+12 calls, checksum 298283a4
+fillText("+500.0 µs",340.5,34)
+16 calls, checksum 8c9ad4da
+fillText("T",96,13.5)
+17 calls, checksum e59b592c
+fillText("M1",192,13)
+17 calls, checksum b8720da7
+fillText("Reset",432,13)
+17 calls, checksum 4273e137
+fillText("A",130,13.5)
+17 calls, checksum 4a37b03a
+fillText("B",162.8,13.5)
+1 calls, checksum 1df713ed"
+`;
+
+exports[`waveform drawing > draws the same picture: cursors close together > waveform 1`] = `
+"6088 calls, checksum a5644e66
+fillText("0x48 W ACK",76.8,113.75)
+22 calls, checksum 59ad5ebd
+fillText("0x41 ACK",177.6,113.75)
+22 calls, checksum e074bd8b
+fillText("0x0D NACK",283.2,113.75)
+22 calls, checksum 94419f57
+fillText("c",350.4,113.75)
+16 calls, checksum 7bd8acb1
+fillText("S",17.8,113.75)
+33 calls, checksum 8fdcbd9e
+fillText("TMP102: 25.0 °C and rising",180,138.75)
+3033 calls, checksum 98b1dab0
+fillText("GLITCH 1.0 µs",61,161.5)
+15 calls, checksum e931e099
+fillText("GLITCH 3.0 µs",349,161.5)
+39 calls, checksum 1b84b042"
+`;
+
+exports[`waveform drawing > draws the same picture: dark theme > overlays 1`] = `
+[
+  "ruler-gutter-head [width: 216px;] ChannelsT = +1.20 ms",
+  "cursor-span-pill [left: 216px;] A↔BΔt: 300.0 µs(3.33 kHz)Zoom+M",
+  "bus-group-row [height: 22px;] Sensor bus2ch",
+  "channel-row-gutter [height: 38px;] D0SCLL",
+  "channel-row-gutter [height: 38px;] D1SDAL",
+  "decoder-row-gutter [height: 25px;] I2C0HEX",
+  "decoder-row-gutter hla [height: 25px;] temp",
+  "channel-row-gutter [height: 38px;] D2IRQL",
+  "gutter-resizer [] ",
+  "activity-jump-btn [top: 41px; right: 342px; --jump-accent: #38bdf8;] ◀-1.10 ms",
+  "activity-jump-btn [top: 41px; left: 438px; --jump-accent: #38bdf8;] +7.10 ms▶",
+  "activity-jump-btn pinned [top: 79px; left: 6px; --jump-accent: #f472b6;] ◀-800.0 µs",
+  "activity-jump-btn pinned [top: 79px; right: 6px; --jump-accent: #f472b6;] +7.00 ms▶",
+  "activity-jump-btn pinned [top: 167px; left: 6px; --jump-accent: #fbbf24;] ◀-800.0 µs",
+  "activity-jump-btn pinned [top: 167px; right: 6px; --jump-accent: #fbbf24;] +7.00 ms▶",
+]
+`;
+
+exports[`waveform drawing > draws the same picture: dark theme > ruler 1`] = `
+"35 calls, checksum 6e44d94a
+fillText("0 µs",100.5,34)
+12 calls, checksum 298283a4
+fillText("+500.0 µs",340.5,34)
+16 calls, checksum 8c9ad4da
+fillText("T",96,13.5)
+17 calls, checksum e59b592c
+fillText("M1",192,13)
+17 calls, checksum b8720da7
+fillText("Reset",432,13)
+17 calls, checksum ac031ca2
+fillText("A",144,13.5)
+17 calls, checksum d0c148fc
+fillText("B",288,13.5)
+1 calls, checksum 1df713ed"
+`;
+
+exports[`waveform drawing > draws the same picture: dark theme > waveform 1`] = `
+"6088 calls, checksum 568aba3b
+fillText("0x48 W ACK",76.8,113.75)
+22 calls, checksum 59ad5ebd
+fillText("0x41 ACK",177.6,113.75)
+22 calls, checksum e074bd8b
+fillText("0x0D NACK",283.2,113.75)
+22 calls, checksum 94419f57
+fillText("c",350.4,113.75)
+16 calls, checksum 7bd8acb1
+fillText("S",17.8,113.75)
+33 calls, checksum 8fdcbd9e
+fillText("TMP102: 25.0 °C and rising",180,138.75)
+3033 calls, checksum 98b1dab0
+fillText("GLITCH 1.0 µs",61,161.5)
+15 calls, checksum e931e099
+fillText("GLITCH 3.0 µs",349,161.5)
+46 calls, checksum bc85beb4"
+`;
+
+exports[`waveform drawing > draws the same picture: everything filtered out > overlays 1`] = `
+[
+  "ruler-gutter-head [width: 216px;] ChannelsT = +1.20 ms",
+  "cursor-span-pill [left: 216px;] A↔BΔt: 300.0 µs(3.33 kHz)Zoom+M",
+  "gutter-resizer [] ",
+]
+`;
+
+exports[`waveform drawing > draws the same picture: everything filtered out > ruler 1`] = `
+"35 calls, checksum 6e44d94a
+fillText("0 µs",100.5,34)
+12 calls, checksum 298283a4
+fillText("+500.0 µs",340.5,34)
+16 calls, checksum 8c9ad4da
+fillText("T",96,13.5)
+17 calls, checksum e59b592c
+fillText("M1",192,13)
+17 calls, checksum b8720da7
+fillText("Reset",432,13)
+17 calls, checksum ac031ca2
+fillText("A",144,13.5)
+17 calls, checksum d0c148fc
+fillText("B",288,13.5)
+1 calls, checksum 1df713ed"
+`;
+
+exports[`waveform drawing > draws the same picture: everything filtered out > waveform 1`] = `
+"57 calls, checksum 5fc7bc55
+fillText("No visible channels match the current filter.",240,80)
+1 calls, checksum 1df713ed"
+`;
+
+exports[`waveform drawing > draws the same picture: filtered by name > overlays 1`] = `
+[
+  "ruler-gutter-head [width: 216px;] ChannelsT = +1.20 ms",
+  "cursor-span-pill [left: 216px;] A↔BΔt: 300.0 µs(3.33 kHz)Zoom+M",
+  "bus-group-row [height: 22px;] Sensor bus1/2ch",
+  "channel-row-gutter [height: 38px;] D1SDAL",
+  "gutter-resizer [] ",
+  "activity-jump-btn pinned [top: 41px; left: 6px; --jump-accent: #f472b6;] ◀-800.0 µs",
+  "activity-jump-btn pinned [top: 41px; right: 6px; --jump-accent: #f472b6;] +7.00 ms▶",
+]
+`;
+
+exports[`waveform drawing > draws the same picture: filtered by name > ruler 1`] = `
+"35 calls, checksum 6e44d94a
+fillText("0 µs",100.5,34)
+12 calls, checksum 298283a4
+fillText("+500.0 µs",340.5,34)
+16 calls, checksum 8c9ad4da
+fillText("T",96,13.5)
+17 calls, checksum e59b592c
+fillText("M1",192,13)
+17 calls, checksum b8720da7
+fillText("Reset",432,13)
+17 calls, checksum ac031ca2
+fillText("A",144,13.5)
+17 calls, checksum d0c148fc
+fillText("B",288,13.5)
+1 calls, checksum 1df713ed"
+`;
+
+exports[`waveform drawing > draws the same picture: filtered by name > waveform 1`] = `"3081 calls, checksum 6af79b99"`;
+
+exports[`waveform drawing > draws the same picture: light theme, compact rows > overlays 1`] = `
+[
+  "ruler-gutter-head [width: 216px;] ChannelsT = +1.20 ms",
+  "cursor-span-pill [left: 216px;] A↔BΔt: 300.0 µs(3.33 kHz)Zoom+M",
+  "bus-group-row [height: 22px;] Sensor bus2ch",
+  "channel-row-gutter [height: 26px;] D0SCLL",
+  "channel-row-gutter [height: 26px;] D1SDAL",
+  "decoder-row-gutter [height: 21px;] I2C0HEX",
+  "decoder-row-gutter hla [height: 21px;] temp",
+  "channel-row-gutter [height: 26px;] D2IRQL",
+  "gutter-resizer [] ",
+  "activity-jump-btn [top: 35px; right: 342px; --jump-accent: #0369a1;] ◀-1.10 ms",
+  "activity-jump-btn [top: 35px; left: 438px; --jump-accent: #0369a1;] +7.10 ms▶",
+  "activity-jump-btn pinned [top: 61px; left: 6px; --jump-accent: #be185d;] ◀-800.0 µs",
+  "activity-jump-btn pinned [top: 61px; right: 6px; --jump-accent: #be185d;] +7.00 ms▶",
+  "activity-jump-btn pinned [top: 129px; left: 6px; --jump-accent: #92400e;] ◀-800.0 µs",
+  "activity-jump-btn pinned [top: 129px; right: 6px; --jump-accent: #92400e;] +7.00 ms▶",
+]
+`;
+
+exports[`waveform drawing > draws the same picture: light theme, compact rows > ruler 1`] = `
+"35 calls, checksum 6e44d94a
+fillText("0 µs",100.5,34)
+12 calls, checksum 298283a4
+fillText("+500.0 µs",340.5,34)
+16 calls, checksum 8c9ad4da
+fillText("T",96,13.5)
+17 calls, checksum a234adb0
+fillText("M1",192,13)
+17 calls, checksum fcb7e013
+fillText("Reset",432,13)
+17 calls, checksum ac031ca2
+fillText("A",144,13.5)
+17 calls, checksum d0c148fc
+fillText("B",288,13.5)
+1 calls, checksum 1df713ed"
+`;
+
+exports[`waveform drawing > draws the same picture: light theme, compact rows > waveform 1`] = `
+"6088 calls, checksum 6b1808cf
+fillText("0x48 W ACK",76.8,87.75)
+22 calls, checksum 8002684
+fillText("0x41 ACK",177.6,87.75)
+22 calls, checksum 6b579518
+fillText("0x0D NACK",283.2,87.75)
+22 calls, checksum 270fa1da
+fillText("c",350.4,87.75)
+16 calls, checksum 3fa89b8e
+fillText("S",17.8,87.75)
+33 calls, checksum 3a69049f
+fillText("TMP102: 25.0 °C and rising",180,108.75)
+3033 calls, checksum 61d8d0d3
+fillText("GLITCH 1.0 µs",61,129.5)
+15 calls, checksum 9fd65655
+fillText("GLITCH 3.0 µs",349,129.5)
+46 calls, checksum 32c49fa6"
+`;
+
+exports[`waveform drawing > draws the same picture: no capture yet > overlays 1`] = `
+[
+  "ruler-gutter-head [width: 216px;] ChannelsT = +1.20 ms",
+  "cursor-span-pill [left: 216px;] A↔BΔt: 300.0 µs(3.33 kHz)Zoom+M",
+  "bus-group-row [height: 22px;] Sensor bus2ch",
+  "channel-row-gutter [height: 38px;] D0SCLL",
+  "channel-row-gutter [height: 38px;] D1SDAL",
+  "decoder-row-gutter [height: 25px;] I2C0HEX",
+  "decoder-row-gutter hla [height: 25px;] temp",
+  "channel-row-gutter [height: 38px;] D2IRQL",
+  "gutter-resizer [] ",
+]
+`;
+
+exports[`waveform drawing > draws the same picture: no capture yet > ruler 1`] = `
+"35 calls, checksum 6e44d94a
+fillText("0 µs",100.5,34)
+12 calls, checksum 298283a4
+fillText("+500.0 µs",340.5,34)
+16 calls, checksum 8c9ad4da
+fillText("T",96,13.5)
+17 calls, checksum e59b592c
+fillText("M1",192,13)
+17 calls, checksum b8720da7
+fillText("Reset",432,13)
+17 calls, checksum ac031ca2
+fillText("A",144,13.5)
+17 calls, checksum d0c148fc
+fillText("B",288,13.5)
+1 calls, checksum 1df713ed"
+`;
+
+exports[`waveform drawing > draws the same picture: no capture yet > waveform 1`] = `
+"63 calls, checksum 7a4e9833
+fillText("0x48 W ACK",76.8,113.75)
+22 calls, checksum 59ad5ebd
+fillText("0x41 ACK",177.6,113.75)
+22 calls, checksum e074bd8b
+fillText("0x0D NACK",283.2,113.75)
+22 calls, checksum 94419f57
+fillText("c",350.4,113.75)
+16 calls, checksum 7bd8acb1
+fillText("S",17.8,113.75)
+33 calls, checksum 8fdcbd9e
+fillText("TMP102: 25.0 °C and rising",180,138.75)
+19 calls, checksum ee3eb984
+fillText("GLITCH 1.0 µs",61,161.5)
+15 calls, checksum e931e099
+fillText("GLITCH 3.0 µs",349,161.5)
+46 calls, checksum bc85beb4"
+`;
+
+exports[`waveform drawing > draws the same picture: nothing but the signal > overlays 1`] = `
+[
+  "ruler-gutter-head [width: 216px;] Channelst = 0 s",
+  "channel-row-gutter [height: 38px;] D0SCLL",
+  "channel-row-gutter [height: 38px;] D1SDAL",
+  "channel-row-gutter [height: 38px;] D2IRQL",
+  "gutter-resizer [] ",
+  "activity-jump-btn [top: 19px; right: 342px; --jump-accent: #38bdf8;] ◀-1.10 ms",
+  "activity-jump-btn [top: 19px; left: 438px; --jump-accent: #38bdf8;] +7.10 ms▶",
+  "activity-jump-btn pinned [top: 57px; left: 6px; --jump-accent: #f472b6;] ◀-800.0 µs",
+  "activity-jump-btn pinned [top: 57px; right: 6px; --jump-accent: #f472b6;] +7.00 ms▶",
+  "activity-jump-btn pinned [top: 95px; left: 6px; --jump-accent: #fbbf24;] ◀-800.0 µs",
+  "activity-jump-btn pinned [top: 95px; right: 6px; --jump-accent: #fbbf24;] +7.00 ms▶",
+]
+`;
+
+exports[`waveform drawing > draws the same picture: nothing but the signal > ruler 1`] = `
+"35 calls, checksum 62427440
+fillText("+1.00 ms",4.5,34)
+20 calls, checksum 3c02f5f8
+fillText("+1.50 ms",244.5,34)
+4 calls, checksum a00cc6e4
+fillText("+2.00 ms",484.5,34)"
+`;
+
+exports[`waveform drawing > draws the same picture: nothing but the signal > waveform 1`] = `"9070 calls, checksum b3d4927"`;
+
+exports[`waveform drawing > draws the same picture: selected frame and focused glitch > overlays 1`] = `
+[
+  "ruler-gutter-head [width: 216px;] ChannelsT = +1.20 ms",
+  "cursor-span-pill [left: 216px;] A↔BΔt: 300.0 µs(3.33 kHz)Zoom+M",
+  "bus-group-row [height: 22px;] Sensor bus2ch",
+  "channel-row-gutter [height: 38px;] D0SCLL",
+  "channel-row-gutter [height: 38px;] D1SDAL",
+  "decoder-row-gutter [height: 25px;] I2C0HEX",
+  "decoder-row-gutter hla [height: 25px;] temp",
+  "channel-row-gutter [height: 38px;] D2IRQL",
+  "gutter-resizer [] ",
+  "activity-jump-btn [top: 41px; right: 342px; --jump-accent: #38bdf8;] ◀-1.10 ms",
+  "activity-jump-btn [top: 41px; left: 438px; --jump-accent: #38bdf8;] +7.10 ms▶",
+  "activity-jump-btn pinned [top: 79px; left: 6px; --jump-accent: #f472b6;] ◀-800.0 µs",
+  "activity-jump-btn pinned [top: 79px; right: 6px; --jump-accent: #f472b6;] +7.00 ms▶",
+  "activity-jump-btn pinned [top: 167px; left: 6px; --jump-accent: #fbbf24;] ◀-800.0 µs",
+  "activity-jump-btn pinned [top: 167px; right: 6px; --jump-accent: #fbbf24;] +7.00 ms▶",
+]
+`;
+
+exports[`waveform drawing > draws the same picture: selected frame and focused glitch > ruler 1`] = `
+"35 calls, checksum 6e44d94a
+fillText("0 µs",100.5,34)
+12 calls, checksum 298283a4
+fillText("+500.0 µs",340.5,34)
+16 calls, checksum 8c9ad4da
+fillText("T",96,13.5)
+17 calls, checksum e59b592c
+fillText("M1",192,13)
+17 calls, checksum b8720da7
+fillText("Reset",432,13)
+17 calls, checksum ac031ca2
+fillText("A",144,13.5)
+17 calls, checksum d0c148fc
+fillText("B",288,13.5)
+1 calls, checksum 1df713ed"
+`;
+
+exports[`waveform drawing > draws the same picture: selected frame and focused glitch > waveform 1`] = `
+"6090 calls, checksum ce8969bc
+fillText("0x48 W ACK",76.8,113.75)
+22 calls, checksum 2f1d9f6
+fillText("0x41 ACK",177.6,113.75)
+22 calls, checksum e074bd8b
+fillText("0x0D NACK",283.2,113.75)
+22 calls, checksum 94419f57
+fillText("c",350.4,113.75)
+16 calls, checksum 7bd8acb1
+fillText("S",17.8,113.75)
+33 calls, checksum 8fdcbd9e
+fillText("TMP102: 25.0 °C and rising",180,138.75)
+3038 calls, checksum b4670c01
+fillText("GLITCH 3.0 µs",349,161.5)
+10 calls, checksum 56cdba7e
+fillText("GLITCH 2.0 µs",65.8,161.5)
+46 calls, checksum bc85beb4"
+`;
+
+exports[`waveform drawing > draws the same picture: selected point event > overlays 1`] = `
+[
+  "ruler-gutter-head [width: 216px;] ChannelsT = +1.20 ms",
+  "cursor-span-pill [left: 216px;] A↔BΔt: 300.0 µs(3.33 kHz)Zoom+M",
+  "bus-group-row [height: 22px;] Sensor bus2ch",
+  "channel-row-gutter [height: 38px;] D0SCLL",
+  "channel-row-gutter [height: 38px;] D1SDAL",
+  "decoder-row-gutter [height: 25px;] I2C0HEX",
+  "decoder-row-gutter hla [height: 25px;] temp",
+  "channel-row-gutter [height: 38px;] D2IRQL",
+  "gutter-resizer [] ",
+  "activity-jump-btn [top: 41px; right: 342px; --jump-accent: #38bdf8;] ◀-1.10 ms",
+  "activity-jump-btn [top: 41px; left: 438px; --jump-accent: #38bdf8;] +7.10 ms▶",
+  "activity-jump-btn pinned [top: 79px; left: 6px; --jump-accent: #f472b6;] ◀-800.0 µs",
+  "activity-jump-btn pinned [top: 79px; right: 6px; --jump-accent: #f472b6;] +7.00 ms▶",
+  "activity-jump-btn pinned [top: 167px; left: 6px; --jump-accent: #fbbf24;] ◀-800.0 µs",
+  "activity-jump-btn pinned [top: 167px; right: 6px; --jump-accent: #fbbf24;] +7.00 ms▶",
+]
+`;
+
+exports[`waveform drawing > draws the same picture: selected point event > ruler 1`] = `
+"35 calls, checksum 6e44d94a
+fillText("0 µs",100.5,34)
+12 calls, checksum 298283a4
+fillText("+500.0 µs",340.5,34)
+16 calls, checksum 8c9ad4da
+fillText("T",96,13.5)
+17 calls, checksum e59b592c
+fillText("M1",192,13)
+17 calls, checksum b8720da7
+fillText("Reset",432,13)
+17 calls, checksum ac031ca2
+fillText("A",144,13.5)
+17 calls, checksum d0c148fc
+fillText("B",288,13.5)
+1 calls, checksum 1df713ed"
+`;
+
+exports[`waveform drawing > draws the same picture: selected point event > waveform 1`] = `
+"6090 calls, checksum b7e97e36
+fillText("0x48 W ACK",76.8,113.75)
+22 calls, checksum 59ad5ebd
+fillText("0x41 ACK",177.6,113.75)
+22 calls, checksum e074bd8b
+fillText("0x0D NACK",283.2,113.75)
+22 calls, checksum 94419f57
+fillText("c",350.4,113.75)
+16 calls, checksum 7bd8acb1
+fillText("S",17.8,113.75)
+36 calls, checksum b73eb22c
+fillText("TMP102: 25.0 °C and rising",180,138.75)
+3033 calls, checksum 98b1dab0
+fillText("GLITCH 1.0 µs",61,161.5)
+15 calls, checksum e931e099
+fillText("GLITCH 3.0 µs",349,161.5)
+46 calls, checksum bc85beb4"
+`;
+
+exports[`waveform drawing > draws the same picture: zoomed in to samples > overlays 1`] = `
+[
+  "ruler-gutter-head [width: 216px;] ChannelsT = +1.20 ms",
+  "offscreen-chip [right: 48px; border-color: var(--cursor-a); color: var(--cursor-a);] A ▶",
+  "offscreen-chip [right: 6px; border-color: var(--cursor-b); color: var(--cursor-b);] B ▶",
+  "bus-group-row [height: 22px;] Sensor bus2ch",
+  "channel-row-gutter [height: 38px;] D0SCLL",
+  "channel-row-gutter [height: 38px;] D1SDAL",
+  "decoder-row-gutter [height: 25px;] I2C0HEX",
+  "decoder-row-gutter hla [height: 25px;] temp",
+  "channel-row-gutter [height: 38px;] D2IRQL",
+  "gutter-resizer [] ",
+  "activity-jump-btn [top: 41px; right: 6px; --jump-accent: #38bdf8;] ◀-1.10 ms",
+  "activity-jump-btn pinned [top: 79px; left: 6px; --jump-accent: #f472b6;] ◀-900.0 µs",
+  "activity-jump-btn pinned [top: 79px; right: 6px; --jump-accent: #f472b6;] +7.86 ms▶",
+  "activity-jump-btn pinned [top: 167px; left: 6px; --jump-accent: #fbbf24;] ◀-900.0 µs",
+  "activity-jump-btn pinned [top: 167px; right: 6px; --jump-accent: #fbbf24;] +7.86 ms▶",
+]
+`;
+
+exports[`waveform drawing > draws the same picture: zoomed in to samples > ruler 1`] = `
+"35 calls, checksum 6e93d83a
+fillText("-100.0 µs",4.5,34)
+20 calls, checksum 2db39620
+fillText("-90.0 µs",124.5,34)
+20 calls, checksum 3e0fc7d8
+fillText("-80.0 µs",244.5,34)
+20 calls, checksum 5d13fcd8
+fillText("-70.0 µs",364.5,34)
+4 calls, checksum a00cc6e4
+fillText("-60.0 µs",484.5,34)"
+`;
+
+exports[`waveform drawing > draws the same picture: zoomed in to samples > waveform 1`] = `
+"510 calls, checksum 426ef792
+fillText("0x48 W ACK",240,113.75)
+30 calls, checksum b198d21f
+fillText("TMP102: 25.0 °C and rising",240,138.75)
+240 calls, checksum 99b839e7
+fillText("GLITCH 1.0 µs",22,161.5)
+10 calls, checksum 6016df45
+fillText("GLITCH 2.0 µs",154,161.5)"
+`;
+
+exports[`waveform drawing > draws the same picture: zoomed in without sample dots > overlays 1`] = `
+[
+  "ruler-gutter-head [width: 216px;] ChannelsT = +1.20 ms",
+  "offscreen-chip [right: 48px; border-color: var(--cursor-a); color: var(--cursor-a);] A ▶",
+  "offscreen-chip [right: 6px; border-color: var(--cursor-b); color: var(--cursor-b);] B ▶",
+  "bus-group-row [height: 22px;] Sensor bus2ch",
+  "channel-row-gutter [height: 38px;] D0SCLL",
+  "channel-row-gutter [height: 38px;] D1SDAL",
+  "decoder-row-gutter [height: 25px;] I2C0HEX",
+  "decoder-row-gutter hla [height: 25px;] temp",
+  "channel-row-gutter [height: 38px;] D2IRQL",
+  "gutter-resizer [] ",
+  "activity-jump-btn [top: 41px; right: 6px; --jump-accent: #38bdf8;] ◀-1.10 ms",
+  "activity-jump-btn pinned [top: 79px; left: 6px; --jump-accent: #f472b6;] ◀-900.0 µs",
+  "activity-jump-btn pinned [top: 79px; right: 6px; --jump-accent: #f472b6;] +7.86 ms▶",
+  "activity-jump-btn pinned [top: 167px; left: 6px; --jump-accent: #fbbf24;] ◀-900.0 µs",
+  "activity-jump-btn pinned [top: 167px; right: 6px; --jump-accent: #fbbf24;] +7.86 ms▶",
+]
+`;
+
+exports[`waveform drawing > draws the same picture: zoomed in without sample dots > ruler 1`] = `
+"35 calls, checksum 6e93d83a
+fillText("-100.0 µs",4.5,34)
+20 calls, checksum 2db39620
+fillText("-90.0 µs",124.5,34)
+20 calls, checksum 3e0fc7d8
+fillText("-80.0 µs",244.5,34)
+20 calls, checksum 5d13fcd8
+fillText("-70.0 µs",364.5,34)
+4 calls, checksum a00cc6e4
+fillText("-60.0 µs",484.5,34)"
+`;
+
+exports[`waveform drawing > draws the same picture: zoomed in without sample dots > waveform 1`] = `
+"336 calls, checksum eee61b46
+fillText("0x48 W ACK",240,113.75)
+30 calls, checksum b198d21f
+fillText("TMP102: 25.0 °C and rising",240,138.75)
+153 calls, checksum 2695a00f
+fillText("GLITCH 1.0 µs",22,161.5)
+10 calls, checksum 6016df45
+fillText("GLITCH 2.0 µs",154,161.5)"
+`;
+
+exports[`waveform drawing > draws the same picture: zoomed out > overlays 1`] = `
+[
+  "ruler-gutter-head [width: 216px;] ChannelsT = +1.20 ms",
+  "cursor-span-pill [left: 125px;] A↔BΔt: 300.0 µs(3.33 kHz)Zoom+M",
+  "bus-group-row [height: 22px;] Sensor bus2ch",
+  "channel-row-gutter [height: 38px;] D0SCLL",
+  "channel-row-gutter [height: 38px;] D1SDAL",
+  "decoder-row-gutter [height: 25px;] I2C0HEX",
+  "decoder-row-gutter hla [height: 25px;] temp",
+  "channel-row-gutter [height: 38px;] D2IRQL",
+  "gutter-resizer [] ",
+  "activity-jump-btn [top: 41px; right: 423.6px; --jump-accent: #38bdf8;] ◀-1.10 ms",
+  "activity-jump-btn [top: 41px; left: 97.2px; --jump-accent: #38bdf8;] +7.10 ms▶",
+  "activity-jump-btn pinned [top: 79px; left: 6px; --jump-accent: #f472b6;] ◀-1.00 µs",
+  "activity-jump-btn pinned [top: 79px; right: 6px; --jump-accent: #f472b6;] +1.00 µs▶",
+  "activity-jump-btn pinned [top: 167px; left: 6px; --jump-accent: #fbbf24;] ◀-1.00 µs",
+  "activity-jump-btn pinned [top: 167px; right: 6px; --jump-accent: #fbbf24;] +1.00 µs▶",
+]
+`;
+
+exports[`waveform drawing > draws the same picture: zoomed out > ruler 1`] = `
+"35 calls, checksum 7d95bee8
+fillText("0 µs",62.5,34)
+16 calls, checksum 61630996
+fillText("+5.00 ms",302.5,34)
+16 calls, checksum 7975ae34
+fillText("T",57.6,13.5)
+17 calls, checksum 35f92c3
+fillText("M1",67.2,13)
+17 calls, checksum 6bab5fe2
+fillText("Reset",91.2,13)
+17 calls, checksum e2e813d2
+fillText("A",48.4,13.5)
+17 calls, checksum a11f9ef8
+fillText("B",90.8,13.5)
+1 calls, checksum 1df713ed"
+`;
+
+exports[`waveform drawing > draws the same picture: zoomed out > waveform 1`] = `
+"3025 calls, checksum bd818995
+fillText("TM…",66,138.75)
+1467 calls, checksum 95baad66
+fillText("GLITCH 1.0 µs",65.8,161.5)
+51 calls, checksum c2d8825e"
+`;
+
+exports[`waveform drawing > measures the high pulse under the pointer on the canvas 1`] = `
+"6085 calls, checksum 97d4bd53
+fillText("400.0 µs",264,83.5)
+30 calls, checksum b84defef
+fillText("0x48 W ACK",76.8,113.75)
+22 calls, checksum 59ad5ebd
+fillText("0x41 ACK",177.6,113.75)
+22 calls, checksum e074bd8b
+fillText("0x0D NACK",283.2,113.75)
+22 calls, checksum 94419f57
+fillText("c",350.4,113.75)
+16 calls, checksum 7bd8acb1
+fillText("S",17.8,113.75)
+33 calls, checksum 8fdcbd9e
+fillText("TMP102: 25.0 °C and rising",180,138.75)
+3033 calls, checksum 98b1dab0
+fillText("GLITCH 1.0 µs",61,161.5)
+15 calls, checksum e931e099
+fillText("GLITCH 3.0 µs",349,161.5)
+46 calls, checksum bc85beb4"
+`;
+
+exports[`waveform drawing > measures the low pulse under the pointer on the canvas 1`] = `
+"6085 calls, checksum dab81672
+fillText("400.0 µs",264.48,83.5)
+30 calls, checksum b84defef
+fillText("0x48 W ACK",76.8,113.75)
+22 calls, checksum 59ad5ebd
+fillText("0x41 ACK",177.6,113.75)
+22 calls, checksum e074bd8b
+fillText("0x0D NACK",283.2,113.75)
+22 calls, checksum 94419f57
+fillText("c",350.4,113.75)
+16 calls, checksum 7bd8acb1
+fillText("S",17.8,113.75)
+33 calls, checksum 8fdcbd9e
+fillText("TMP102: 25.0 °C and rising",180,138.75)
+3033 calls, checksum 98b1dab0
+fillText("GLITCH 1.0 µs",61,161.5)
+15 calls, checksum e931e099
+fillText("GLITCH 3.0 µs",349,161.5)
+46 calls, checksum bc85beb4"
+`;
+
+exports[`waveform pointer > jumps to activity outside the view 1`] = `
+[
+  [
+    "onViewportChange",
+    0,
+    1000,
+    true,
+  ],
+  [
+    "onViewportChange",
+    8900,
+    9900,
+    true,
+  ],
+  [
+    "onViewportChange",
+    0,
+    1000,
+    true,
+  ],
+  [
+    "onViewportChange",
+    8900,
+    9900,
+    true,
+  ],
+  [
+    "onViewportChange",
+    0,
+    1000,
+    true,
+  ],
+  [
+    "onViewportChange",
+    8900,
+    9900,
+    true,
+  ],
+]
+`;
+
+exports[`waveform pointer > passes on keyboard actions 1`] = `
+[
+  [
+    "onKeyboardAction",
+    {
+      "fraction": -0.1,
+      "type": "pan",
+    },
+  ],
+  [
+    "onKeyboardAction",
+    {
+      "to": "start",
+      "type": "jump",
+    },
+  ],
+  [
+    "onKeyboardAction",
+    {
+      "factor": 0.5,
+      "type": "zoom",
+    },
+  ],
+  [
+    "onKeyboardAction",
+    {
+      "cursor": "A",
+      "delta": -1,
+      "type": "nudge",
+    },
+  ],
+]
+`;
+
+exports[`waveform pointer > shows the pulse under the pointer and hides it again 1`] = `"SCLHIGHW: 400.0 µs · T: 800.0 µs · f: 1.25 kHz · Duty: 50%"`;
+
+exports[`waveform pointer > zooms and pans with the wheel 1`] = `
+[
+  [
+    "onViewportChange",
+    1106.686,
+    1893.314,
+    true,
+  ],
+  [
+    "onViewportChange",
+    1090,
+    2090,
+    false,
+  ],
+]
+`;

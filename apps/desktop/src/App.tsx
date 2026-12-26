@@ -9,45 +9,23 @@ import {
 import {
   cancelDecode,
   closeSession,
-  dismissCrashReport,
   exportCaptureFile,
   findGlitches,
-  getHostMemoryInfo,
-  getMcpAllowLiveCapture,
-  getRecentMcpActivity,
-  getTelemetryStatus,
-  listPendingCrashReports,
   isMcpBridgeAvailable,
-  isPathNotAllowedError,
   isTauriRuntime,
   listDevices,
   logFrontendEvent,
-  onJsFileChanged,
-  onMcpActivity,
-  onNativeFileDrop,
-  onSrLoadProgress,
-  pickOpenJsPath,
-  pickOpenSrPath,
   pickSavePath,
-  sendCrashReportTelemetry,
-  setMcpAllowLiveCapture as persistMcpAllowLiveCapture,
-  setTelemetryDecision,
-  triggerTestMcpActivity,
   unwatchJsFile,
-  watchJsFile,
-  writeTextFile,
   type BackendDeviceInfo,
-  type CrashReport,
   type FirmwareRequiredPayload,
-  type HostMemoryInfo,
-  type SrLoadProgressEvent,
-  type TelemetryStatus,
 } from "./backend/api";
 import { BottomWorkbench } from "./components/BottomWorkbench";
 import { CaptureRecoveryBanner } from "./components/CaptureRecoveryBanner";
 import { CloseTabConfirmModal } from "./components/CloseTabConfirmModal";
 import { CommandPaletteHost } from "./components/CommandPalette";
 import { ContextualBar } from "./components/ContextualBar";
+import { CrashReportBanner } from "./components/CrashReportBanner";
 import { DiagnosticsModal } from "./components/DiagnosticsModal";
 import { EmptyWorkspace } from "./components/EmptyWorkspace";
 import { ExportModal } from "./components/ExportModal";
@@ -55,10 +33,7 @@ import { FirmwareInstallModal } from "./components/FirmwareInstallModal";
 import { MinimapStrip } from "./components/MinimapStrip";
 import { QuitConfirmModal } from "./components/QuitConfirmModal";
 import { RightInspector } from "./components/RightInspector";
-import {
-  JS_STUDIO_CHANNEL,
-  type JsStudioSyncSnapshot,
-} from "./components/StandaloneJsStudio";
+import { SrLoadOverlay } from "./components/SrLoadOverlay";
 import { StatusBar } from "./components/StatusBar";
 import { TelemetryConsentModal } from "./components/TelemetryConsentModal";
 import { TopTabBar } from "./components/TopTabBar";
@@ -84,7 +59,6 @@ import {
   cycleChannelTrigger,
   deleteGroup,
   EMPTY_TABS_STATE,
-  emptyTriggerStage,
   hideIdleChannels,
   jumpViewportTo,
   moveCursor,
@@ -102,7 +76,6 @@ import {
   setTriggerConfig,
   setViewport,
   showAllChannels,
-  switchDevice,
   tabsReducer,
   type TabsAction,
   toggleChannelVisible,
@@ -119,18 +92,22 @@ import {
 import { useCaptureBackup } from "./state/useCaptureBackup";
 import { useCaptureController } from "./state/useCaptureController";
 import { useCaptureRecovery } from "./state/useCaptureRecovery";
-import { SavedFiles } from "./state/savedFiles";
+import { switchTabToDevice } from "./state/deviceSwitch";
+import { useDevices } from "./state/useDevices";
+import { useJsScripts } from "./state/useJsScripts";
+import { useJsStudioSync } from "./state/useJsStudioSync";
+import { useMcpActivity } from "./state/useMcpActivity";
 import { useSaveController } from "./state/useSaveController";
+import { useSrFiles } from "./state/useSrFiles";
+import { useTelemetry } from "./state/useTelemetry";
 import {
   createDemoTab,
   createReadyHardwareTab,
-  hydrateLoadedSrBytes,
-  hydrateLoadedSrTab,
   isDemoDeviceId,
   pathBasename,
   selectGlitchChannels,
 } from "./state/tabFactory";
-import { buildLlmDecoderPrompt, JS_TEMPLATES } from "./templates/jsTemplates";
+import { JS_TEMPLATES } from "./templates/jsTemplates";
 import {
   getDefaultDecoderOptions,
   getNativeRowLabels,
@@ -145,10 +122,7 @@ import {
 } from "./utils/diagnostics";
 import { sanitizeHardwareSettings } from "./utils/hardwareLimits";
 import { getMaxTriggerStages } from "./utils/triggerSpec";
-import {
-  appendWarnings,
-  toastDurationMs,
-} from "./utils/captureMessages";
+import { buildCliCommand } from "./utils/cliCommand";
 import type { PaletteActions } from "./utils/commandPalette";
 import {
   cycleTabId,
@@ -167,7 +141,6 @@ import type {
   GlitchRule,
   HardwareAcquisitionSettings,
   InspectorTab,
-  McpActivityEntry,
   ThemeMode,
   WorkbenchDock,
   WorkbenchFilterState,
@@ -190,37 +163,6 @@ const DEFAULT_TAB_UI: TabUiState = {
   activeJsAnalyzerId: null,
   workbenchFilterState: { ...DEFAULT_WORKBENCH_FILTER_STATE },
 };
-
-function buildCliCommand(tab: CaptureTab): string {
-  const decodeSuffix = (file: string) =>
-    tab.analyzers
-      .filter((a) => a.enabled)
-      .map((a) =>
-        a.kind === "native"
-          ? `bus-badger-cli decode ${file} --decoder ${a.decoderId}`
-          : `bus-badger-cli decode ${file} --script ${a.fileName ?? `${a.decoderId}.js`}`
-      )
-      .join(" && ");
-
-  if (tab.kind === "file") {
-    const suffix = decodeSuffix(tab.title);
-    return suffix || `bus-badger-cli info ${tab.title}`;
-  }
-  const hw = tab.hardware;
-  const depthFlag = hw.continuous ? "--continuous" : `--samples ${hw.sampleCount}`;
-  const capture = `bus-badger-cli capture --device ${hw.deviceId} --rate ${hw.sampleRateHz} ${depthFlag} --vth ${hw.vthVolts} -o capture.sr`;
-  const suffix = decodeSuffix("capture.sr");
-  return suffix ? `${capture} && ${suffix}` : capture;
-}
-
-interface SrLoadingState {
-  sessionId: string;
-  fileName: string;
-  phase: SrLoadProgressEvent["phase"];
-  chunksDone: number;
-  chunksTotal: number;
-  percent: number;
-}
 
 export function App() {
   const initialParams = useMemo(() => new URLSearchParams(window.location.search), []);
@@ -309,38 +251,20 @@ export function App() {
     readPersistedBool("bus-badger-auto-run-js", true)
   );
   const [exportOpen, setExportOpen] = useState<boolean>(false);
-  const [telemetryStatus, setTelemetryStatus] = useState<TelemetryStatus | null>(null);
-  const [telemetryModalMode, setTelemetryModalMode] =
-    useState<"first_run" | "info" | null>(null);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState<boolean>(false);
-  const [pendingCrashes, setPendingCrashes] = useState<CrashReport[]>([]);
-  const [crashBannerDismissed, setCrashBannerDismissed] = useState<boolean>(false);
-  const [dragOverFile, setDragOverFile] = useState<boolean>(false);
   const [firmwarePrompt, setFirmwarePrompt] = useState<{
     payload: FirmwareRequiredPayload;
     retryMode: CaptureRunMode;
   } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
-  const [availableDevices, setAvailableDevices] = useState<BackendDeviceInfo[]>([]);
-  const [hostMemory, setHostMemory] = useState<HostMemoryInfo | null>(null);
-  const [loadingSr, setLoadingSr] = useState<SrLoadingState | null>(null);
   const [newlyAddedAnalyzerId, setNewlyAddedAnalyzerId] = useState<string | null>(null);
   const [decodingAnalyzerId, setDecodingAnalyzerId] = useState<string | null>(null);
 
   const [mcpTargetTabId, setMcpTargetTabId] = useState<string>("");
-  const [mcpAllowLiveCapture, setMcpAllowLiveCapture] = useState<boolean>(false);
-  // Only real activity reported by the desktop backend ever enters this log.
-  const [mcpLog, setMcpLog] = useState<McpActivityEntry[]>([]);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const lastStandaloneRevRef = useRef<number>(0);
-  const standaloneSourceForcedRef = useRef<boolean>(false);
   const nextTabNumberRef = useRef<number>(isTauriRuntime() ? 1 : 2);
-  const jsDebounceRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const jsFileInputRef = useRef<HTMLInputElement | null>(null);
-  const pendingJsAnalyzerIdRef = useRef<string | null>(null);
   const captureActionsRef = useRef<{
     isCapturing: boolean;
     canCapture: boolean;
@@ -401,34 +325,18 @@ export function App() {
     writePersistedSetting("bus-badger-gutter-width", gutterWidth);
   }, [gutterWidth]);
 
-  // Load telemetry status + pending crash reports on mount; first-run consent
-  // prompt only in Tauri (or ?telemetry_prompt=1) when undecided and not env-disabled.
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const [status, crashes] = await Promise.all([
-          getTelemetryStatus(),
-          listPendingCrashReports(),
-        ]);
-        if (cancelled) return;
-        setTelemetryStatus(status);
-        setPendingCrashes(crashes);
-        if (
-          (isTauriRuntime() || initialParams.get("telemetry_prompt") === "1") &&
-          status.decision === "undecided" &&
-          !status.env_disabled
-        ) {
-          setTelemetryModalMode("first_run");
-        }
-      } catch {
-        // Telemetry/crash loading is non-fatal — app remains fully usable offline.
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [initialParams]);
+  const {
+    telemetryStatus,
+    telemetryModalMode,
+    setTelemetryModalMode,
+    pendingCrashes,
+    latestCrash,
+    crashBannerDismissed,
+    handleTelemetryDecision,
+    handleToggleTelemetry,
+    handleDismissCrashBanner,
+    handleSendCrashReport,
+  } = useTelemetry({ initialParams, notify });
 
   // Debounced crash-recovery snapshot of unsaved JS decoder sources.
   useEffect(() => {
@@ -448,69 +356,6 @@ export function App() {
     }, 500);
     return () => window.clearTimeout(timer);
   }, [tabs]);
-
-  const handleTelemetryDecision = useCallback(
-    async (decision: "enabled" | "disabled") => {
-      try {
-        const next = await setTelemetryDecision(decision);
-        setTelemetryStatus(next);
-      } catch (err) {
-        notify(`Failed to save telemetry preference: ${String(err)}`);
-      } finally {
-        setTelemetryModalMode(null);
-      }
-    },
-    [notify]
-  );
-
-  const handleToggleTelemetry = useCallback(async () => {
-    if (!telemetryStatus || telemetryStatus.env_disabled) return;
-    const next = telemetryStatus.decision === "enabled" ? "disabled" : "enabled";
-    try {
-      setTelemetryStatus(await setTelemetryDecision(next));
-      notify(
-        next === "enabled"
-          ? "Anonymous crash & error reports enabled (scrubbed errors only)"
-          : "Anonymous crash & error reports disabled"
-      );
-    } catch (err) {
-      notify(`Failed to save telemetry preference: ${String(err)}`);
-    }
-  }, [notify, telemetryStatus]);
-
-  const latestCrash =
-    pendingCrashes.length > 0
-      ? [...pendingCrashes].sort((a, b) => b.timestamp_ms - a.timestamp_ms)[0]
-      : null;
-
-  const handleDismissCrashBanner = useCallback(async () => {
-    if (!latestCrash) return;
-    const id = latestCrash.id;
-    setPendingCrashes((prev) => prev.filter((c) => c.id !== id));
-    setCrashBannerDismissed(true);
-    try {
-      await dismissCrashReport(id);
-    } catch {
-      // Banner already dismissed locally; backend cleanup is best-effort here.
-    }
-  }, [latestCrash]);
-
-  const handleSendCrashReport = useCallback(async () => {
-    if (!latestCrash) return;
-    try {
-      const sent = await sendCrashReportTelemetry(latestCrash.id);
-      if (sent) {
-        setPendingCrashes((prev) =>
-          prev.map((c) => (c.id === latestCrash.id ? { ...c, telemetry_sent: true } : c))
-        );
-        notify("Crash report sent anonymously — thank you");
-      } else {
-        notify("Crash report was not sent (telemetry unavailable or disabled)");
-      }
-    } catch (err) {
-      notify(`Could not send crash report: ${String(err)}`);
-    }
-  }, [latestCrash, notify]);
 
   // Startup document. The desktop app opens with no tabs (see <EmptyWorkspace />): it
   // never invents a capture. The browser-only preview has no hardware or file dialogs,
@@ -744,98 +589,25 @@ export function App() {
     firmwarePrompt,
     pendingCloseTabId,
   ]);
-
-  // Run one JS analyzer (and everything stacked on it) on the tab's current capture.
-  // The script receives the frames of the parent chain configured in the UI — a native
-  // decoder, a JS protocol decoder or another HLA — identically in the desktop backend
-  // and the browser preview runtime.
-  const executeJsAnalyzer = useCallback(
-    async (tabSnapshot: CaptureTab, analyzerId: string, overrideSource?: string) => {
-      const stack = tabSnapshot.analyzers.map((a) =>
-        a.id === analyzerId && overrideSource !== undefined
-          ? { ...a, source: overrideSource }
-          : a
-      );
-      if (!stack.some((a) => a.id === analyzerId)) return;
-      const ids = withDescendantIds(stack, analyzerId);
-      const { analyzers: results } = await rerunAnalyzers(tabSnapshot.id, stack, {
-        freshData: false,
-        only: ids,
-      });
-      updateTab(tabSnapshot.id, (t) => applyAnalyzerResults(t, results, ids));
-    },
-    [updateTab]
-  );
-
-  const handleUpdateJsSource = useCallback(
-    (analyzerId: string, source: string) => {
-      if (!activeTab) return;
-      updateActiveTab((t) => patchAnalyzer(t, analyzerId, { source }));
-      if (autoRunJs) {
-        if (jsDebounceRef.current) window.clearTimeout(jsDebounceRef.current);
-        jsDebounceRef.current = window.setTimeout(() => {
-          void executeJsAnalyzer(activeTab, analyzerId, source);
-        }, 250);
-      }
-    },
-    [activeTab, autoRunJs, executeJsAnalyzer, updateActiveTab]
-  );
-
-  const handleLoadJsTemplate = useCallback(
-    (tplId: string) => {
-      if (!activeTab) return;
-      const tpl = JS_TEMPLATES.find((x) => x.id === tplId);
-      const target =
-        activeTab.analyzers.find((a) => a.id === activeJsAnalyzerId) ??
-        activeTab.analyzers.find((a) => a.kind !== "native");
-      if (!tpl || !target) return;
-      const targetId = target.id;
-      // Retarget the analyzer's metadata to the template kind so cross-type loads
-      // (e.g. HLA -> js_protocol) rebind parent/channels/options instead of failing
-      // with "Unknown channel 'sig'" or silently producing 0 frames.
-      let parentId: string | undefined;
-      let channels: Record<string, number> = {};
-      let options: Record<string, unknown> = {};
-      if (tpl.kind === "js_hla" && tpl.inputDecoder) {
-        const parent = activeTab.analyzers.find(
-          (a) => a.kind === "native" && a.decoderId === tpl.inputDecoder
-        );
-        parentId = parent?.id;
-        channels = {};
-        options = {};
-      } else if (tpl.kind === "js_protocol") {
-        parentId = undefined;
-        channels = {
-          sig: Math.min(7, Math.max(0, activeTab.channels.length - 1)),
-        };
-        options = { max_us: 2.0 };
-      }
-      const updatedAnalyzer: AnalyzerInstance = {
-        ...target,
-        kind: tpl.kind,
-        name: tpl.name,
-        fileName: tpl.fileName,
-        rowLabels: [tpl.name],
-        source: tpl.source,
-        diagnostic: null,
-        parentId,
-        channels,
-        options,
-      };
-      const updatedTab: CaptureTab = {
-        ...activeTab,
-        dirty: true,
-        analyzers: activeTab.analyzers.map((a) =>
-          a.id === targetId ? updatedAnalyzer : a
-        ),
-      };
-      standaloneSourceForcedRef.current = true;
-      updateTab(activeTab.id, (t) => patchAnalyzer(t, targetId, updatedAnalyzer));
-      void executeJsAnalyzer(updatedTab, targetId, tpl.source);
-      notify(`Loaded template: ${tpl.name}`);
-    },
-    [activeTab, activeJsAnalyzerId, executeJsAnalyzer, notify, updateTab]
-  );
+  const {
+    standaloneSourceForcedRef,
+    jsFileInputRef,
+    executeJsAnalyzer,
+    handleUpdateJsSource,
+    handleLoadJsTemplate,
+    handleOpenWatchJsFile,
+    handleUnwatchJsFile,
+    handleSaveJsFile,
+    handlePickedJsFile,
+  } = useJsScripts({
+    tabsRef,
+    activeTab,
+    activeJsAnalyzerId,
+    autoRunJs,
+    updateTab,
+    updateActiveTab,
+    notify,
+  });
 
   const scheduleBackgroundGlitchScan = useCallback((tab: CaptureTab) => {
     const chs = selectGlitchChannels(tab.channels, tab.glitchScope);
@@ -849,169 +621,17 @@ export function App() {
       });
   }, [updateTab]);
 
-  // Subscribe to Tauri .sr archive decompression & pyramid indexing progress events
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    onSrLoadProgress((ev) => {
-      if (disposed) return;
-      setLoadingSr((prev) => {
-        if (!prev || prev.sessionId !== ev.sessionId) return prev;
-        return {
-          ...prev,
-          phase: ev.phase,
-          chunksDone: ev.chunksDone,
-          chunksTotal: ev.chunksTotal,
-          percent: Math.max(prev.percent, ev.percent),
-        };
-      });
-    })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
-    return () => {
-      disposed = true;
-      if (unlisten) unlisten();
-    };
-  }, []);
-
-  const startSrLoad = useCallback((sessionId: string, fileName: string) => {
-    setLoadingSr({
-      sessionId,
-      fileName,
-      phase: "opening",
-      chunksDone: 0,
-      chunksTotal: 0,
-      percent: 2,
-    });
-  }, []);
-  const endSrLoad = useCallback((sessionId: string) => {
-    setLoadingSr((prev) => (prev?.sessionId === sessionId ? null : prev));
-  }, []);
-
-  const [savedFiles] = useState(() => new SavedFiles());
-  const openSrFromPath = useCallback(
-    async (path: string) => {
-      const fileName = pathBasename(path);
-      const id = `tab-file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      startSrLoad(id, fileName);
-      try {
-        savedFiles.opening(id);
-        const { tab, restoredSession, warnings } = await hydrateLoadedSrTab(id, path);
-        openTab(tab);
-        // File problems (assumed sample rate, skipped analog channels, ...) describe the
-        // user's own file, so they are shown but never forwarded as app errors.
-        notify(
-          appendWarnings(
-            restoredSession
-              ? `Opened ${tab.title} (restored bus-badger-session.json)`
-              : `Opened ${tab.title} (${tab.recordedSampleCount.toLocaleString()} samples, ${tab.channels.length} ch)`,
-            warnings
-          ),
-          { reportTelemetry: false, durationMs: toastDurationMs(null, warnings) }
-        );
-        scheduleBackgroundGlitchScan(tab);
-      } catch (err) {
-        void closeSession(id).catch(() => {});
-        notify(`Open .sr failed: ${String(err)}`);
-      } finally {
-        endSrLoad(id);
-      }
-    },
-    [endSrLoad, notify, openTab, savedFiles, scheduleBackgroundGlitchScan, startSrLoad]
-  );
-
-  const handleOpenSrFileObject = useCallback(
-    async (file: File) => {
-      const id = `tab-file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      startSrLoad(id, file.name);
-      try {
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        const { tab, restoredSession, warnings } = await hydrateLoadedSrBytes(id, file.name, bytes, (ev) => {
-          setLoadingSr((prev) =>
-            prev && prev.sessionId === id
-              ? {
-                  ...prev,
-                  phase: ev.phase,
-                  chunksDone: ev.chunksDone,
-                  chunksTotal: ev.chunksTotal,
-                  percent: Math.max(prev.percent, ev.percent),
-                }
-              : prev
-          );
-        });
-        openTab(tab);
-        // File problems (assumed sample rate, skipped analog channels, ...) describe the
-        // user's own file, so they are shown but never forwarded as app errors.
-        notify(
-          appendWarnings(
-            restoredSession
-              ? `Opened ${tab.title} (restored bus-badger-session.json)`
-              : `Opened ${tab.title} (${tab.recordedSampleCount.toLocaleString()} samples, ${tab.channels.length} ch)`,
-            warnings
-          ),
-          { reportTelemetry: false, durationMs: toastDurationMs(null, warnings) }
-        );
-        scheduleBackgroundGlitchScan(tab);
-      } catch (err) {
-        void closeSession(id).catch(() => {});
-        notify(`Open ${file.name} failed: ${String(err)}`);
-      } finally {
-        endSrLoad(id);
-      }
-    },
-    [endSrLoad, notify, openTab, scheduleBackgroundGlitchScan, startSrLoad]
-  );
-
-  const handleOpenSrFile = useCallback(async () => {
-    if (!isTauriRuntime()) {
-      fileInputRef.current?.click();
-      return;
-    }
-    try {
-      const path = await pickOpenSrPath();
-      if (!path) return;
-      await openSrFromPath(path);
-    } catch (err) {
-      notify(`Open .sr failed: ${String(err)}`);
-    }
-  }, [notify, openSrFromPath]);
-
-  // Support native OS drag-and-drop of .sr archives in Tauri desktop runtime
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    onNativeFileDrop((ev) => {
-      if (disposed) return;
-      if (ev.kind === "enter" || ev.kind === "over") {
-        setDragOverFile(true);
-      } else if (ev.kind === "leave") {
-        setDragOverFile(false);
-      } else if (ev.kind === "drop") {
-        setDragOverFile(false);
-        const srPaths = ev.paths.filter((p) => p.toLowerCase().endsWith(".sr"));
-        for (const p of srPaths) {
-          void openSrFromPath(p);
-        }
-        if (ev.paths.length > 0 && srPaths.length === 0) {
-          notify("Drop a .sr capture archive to open it in a new tab");
-        }
-      }
-    })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
-    return () => {
-      disposed = true;
-      if (unlisten) unlisten();
-    };
-  }, [notify, openSrFromPath]);
+  const {
+    savedFiles,
+    loadingSr,
+    startSrLoad,
+    endSrLoad,
+    dragOverFile,
+    setDragOverFile,
+    fileInputRef,
+    handleOpenSrFileObject,
+    handleOpenSrFile,
+  } = useSrFiles({ openTab, notify, scheduleBackgroundGlitchScan });
 
   // Global Ctrl+O shortcut to open a .sr file
   useEffect(() => {
@@ -1042,23 +662,13 @@ export function App() {
     pendingCloseTabId,
   ]);
 
-  const effectiveBudgetForTab = useCallback(
-    (t: CaptureTab): number | undefined => {
-      if (!hostMemory) return undefined;
-      const ramBudget = Math.min(
-        Math.floor(hostMemory.totalBytes * 0.8),
-        hostMemory.recommendedBudgetBytes + (t.memoryBytes || 0)
-      );
-      return ramBudget + (hostMemory.recommendedDiskBudgetBytes || 0);
-    },
-    [hostMemory]
-  );
-
-  const refreshHostMemory = useCallback(() => {
-    getHostMemoryInfo()
-      .then((info) => setHostMemory(info))
-      .catch(() => {});
-  }, []);
+  const {
+    availableDevices,
+    setAvailableDevices,
+    effectiveBudgetForTab,
+    refreshHostMemory,
+    handleRescanDevices,
+  } = useDevices(notify);
 
   const capture = useCaptureController({
     tabsRef,
@@ -1175,346 +785,8 @@ export function App() {
     [activeTab, notify]
   );
 
-  const handleOpenWatchJsFile = useCallback(
-    async (analyzerId: string) => {
-      if (!activeTab) return;
-      if (!isTauriRuntime()) {
-        pendingJsAnalyzerIdRef.current = analyzerId;
-        jsFileInputRef.current?.click();
-        return;
-      }
-      try {
-        const path = await pickOpenJsPath();
-        if (!path) return;
-        // Watchers belong to the tab's session, so closing the tab stops them.
-        const source = await watchJsFile(activeTab.id, analyzerId, path);
-        const fileName = pathBasename(path);
-        const patch = { filePath: path, fileName, watching: true, source };
-        const updatedTab = patchAnalyzer(activeTab, analyzerId, patch);
-        updateTab(activeTab.id, (t) => patchAnalyzer(t, analyzerId, patch));
-        await executeJsAnalyzer(updatedTab, analyzerId, source);
-        notify(`Watching ${fileName} — external IDE saves will live-reload`);
-      } catch (err) {
-        notify(`Open/watch .js failed: ${String(err)}`);
-      }
-    },
-    [activeTab, executeJsAnalyzer, notify, updateTab]
-  );
-
-  const handleUnwatchJsFile = useCallback(
-    async (analyzerId: string) => {
-      if (!activeTab) return;
-      await unwatchJsFile(activeTab.id, analyzerId);
-      updateTab(activeTab.id, (t) =>
-        patchAnalyzer(t, analyzerId, { watching: false }, { dirty: false })
-      );
-      notify("Stopped watching external .js file");
-    },
-    [activeTab, notify, updateTab]
-  );
-
-  const handleSaveJsFile = useCallback(
-    async (analyzerId: string) => {
-      if (!activeTab) return;
-      const tabId = activeTab.id;
-      const target = activeTab.analyzers.find((a) => a.id === analyzerId);
-      if (!target) return;
-      const source = target.source ?? "";
-      const defaultName = target.fileName ?? `${target.decoderId}.js`;
-
-      if (!isTauriRuntime()) {
-        const blob = new Blob([source], { type: "text/javascript" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = defaultName;
-        a.click();
-        URL.revokeObjectURL(url);
-        notify(`Downloaded ${defaultName}`);
-        return;
-      }
-
-      try {
-        let dest = target.filePath ?? (await pickSavePath(defaultName, "js"));
-        if (!dest) return;
-        try {
-          await writeTextFile(dest, source);
-        } catch (err) {
-          // A path remembered from a session file was never picked by the user in this
-          // run, so the backend refuses to write it. Ask where to save instead.
-          if (!target.filePath || !isPathNotAllowedError(err)) throw err;
-          const picked = await pickSavePath(defaultName, "js");
-          if (!picked) return;
-          dest = picked;
-          await writeTextFile(dest, source);
-        }
-        const fileName = pathBasename(dest);
-        const savedPath = dest;
-        if (!target.watching || target.filePath !== savedPath) {
-          await watchJsFile(tabId, analyzerId, savedPath);
-        }
-        updateTab(tabId, (t) =>
-          patchAnalyzer(t, analyzerId, { filePath: savedPath, fileName, watching: true })
-        );
-        notify(`Saved & watching ${fileName}`);
-      } catch (err) {
-        notify(`Save .js failed: ${String(err)}`);
-      }
-    },
-    [activeTab, notify, updateTab]
-  );
-
-  // Subscribe to Tauri external JS file watcher hot-reload events
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-    onJsFileChanged(({ sessionId, analyzerId, path, source }) => {
-      if (disposed) return;
-      // Analyzer ids repeat across tabs (every demo tab has `an-tmp102`), so the event
-      // is routed by the session that registered the watcher.
-      const ownerTab = tabsRef.current.find((t) => t.id === sessionId);
-      if (!ownerTab) return;
-      const existing = ownerTab.analyzers.find((a) => a.id === analyzerId);
-      if (!existing || existing.source === source) return;
-      const fileName = pathBasename(path);
-      const patch = { filePath: path, fileName, watching: true, source };
-      standaloneSourceForcedRef.current = true;
-      updateTab(ownerTab.id, (t) => patchAnalyzer(t, analyzerId, patch));
-      void executeJsAnalyzer(patchAnalyzer(ownerTab, analyzerId, patch), analyzerId, source);
-      notify(`Hot-reloaded ${fileName} from disk`);
-    })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
-    return () => {
-      disposed = true;
-      if (unlisten) unlisten();
-    };
-  }, [executeJsAnalyzer, notify, updateTab]);
-
-  // Stream live MCP-to-Desktop activity events from bus-badger-mcp into the MCP Control Center
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-
-    getMcpAllowLiveCapture()
-      .then((allow) => {
-        if (!disposed) setMcpAllowLiveCapture(allow);
-      })
-      .catch(() => {});
-
-    getRecentMcpActivity(50)
-      .then((recent) => {
-        if (disposed || recent.length === 0) return;
-        setMcpLog((prev) => {
-          const seen = new Set<string>();
-          const merged: McpActivityEntry[] = [];
-          for (const item of [...recent, ...prev]) {
-            if (!seen.has(item.id)) {
-              seen.add(item.id);
-              merged.push(item);
-            }
-          }
-          return merged.slice(0, 50);
-        });
-      })
-      .catch(() => {});
-
-    onMcpActivity((entry) => {
-      if (disposed) return;
-      setMcpLog((prev) => {
-        if (prev.some((x) => x.id === entry.id)) return prev;
-        return [entry, ...prev].slice(0, 50);
-      });
-    })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
-
-    return () => {
-      disposed = true;
-      if (unlisten) unlisten();
-    };
-  }, []);
-
-  const handlePopOutJsStudio = useCallback(() => {
-    const url = `${window.location.origin}${window.location.pathname}?standalone=js_studio`;
-    const popup = window.open(
-      url,
-      "bus-badger-js-studio",
-      "width=1120,height=720,menubar=no,toolbar=no,location=no"
-    );
-    if (popup) {
-      setWorkbenchOpen(false);
-      notify("Opened JS Studio in a separate synced window");
-    } else {
-      notify("Pop-up blocked — allow pop-ups to open JS Studio in a separate window");
-    }
-  }, [notify]);
-
-  const buildJsStudioSnapshot = useCallback((): JsStudioSyncSnapshot | null => {
-    if (!activeTab) return null;
-    const jsAnalyzers = activeTab.analyzers.filter((a) => a.kind !== "native");
-    const current =
-      jsAnalyzers.find((a) => a.id === activeJsAnalyzerId) ?? jsAnalyzers[0];
-    const parent = current?.parentId
-      ? activeTab.analyzers.find((a) => a.id === current.parentId)
-      : undefined;
-    return {
-      tabId: activeTab.id,
-      tabTitle: activeTab.title,
-      theme,
-      sampleRate: activeTab.recordedSampleRate,
-      triggerSample: activeTab.triggerSample,
-      autoRunJs,
-      activeJsId: current?.id ?? "",
-      ackedRev: lastStandaloneRevRef.current,
-      sourceForced: standaloneSourceForcedRef.current || undefined,
-      scripts: jsAnalyzers.map((a) => ({
-        id: a.id,
-        name: a.name,
-        fileName: a.fileName ?? `${a.decoderId}.js`,
-        source: a.source ?? "",
-        elapsedMs: a.elapsedMs ?? 0,
-        logs: a.logs ?? [],
-        frames: a.frames,
-        diagnostic: a.diagnostic ?? null,
-        watching: Boolean(a.watching && a.filePath),
-        filePath: a.filePath,
-      })),
-      upstreamFrames: parent?.frames ?? [],
-    };
-  }, [activeTab, activeJsAnalyzerId, autoRunJs, theme]);
-
-  // Bidirectional BroadcastChannel sync with popped-out JS Studio window
-  useEffect(() => {
-    if (typeof BroadcastChannel === "undefined") return;
-    const bc = new BroadcastChannel(JS_STUDIO_CHANNEL);
-    const postSnapshot = () => {
-      const latest = buildJsStudioSnapshot();
-      if (latest) {
-        bc.postMessage({ type: "state_sync", snapshot: latest });
-        standaloneSourceForcedRef.current = false;
-      }
-    };
-    postSnapshot();
-    bc.onmessage = (ev) => {
-      const msg = ev.data as Record<string, unknown> | undefined;
-      if (!msg || typeof msg.type !== "string") return;
-      if (msg.type === "ping") {
-        bc.postMessage({ type: "pong" });
-      } else if (msg.type === "state_request") {
-        postSnapshot();
-      } else if (
-        msg.type === "update_source" &&
-        typeof msg.analyzerId === "string" &&
-        typeof msg.source === "string"
-      ) {
-        if (typeof msg.rev === "number") {
-          lastStandaloneRevRef.current = msg.rev;
-        }
-        handleUpdateJsSource(msg.analyzerId, msg.source);
-      } else if (
-        msg.type === "add_js_analyzer" &&
-        (msg.kind === "js_hla" || msg.kind === "js_protocol")
-      ) {
-        void handleAddAnalyzer(msg.kind);
-      } else if (
-        msg.type === "run_script" &&
-        typeof msg.analyzerId === "string" &&
-        activeTab
-      ) {
-        void executeJsAnalyzer(activeTab, msg.analyzerId);
-      } else if (msg.type === "select_js" && typeof msg.analyzerId === "string") {
-        setActiveJsAnalyzerId(msg.analyzerId);
-      } else if (msg.type === "toggle_autorun") {
-        setAutoRunJs((v) => !v);
-      } else if (
-        msg.type === "load_template" &&
-        typeof msg.templateId === "string"
-      ) {
-        handleLoadJsTemplate(msg.templateId);
-      } else if (msg.type === "jump_sample" && typeof msg.sample === "number") {
-        jumpToSample(msg.sample, 8000);
-      } else if (msg.type === "toggle_theme") {
-        setTheme((t) => (t === "dark" ? "light" : "dark"));
-      } else if (msg.type === "copy_llm_prompt" && activeTab) {
-        const scope =
-          msg.scope === "full" || msg.scope === "api_only"
-            ? msg.scope
-            : "cursor_ab";
-        const jsList = activeTab.analyzers.filter((a) => a.kind !== "native");
-        const activeJs =
-          jsList.find((a) => a.id === activeJsAnalyzerId) ?? jsList[0];
-        if (activeJs) {
-          const parent = activeJs.parentId
-            ? activeTab.analyzers.find((a) => a.id === activeJs.parentId)
-            : undefined;
-          const prompt = buildLlmDecoderPrompt({
-            tab: activeTab,
-            source: activeJs.source ?? "",
-            upstreamFrames: parent?.frames ?? [],
-            logs: activeJs.logs ?? [],
-            diagnostic: activeJs.diagnostic ?? null,
-            scope,
-          });
-          navigator.clipboard?.writeText(prompt).catch(() => {});
-          notify(`Copied LLM decoder prompt (${scope}) to clipboard`);
-        }
-      }
-    };
-    return () => bc.close();
-  }, [
-    activeTab,
-    activeJsAnalyzerId,
-    buildJsStudioSnapshot,
-    executeJsAnalyzer,
-    handleLoadJsTemplate,
-    handleUpdateJsSource,
-    jumpToSample,
-    notify,
-  ]);
-
-  // Notify a popped-out JS Studio window when this host window goes away.
-  useEffect(() => {
-    const onBeforeUnload = () => {
-      if (typeof BroadcastChannel === "undefined") return;
-      const bc = new BroadcastChannel(JS_STUDIO_CHANNEL);
-      bc.postMessage({ type: "host_disconnected" });
-      bc.close();
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, []);
-
-  const handleRescanDevices = useCallback(async () => {
-    try {
-      const found = await listDevices();
-      setAvailableDevices(found);
-      refreshHostMemory();
-      notify(`Found ${found.length} analyzer device(s)`);
-    } catch (err) {
-      notify(`USB scan error: ${String(err)}`);
-    }
-  }, [notify, refreshHostMemory]);
-
-  useEffect(() => {
-    refreshHostMemory();
-    listDevices()
-      .then((found) => {
-        setAvailableDevices(found);
-        const hw = found.find((d) => d.driver_id !== "demo");
-        if (hw) {
-          notify(`Hardware detected: ${hw.model} — open a New Live Hardware Capture to use it`);
-        }
-      })
-      .catch(() => {});
-  }, [notify, refreshHostMemory]);
+  const { mcpAllowLiveCapture, mcpLog, handleToggleMcpLiveCapture, handleSimulateMcpCall } =
+    useMcpActivity(notify);
 
   const handleSelectDevice = useCallback(
     (dev: BackendDeviceInfo) => {
@@ -1535,69 +807,7 @@ export function App() {
           if (a.watching) void unwatchJsFile(current.id, a.id);
         }
       }
-      updateActiveTab((t) => {
-        // Re-selecting the already-active device must not mutate settings
-        // (sanitize would 1024-align the depth, drifting it e.g. 40k -> 40.96k).
-        if (t.hardware.deviceId === dev.id) return t;
-        const isReal = dev.driver_id !== "demo";
-        const maxCh = dev.capabilities.max_channels >= 16 ? 16 : 8;
-        const streamPreset = isReal
-          ? dev.capabilities.presets.find((p) => p.mode === "stream" && p.max_channels >= maxCh)
-          : null;
-        const defaultPreset =
-          streamPreset ??
-          (isReal ? dev.capabilities.presets.find((p) => p.mode === "buffer") : null) ??
-          dev.capabilities.presets[0];
-        const nextVth =
-          dev.capabilities.voltage_threshold?.default_volts ?? t.hardware.vthVolts;
-        const nextAcqMode =
-          defaultPreset?.mode === "stream"
-            ? "stream"
-            : defaultPreset?.mode === "buffer"
-              ? dev.capabilities.supports_rle
-                ? "buffer_rle"
-                : "buffer"
-              : "stream";
-        const nextRate = defaultPreset?.supported_rates.includes(t.hardware.sampleRateHz)
-          ? t.hardware.sampleRateHz
-          : defaultPreset?.supported_rates.includes(10_000_000)
-            ? 10_000_000
-            : defaultPreset?.supported_rates.includes(1_000_000)
-              ? 1_000_000
-              : (defaultPreset?.max_sample_rate ?? 1_000_000);
-        const switchingFromDemo = isReal && isDemoDeviceId(t.hardware.deviceId);
-        const sanitizedHw = sanitizeHardwareSettings(
-          {
-            ...t.hardware,
-            deviceId: dev.id,
-            deviceName: isReal ? dev.model : "Demo Simulator",
-            channelTier: maxCh,
-            acqMode: nextAcqMode,
-            sampleRateHz: nextRate,
-            sampleCount: switchingFromDemo
-              ? Math.min(20_000_000, Math.max(200_000, nextRate))
-              : t.hardware.sampleCount,
-            vthVolts: nextVth,
-            vthLabel: nextVth === 1.65 ? "3.3V CMOS" : `${nextVth}V`,
-            // Turn off demo's default SPI_CS# trigger when switching to real hardware so first capture succeeds immediately
-            trigger: switchingFromDemo
-              ? {
-                  ...t.hardware.trigger,
-                  enabled: false,
-                  stages: [emptyTriggerStage()],
-                }
-              : t.hardware.trigger,
-          },
-          dev,
-          { hostMemoryBudgetBytes: effectiveBudgetForTab(t) }
-        );
-        return switchDevice(t, {
-          hardware: sanitizedHw,
-          isReal,
-          title: isReal ? `${dev.model} — Live` : "Demo — Mixed Bus",
-          switchingFromDemo,
-        });
-      });
+      updateActiveTab((t) => switchTabToDevice(t, dev, effectiveBudgetForTab(t)));
       notify(`Selected ${dev.model} (${dev.driver_id})`);
     },
     [activeTabIdResolved, capturingTabId, effectiveBudgetForTab, notify, updateActiveTab]
@@ -1826,6 +1036,24 @@ export function App() {
     }
   };
 
+  const { handlePopOutJsStudio } = useJsStudioSync({
+    activeTab,
+    activeJsAnalyzerId,
+    autoRunJs,
+    theme,
+    standaloneSourceForcedRef,
+    setWorkbenchOpen,
+    setActiveJsAnalyzerId,
+    setAutoRunJs,
+    setTheme,
+    handleAddAnalyzer,
+    executeJsAnalyzer,
+    handleLoadJsTemplate,
+    handleUpdateJsSource,
+    jumpToSample,
+    notify,
+  });
+
   const handleUpdateAnalyzerConfig = async (
     id: string,
     nextChannels: Record<string, number>,
@@ -2030,36 +1258,14 @@ export function App() {
 
   // Pending crash recovery banner (non-intrusive, dismissible)
   const crashBanner = pendingCrashes.length > 0 && !crashBannerDismissed && latestCrash && (
-    <div className="crash-recovery-banner" role="status">
-      <span className="crash-recovery-banner-text">
-        <strong style={{ color: "var(--text-primary)" }}>
-          Previous crash detected ({pendingCrashes.length} pending):
-        </strong>{" "}
-        {latestCrash.source}: {latestCrash.message.slice(0, 160)}
-        {latestCrash.message.length > 160 ? "…" : ""}
-      </span>
-      {activeTab && (
-        <button
-          type="button"
-          className="btn-chip outlined"
-          onClick={() => setDiagnosticsOpen(true)}
-        >
-          Export &amp; Report Bug
-        </button>
-      )}
-      {telemetryStatus?.effective_enabled && !latestCrash.telemetry_sent && (
-        <button
-          type="button"
-          className="btn-chip outlined"
-          onClick={() => void handleSendCrashReport()}
-        >
-          Send Report
-        </button>
-      )}
-      <button type="button" className="btn-chip" onClick={() => void handleDismissCrashBanner()}>
-        Dismiss
-      </button>
-    </div>
+    <CrashReportBanner
+      crash={latestCrash}
+      pendingCount={pendingCrashes.length}
+      canSend={Boolean(telemetryStatus?.effective_enabled && !latestCrash.telemetry_sent)}
+      onExport={activeTab ? () => setDiagnosticsOpen(true) : undefined}
+      onSend={() => void handleSendCrashReport()}
+      onDismiss={() => void handleDismissCrashBanner()}
+    />
   );
 
   const recoveryBanner = (
@@ -2072,52 +1278,7 @@ export function App() {
     />
   );
 
-  // .sr Archive Load Progress Bar + Floating Status Card
-  const srLoadOverlay = loadingSr && (
-    <>
-      <div
-        className="sr-load-bar"
-        role="progressbar"
-        aria-label={`Loading ${loadingSr.fileName}`}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={Math.round(loadingSr.percent)}
-      >
-        <div
-          className="sr-load-bar-fill"
-          style={{ width: `${Math.max(2, Math.min(100, loadingSr.percent))}%` }}
-        />
-      </div>
-      <div className="sr-load-card" role="status" aria-live="polite">
-        <span className="sr-load-spinner" aria-hidden="true" />
-        <div className="sr-load-card-body">
-          <div className="sr-load-card-title">
-            <span>Loading {loadingSr.fileName}</span>
-            <span className="mono">{Math.round(loadingSr.percent)}%</span>
-          </div>
-          <div className="sr-load-card-sub">
-            {loadingSr.phase === "opening"
-              ? "Opening capture archive…"
-              : loadingSr.phase === "reading"
-                ? "Reading archive metadata…"
-                : loadingSr.phase === "decompressing"
-                  ? loadingSr.chunksTotal > 0
-                    ? `Decompressing chunks (${loadingSr.chunksDone} / ${loadingSr.chunksTotal})…`
-                    : "Decompressing capture chunks…"
-                  : loadingSr.phase === "indexing"
-                    ? "Building waveform index…"
-                    : "Finalizing capture…"}
-          </div>
-          <div className="sr-load-card-track">
-            <div
-              className="sr-load-card-fill"
-              style={{ width: `${Math.max(2, Math.min(100, loadingSr.percent))}%` }}
-            />
-          </div>
-        </div>
-      </div>
-    </>
-  );
+  const srLoadOverlay = loadingSr && <SrLoadOverlay loadingSr={loadingSr} />;
 
   // TELEMETRY CONSENT MODAL (first-run opt-in / settings info)
   const telemetryModal = telemetryModalMode !== null && telemetryStatus !== null && (
@@ -2250,16 +1411,7 @@ export function App() {
         accept=".js,.mjs"
         style={{ display: "none" }}
         onChange={(e) => {
-          const file = e.target.files?.[0];
-          const analyzerId = pendingJsAnalyzerIdRef.current;
-          if (file && analyzerId && activeTab) {
-            void file.text().then((source) => {
-              const patch = { fileName: file.name, source };
-              updateTab(activeTab.id, (t) => patchAnalyzer(t, analyzerId, patch));
-              void executeJsAnalyzer(patchAnalyzer(activeTab, analyzerId, patch), analyzerId, source);
-              notify(`Loaded ${file.name} into JS Studio`);
-            });
-          }
+          handlePickedJsFile(e.target.files?.[0]);
           e.target.value = "";
         }}
       />
@@ -2565,38 +1717,8 @@ export function App() {
             jumpToSampleInTab(targetId, sa, 8000);
           }}
           onChangeMcpTargetTab={setMcpTargetTabId}
-          onToggleMcpLiveCapture={() => {
-            const next = !mcpAllowLiveCapture;
-            setMcpAllowLiveCapture(next);
-            if (isTauriRuntime()) {
-              void persistMcpAllowLiveCapture(next).catch((err: unknown) => {
-                setMcpAllowLiveCapture(!next);
-                notify(`Failed to persist MCP policy: ${String(err)}`);
-              });
-            }
-            notify(
-              next
-                ? "Enabled live hardware capture over MCP"
-                : "Locked MCP to read-only analysis (safe default)"
-            );
-          }}
-          onSimulateMcpCall={() => {
-            // Desktop only: writes a labelled self-test entry through the real activity
-            // log. The browser preview has no MCP bridge and never invents entries.
-            if (!isTauriRuntime()) {
-              notify("The MCP activity log is only available in the desktop app");
-              return;
-            }
-            void triggerTestMcpActivity()
-              .then((recorded) => {
-                notify(
-                  recorded
-                    ? "Wrote a self-test entry to the MCP activity log"
-                    : "MCP activity log unavailable — nothing was recorded"
-                );
-              })
-              .catch((err) => notify(`MCP activity log self-test failed: ${String(err)}`));
-          }}
+          onToggleMcpLiveCapture={handleToggleMcpLiveCapture}
+          onSimulateMcpCall={handleSimulateMcpCall}
           onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
           onToggleCompactRows={() => setCompactRows((v) => !v)}
           onToggleAutoRunJs={() => setAutoRunJs((v) => !v)}
