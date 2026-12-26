@@ -30,6 +30,40 @@ const FALLBACK_SAMPLE_RATE_HZ: u64 = 1_000_000;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Have what was written to `file` survive a power cut, on file systems that can promise that.
+/// Others, like some network shares, refuse the request; that is no reason to fail a save.
+pub fn sync_file(file: &File) -> std::io::Result<()> {
+    match file.sync_all() {
+        Err(e) if is_lost_write(&e) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Have files created, renamed or removed in `dir` stay that way after a power cut. Windows
+/// has no way to ask for this, and a directory that cannot be opened is no reason to fail either.
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    // An empty path is the parent of a bare file name.
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    match File::open(dir) {
+        Ok(dir) => sync_file(&dir),
+        Err(e) if is_lost_write(&e) => Err(e),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Whether a failed sync means that data is missing from the file.
+fn is_lost_write(e: &std::io::Error) -> bool {
+    // EIO; ERROR_CRC, ERROR_WRITE_FAULT, ERROR_IO_DEVICE
+    let disk_errors: &[i32] = if cfg!(windows) { &[23, 29, 1117] } else { &[5] };
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    ) || e.raw_os_error().is_some_and(|code| disk_errors.contains(&code))
+}
+
 /// Write `path` through a temporary sibling that replaces it only on success, so a failed save or
 /// export neither leaves a truncated file behind nor destroys an existing one.
 fn write_replacing(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
@@ -53,14 +87,23 @@ fn write_replacing(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> 
     let tmp = target.with_file_name(tmp_name);
     let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&tmp) else {
         // E.g. a writable file in a read-only directory: fall back to writing in place.
-        return write(&mut File::create(path)?);
+        let mut file = File::create(path)?;
+        write(&mut file)?;
+        return Ok(sync_file(&file)?);
     };
     let result = write(&mut file).and_then(|()| {
+        // Or a power cut could leave an empty file where a complete one is reported saved.
+        sync_file(&file)?;
         if let Some(meta) = existing {
             file.set_permissions(meta.permissions())?;
         }
         drop(file);
-        Ok(fs::rename(&tmp, &target)?)
+        fs::rename(&tmp, &target)?;
+        if let Some(dir) = target.parent() {
+            // The file is complete, but may be gone after a power cut: not saved for certain.
+            sync_dir(dir)?;
+        }
+        Ok(())
     });
     if result.is_err() {
         let _ = fs::remove_file(&tmp);

@@ -164,7 +164,8 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
               color: "var(--text-secondary)",
             }}
           >
-            Your captures on disk are safe. The error details below were scrubbed of file
+            Your captures on disk are safe. Unsaved ones that were backed up are offered after
+            reloading; changes from the last moments may be missing. The error details below were scrubbed of file
             paths, usernames, and serial numbers before being saved locally.
           </div>
           <pre

@@ -171,14 +171,31 @@ describe("quitting", () => {
     installSrFile("");
     const view = render(<App />);
     await openDirtyFile();
-    await waitFor(() => expect(unsavedReports()).toEqual([false, true]));
+    await waitFor(() => expect(unsavedReports()).toEqual([null, false, true]));
     pressSave();
-    await waitFor(() => expect(unsavedReports()).toEqual([false, true, false]));
+    await waitFor(() => expect(unsavedReports()).toEqual([null, false, true, false]));
     addMarker();
     await waitFor(() => expect(unsavedReports().at(-1)).toBe(true));
-    // After a UI crash nobody could answer the question any more.
+    // After a UI crash nobody could answer the question any more, but nothing was decided.
     view.unmount();
-    expect(unsavedReports().at(-1)).toBe(false);
+    expect(unsavedReports().at(-1)).toBeNull();
+  });
+
+  it("keeps every backup until it knows what an earlier UI left behind", async () => {
+    let list!: () => void;
+    fakeBackend.on(
+      "list_recoverable_captures",
+      () => new Promise((resolve) => (list = () => resolve([])))
+    );
+    render(<App />);
+    await act(async () => {});
+    expect(unsavedReports()).toEqual([null]);
+    await requestQuit();
+    expect(fakeBackend.lastCall("confirm_quit")?.args).toEqual({ openTabs: null });
+    await act(async () => list());
+    expect(unsavedReports()).toEqual([null, false]);
+    await requestQuit();
+    expect(fakeBackend.lastCall("confirm_quit")?.args).toEqual({ openTabs: [] });
   });
 
   it("asks first, and quits only on an explicit choice", async () => {
@@ -199,6 +216,9 @@ describe("quitting", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Quit Without Saving" }));
     await waitFor(() => expect(fakeBackend.callsTo("confirm_quit")).toHaveLength(1));
     expect(saves()).toHaveLength(0);
+    expect(fakeBackend.lastCall("confirm_quit")?.args).toEqual({
+      openTabs: [fakeBackend.lastCall("load_sr_file")?.args.sessionId],
+    });
   });
 
   it("saves everything before quitting, and stays open when a save fails", async () => {

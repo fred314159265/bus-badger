@@ -9,6 +9,7 @@ use bus_badger_core::{
     DiagnosticBundleInput, DiagnosticBundleResult, Edge, GlitchMode, GlitchPulse,
     PulseMeasurement, SrLoadProgress, TriggerSpec,
 };
+mod recovery;
 mod telemetry;
 use bus_badger_decoders::{DecodeControl, DecodeRequest, DecoderMeta, DecoderRegistry, StopReason};
 use bus_badger_driver_api::{
@@ -303,9 +304,23 @@ impl PartialSource {
         })
     }
 
+    /// The source as recorded by an earlier run. It may not be reachable right now, e.g. on a
+    /// drive that is not connected, but it can come back.
+    fn from_backup(path: PathBuf) -> Self {
+        Self {
+            file: same_file::Handle::from_path(&path).ok(),
+            path,
+        }
+    }
+
     fn is(&self, target: &Path) -> Result<bool, String> {
-        Ok(self.path == normalize_user_path(target)?
-            || (self.file.is_some() && self.file == same_file::Handle::from_path(target).ok()))
+        if self.path == normalize_user_path(target)? {
+            return Ok(true);
+        }
+        Ok(match &self.file {
+            Some(file) => same_file::Handle::from_path(target).is_ok_and(|target| target == *file),
+            None => same_file::is_same_file(&self.path, target).unwrap_or(false),
+        })
     }
 }
 
@@ -352,6 +367,7 @@ pub struct DesktopState {
     /// session showing them. That session must never save over its file.
     partial_sources: Mutex<HashMap<String, PartialSource>>,
     hardware_lock: tokio::sync::Mutex<()>,
+    recovery: Arc<recovery::RecoveryStore>,
 }
 
 impl Default for DesktopState {
@@ -383,6 +399,7 @@ impl DesktopState {
             path_grants: Mutex::new(PathGrants::default()),
             partial_sources: Mutex::new(HashMap::new()),
             hardware_lock: tokio::sync::Mutex::new(()),
+            recovery: Arc::new(recovery::RecoveryStore::new(recovery::default_recovery_dir())),
         }
     }
 
@@ -1351,6 +1368,36 @@ fn emit_sr_progress(app: &AppHandle, session_id: &str, p: SrLoadProgress) {
     );
 }
 
+/// Load and index a `.sr` file, reporting progress for `session_id`.
+fn read_sr_file(
+    app: &AppHandle,
+    session_id: &str,
+    path: &Path,
+) -> Result<(CaptureStore, Option<String>), String> {
+    let mut chunks_total = 0usize;
+    let (mut store, session_json) = load_sr_with_session_progress(path, |p| {
+        chunks_total = p.chunks_total;
+        emit_sr_progress(app, session_id, p);
+    })
+    .map_err(|e| e.to_string())?;
+    let emit_phase = |phase: &str, percent: u8| {
+        let _ = app.emit(
+            "sr-load-progress",
+            SrLoadProgressEvent {
+                session_id: session_id.to_string(),
+                phase: phase.to_string(),
+                chunks_done: chunks_total,
+                chunks_total,
+                percent,
+            },
+        );
+    };
+    emit_phase("indexing", 84);
+    store.build_pyramids();
+    emit_phase("done", 100);
+    Ok((store, session_json))
+}
+
 #[tauri::command]
 async fn load_sr_file(
     app: AppHandle,
@@ -1364,33 +1411,7 @@ async fn load_sr_file(
     let (store, info) = log_err(
         "backend:load_sr_file",
         tokio::task::spawn_blocking(move || -> Result<_, String> {
-            let mut last_chunks_total = 0usize;
-            let (mut store, session_json) = load_sr_with_session_progress(&path, |p| {
-                last_chunks_total = p.chunks_total;
-                emit_sr_progress(&app_clone, &sid_clone, p);
-            })
-            .map_err(|e| e.to_string())?;
-            let _ = app_clone.emit(
-                "sr-load-progress",
-                SrLoadProgressEvent {
-                    session_id: sid_clone.clone(),
-                    phase: "indexing".to_string(),
-                    chunks_done: last_chunks_total,
-                    chunks_total: last_chunks_total,
-                    percent: 84,
-                },
-            );
-            store.build_pyramids();
-            let _ = app_clone.emit(
-                "sr-load-progress",
-                SrLoadProgressEvent {
-                    session_id: sid_clone.clone(),
-                    phase: "done".to_string(),
-                    chunks_done: last_chunks_total,
-                    chunks_total: last_chunks_total,
-                    percent: 100,
-                },
-            );
+            let (store, session_json) = read_sr_file(&app_clone, &sid_clone, Path::new(&path))?;
             let info = summarize_capture(sid_clone, &store, session_json);
             Ok((store, info))
         })
@@ -1484,7 +1505,9 @@ async fn rename_channel_core(
     let Ok(session) = state.get_session(&session_id) else {
         return Ok(());
     };
+    let recovery = Arc::clone(&state.recovery);
     tokio::task::spawn_blocking(move || {
+        let _turn = recovery.yield_to_writer(&session);
         let mut store = session
             .write()
             .map_err(|_| "session lock poisoned".to_string())?;
@@ -1516,6 +1539,132 @@ async fn save_sr_file(
     .map_err(|e| format!("save_sr_file worker failed: {e}"))
     .and_then(|r| r);
     log_err("backend:save_sr_file", res)
+}
+
+/// Keep the unsaved capture of a tab, with its annotations, in case the app does not get to
+/// save it.
+#[tauri::command]
+async fn back_up_capture(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    title: String,
+    session_json: String,
+) -> Result<(), String> {
+    back_up_capture_core(&state, session_id, title, session_json).await
+}
+
+async fn back_up_capture_core(
+    state: &DesktopState,
+    session_id: String,
+    title: String,
+    session_json: String,
+) -> Result<(), String> {
+    let store = state.get_session(&session_id)?;
+    let partial_source = state
+        .partial_sources
+        .lock()
+        .ok()
+        .and_then(|sources| Some(sources.get(&session_id)?.path.clone()));
+    let snapshot = recovery::Snapshot {
+        title,
+        session_json,
+        partial_source,
+    };
+    let recovery = Arc::clone(&state.recovery);
+    tokio::task::spawn_blocking(move || recovery.back_up(&session_id, &store, snapshot))
+        .await
+        .map_err(|e| format!("backup worker failed: {e}"))?
+}
+
+/// The capture was saved or its tab closed on purpose.
+#[tauri::command]
+async fn delete_capture_backup(
+    state: State<'_, DesktopState>,
+    session_id: String,
+) -> Result<(), String> {
+    let recovery = Arc::clone(&state.recovery);
+    tokio::task::spawn_blocking(move || recovery.forget(&session_id))
+        .await
+        .map_err(|e| format!("backup worker failed: {e}"))?
+}
+
+/// Unsaved captures of earlier runs. Only for a UI that has just started and has no tabs.
+#[tauri::command]
+async fn list_recoverable_captures(
+    state: State<'_, DesktopState>,
+) -> Result<Vec<recovery::RecoverableCapture>, String> {
+    let recovery = Arc::clone(&state.recovery);
+    let offered = tokio::task::spawn_blocking(move || recovery.offer())
+        .await
+        .map_err(|e| format!("backup worker failed: {e}"))
+        .and_then(|r| r);
+    let (captures, ownerless) = log_err("backend:list_recoverable_captures", offered)?;
+    for session_id in ownerless {
+        state.close_session(&session_id);
+    }
+    Ok(captures)
+}
+
+/// Load an offered capture as `session_id`. Its backup is kept until that tab is saved.
+#[tauri::command]
+async fn restore_capture(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    id: String,
+    session_id: String,
+) -> Result<CaptureSessionInfo, String> {
+    let restored = restore_capture_core(&state, &id, &session_id, move |session_id, path| {
+        read_sr_file(&app, session_id, path).map(|(store, _)| store)
+    })
+    .await;
+    log_err("backend:restore_capture", restored)
+}
+
+async fn restore_capture_core(
+    state: &DesktopState,
+    id: &str,
+    session_id: &str,
+    read: impl FnOnce(&str, &Path) -> Result<CaptureStore, String> + Send + 'static,
+) -> Result<CaptureSessionInfo, String> {
+    // Asking the recovery store may have to wait for a backup that is being written.
+    let recovery = Arc::clone(&state.recovery);
+    let (offer, sid) = (id.to_string(), session_id.to_string());
+    let (store, info, partial_source) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let source = recovery.source_of(&offer)?;
+        let mut store = read(&sid, &source.data_path)?;
+        for (channel, name) in source.channel_names.into_iter().enumerate() {
+            store.set_channel_name(channel, name).map_err(|e| e.to_string())?;
+        }
+        let info = summarize_capture(sid, &store, Some(source.snapshot.session_json));
+        Ok((store, info, source.snapshot.partial_source))
+    })
+    .await
+    .map_err(|e| format!("restore worker failed: {e}"))??;
+    if let Some(path) = partial_source {
+        state.protect_partial_source(session_id, PartialSource::from_backup(path))?;
+    }
+    state.insert_session(session_id.to_string(), store)?;
+    let recovery = Arc::clone(&state.recovery);
+    let (offer, sid) = (id.to_string(), session_id.to_string());
+    let store = state.get_session(session_id)?;
+    tokio::task::spawn_blocking(move || recovery.restored(&offer, &sid, &store))
+        .await
+        .map_err(|e| format!("restore worker failed: {e}"))??;
+    Ok(info)
+}
+
+/// The user does not want an offered capture.
+#[tauri::command]
+async fn discard_recoverable_capture(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<(), String> {
+    let recovery = Arc::clone(&state.recovery);
+    let discarded = tokio::task::spawn_blocking(move || recovery.discard_offered(&id))
+        .await
+        .map_err(|e| format!("backup worker failed: {e}"))
+        .and_then(|r| r);
+    log_err("backend:discard_recoverable_capture", discarded)
 }
 
 #[tauri::command]
@@ -2843,11 +2992,20 @@ const QUIT_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 struct QuitGuard {
     /// Reported by the frontend whenever it changes.
     unsaved: AtomicBool,
+    /// Every open tab is saved or was closed on purpose. Not simply `!unsaved`: when the UI
+    /// is gone, there is nobody to ask, but nothing has been decided either.
+    settled: AtomicBool,
     /// When the oldest quit request the frontend has not reacted to was made.
     unanswered_since: Mutex<Option<Instant>>,
 }
 
 impl QuitGuard {
+    /// `None`: the UI has gone.
+    fn report(&self, unsaved: Option<bool>) {
+        self.unsaved.store(unsaved == Some(true), Ordering::Relaxed);
+        self.settled.store(unsaved == Some(false), Ordering::Relaxed);
+    }
+
     /// `true` when the frontend has to be asked, `false` when the app may close right away.
     fn must_ask(&self, now: Instant) -> bool {
         if !self.unsaved.load(Ordering::Relaxed) {
@@ -2868,14 +3026,35 @@ impl QuitGuard {
 }
 
 /// Ask the frontend about unsaved work if there is any. Returns `false` when there is
-/// nothing to ask and the app may close.
+/// nothing to ask and the app is about to close.
 fn ask_before_quit(app: &AppHandle) -> bool {
-    app.state::<QuitGuard>().must_ask(Instant::now()) && app.emit("quit-requested", ()).is_ok()
+    let guard = app.state::<QuitGuard>();
+    if guard.must_ask(Instant::now()) && app.emit("quit-requested", ()).is_ok() {
+        return true;
+    }
+    if guard.settled.load(Ordering::Relaxed) {
+        delete_backups_of_open_tabs(&app.state::<DesktopState>().recovery, Vec::new());
+    }
+    false
+}
+
+/// How long quitting may wait for the disk. Backups that are left are offered once more.
+const BACKUP_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The user has decided about every open tab, and the app is about to close.
+fn delete_backups_of_open_tabs(recovery: &Arc<recovery::RecoveryStore>, open_tabs: Vec<String>) {
+    let recovery = Arc::clone(recovery);
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        recovery.forget_open_tabs_and_quit(&open_tabs);
+        let _ = done.send(());
+    });
+    let _ = finished.recv_timeout(BACKUP_CLEANUP_TIMEOUT);
 }
 
 #[tauri::command]
-fn set_unsaved_work(guard: State<'_, QuitGuard>, unsaved: bool) {
-    guard.unsaved.store(unsaved, Ordering::Relaxed);
+fn set_unsaved_work(guard: State<'_, QuitGuard>, unsaved: Option<bool>) {
+    guard.report(unsaved);
 }
 
 /// The frontend is showing its quit confirmation.
@@ -2884,11 +3063,24 @@ fn acknowledge_quit_request(guard: State<'_, QuitGuard>) {
     guard.acknowledge();
 }
 
-/// Close the app; the user has decided what happens to unsaved work.
+/// Close the app; the user has decided what happens to unsaved work in `open_tabs`. `None`: the
+/// UI has not found out yet what an earlier one left behind, so all backups are kept.
 #[tauri::command]
-fn confirm_quit(app: AppHandle) {
+async fn confirm_quit(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    open_tabs: Option<Vec<String>>,
+) -> Result<(), String> {
     append_desktop_log("INFO", "backend:quit", "quit confirmed");
+    if let Some(open_tabs) = open_tabs {
+        let recovery = Arc::clone(&state.recovery);
+        let _ = tokio::task::spawn_blocking(move || {
+            delete_backups_of_open_tabs(&recovery, open_tabs);
+        })
+        .await;
+    }
     app.exit(0);
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -2993,6 +3185,11 @@ pub fn run() {
             load_sr_bytes,
             rename_channel,
             save_sr_file,
+            back_up_capture,
+            delete_capture_backup,
+            list_recoverable_captures,
+            restore_capture,
+            discard_recoverable_capture,
             export_capture_file,
             query_waveform_bins,
             query_waveform_bins_batch,
@@ -3374,6 +3571,66 @@ mod tests {
         assert!(!Arc::ptr_eq(&cache_before, &cache_new));
     }
 
+    #[tokio::test]
+    async fn an_unsaved_capture_is_restored_by_the_next_run() {
+        let root = temp_dir("recovery").join("recovery");
+        let state_with_recovery = || {
+            let mut state = DesktopState::new();
+            state.recovery = Arc::new(recovery::RecoveryStore::new(Some(root.clone())));
+            state
+        };
+        let read = |_: &str, path: &Path| {
+            load_sr_with_session(path)
+                .map(|(store, _)| store)
+                .map_err(|e| e.to_string())
+        };
+        let original = root.with_file_name("mixed.sr");
+        std::fs::write(&original, b"more than was loaded").unwrap();
+
+        let state = state_with_recovery();
+        let nothing = back_up_capture_core(&state, "tab-1".into(), "A".into(), "{}".into());
+        assert!(nothing.await.is_err(), "no capture, nothing to back up");
+        state.insert_session("tab-1".into(), small_store(400)).unwrap();
+        state
+            .protect_partial_source("tab-1", PartialSource::new(&original).unwrap())
+            .unwrap();
+        let session = r#"{"markers":[]}"#;
+        for name in ["SCL", "SCL_RENAMED"] {
+            rename_channel_core(&state, "tab-1".into(), 0, name.into()).await.unwrap();
+            back_up_capture_core(&state, "tab-1".into(), "Mixed".into(), session.into())
+                .await
+                .unwrap();
+        }
+        drop(state);
+        // The drive with the original on it is not connected at the next start.
+        let unplugged = root.with_file_name("unplugged");
+        std::fs::create_dir(&unplugged).unwrap();
+        std::fs::rename(&original, unplugged.join("mixed.sr")).unwrap();
+
+        let state = state_with_recovery();
+        let (offered, _) = state.recovery.offer().unwrap();
+        assert_eq!(offered.len(), 1);
+        let id = offered[0].id.clone();
+        let failed = restore_capture_core(&state, &id, "tab-2", |_, _| Err("disk error".into()));
+        assert_eq!(failed.await.unwrap_err(), "disk error");
+        assert!(state.get_session("tab-2").is_err());
+
+        // The failure did not use the backup up.
+        let info = restore_capture_core(&state, &id, "tab-2", read).await.unwrap();
+        assert_eq!((info.session_id.as_str(), info.sample_count), ("tab-2", 400));
+        assert_eq!(info.session_json.as_deref(), Some(session));
+        let restored = state.get_session("tab-2").unwrap();
+        assert_eq!(restored.read().unwrap().channels()[0].name, "SCL_RENAMED");
+        // Once it is back, the file it was partly loaded from is still protected.
+        std::fs::rename(unplugged.join("mixed.sr"), &original).unwrap();
+        let refused = state.check_save_target("tab-2", &original, &[]).unwrap_err();
+        assert!(refused.starts_with(PARTIAL_SOURCE_PREFIX), "{refused}");
+        state.recovery.forget("tab-2").unwrap();
+        drop(state);
+        assert!(state_with_recovery().recovery.offer().unwrap().0.is_empty());
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
     /// A driver whose `open` blocks until the test lets it finish.
     struct SlowOpenDriver {
         opening: Arc<tokio::sync::Notify>,
@@ -3588,7 +3845,7 @@ mod tests {
         let t0 = Instant::now();
         assert!(!guard.must_ask(t0), "nothing unsaved: close right away");
 
-        guard.unsaved.store(true, Ordering::Relaxed);
+        guard.report(Some(true));
         assert!(guard.must_ask(t0));
         assert!(guard.must_ask(t0 + Duration::from_secs(1)));
         // The frontend never reacted: the next request goes through.
@@ -3600,6 +3857,13 @@ mod tests {
         assert!(guard.must_ask(later));
         guard.acknowledge();
         assert!(guard.must_ask(later + Duration::from_secs(600)));
+
+        // Only a UI that is there can say that backups are not needed any more.
+        for (reported, settled) in [(Some(true), false), (Some(false), true), (None, false)] {
+            guard.report(reported);
+            assert_eq!(guard.settled.load(Ordering::Relaxed), settled, "{reported:?}");
+        }
+        assert!(!guard.must_ask(later), "nobody left to ask");
     }
 
     #[tokio::test]

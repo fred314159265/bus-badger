@@ -156,6 +156,15 @@ export function useCaptureController(deps: CaptureControllerDeps) {
     return lastRenameRef.current;
   };
 
+  /** Resolves once the backend has every channel name shown so far. */
+  const renamesDone = async (): Promise<void> => {
+    let last: Promise<void>;
+    do {
+      last = lastRenameRef.current;
+      await last;
+    } while (last !== lastRenameRef.current);
+  };
+
   /**
    * A new capture starts with default channel names in the backend. Give it the names
    * shown on the tab, so saves and exports carry them.
@@ -537,6 +546,7 @@ export function useCaptureController(deps: CaptureControllerDeps) {
     forceTrigger,
     releaseTab,
     isTabCapturing,
+    renamesDone,
     renameChannel: (tabId: string, index: number, name: string) =>
       renameChannels(tabId, [[index, name]]),
   };

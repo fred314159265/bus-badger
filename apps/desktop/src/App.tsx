@@ -44,6 +44,7 @@ import {
   type TelemetryStatus,
 } from "./backend/api";
 import { BottomWorkbench } from "./components/BottomWorkbench";
+import { CaptureRecoveryBanner } from "./components/CaptureRecoveryBanner";
 import { CloseTabConfirmModal } from "./components/CloseTabConfirmModal";
 import { CommandPaletteHost } from "./components/CommandPalette";
 import { ContextualBar } from "./components/ContextualBar";
@@ -115,7 +116,9 @@ import {
   zoomToFit,
   zoomViewport,
 } from "./state/tabsStore";
+import { useCaptureBackup } from "./state/useCaptureBackup";
 import { useCaptureController } from "./state/useCaptureController";
+import { useCaptureRecovery } from "./state/useCaptureRecovery";
 import { SavedFiles } from "./state/savedFiles";
 import { useSaveController } from "./state/useSaveController";
 import {
@@ -875,19 +878,26 @@ export function App() {
     };
   }, []);
 
+  const startSrLoad = useCallback((sessionId: string, fileName: string) => {
+    setLoadingSr({
+      sessionId,
+      fileName,
+      phase: "opening",
+      chunksDone: 0,
+      chunksTotal: 0,
+      percent: 2,
+    });
+  }, []);
+  const endSrLoad = useCallback((sessionId: string) => {
+    setLoadingSr((prev) => (prev?.sessionId === sessionId ? null : prev));
+  }, []);
+
   const [savedFiles] = useState(() => new SavedFiles());
   const openSrFromPath = useCallback(
     async (path: string) => {
       const fileName = pathBasename(path);
       const id = `tab-file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      setLoadingSr({
-        sessionId: id,
-        fileName,
-        phase: "opening",
-        chunksDone: 0,
-        chunksTotal: 0,
-        percent: 2,
-      });
+      startSrLoad(id, fileName);
       try {
         savedFiles.opening(id);
         const { tab, restoredSession, warnings } = await hydrateLoadedSrTab(id, path);
@@ -908,23 +918,16 @@ export function App() {
         void closeSession(id).catch(() => {});
         notify(`Open .sr failed: ${String(err)}`);
       } finally {
-        setLoadingSr((prev) => (prev?.sessionId === id ? null : prev));
+        endSrLoad(id);
       }
     },
-    [notify, openTab, savedFiles, scheduleBackgroundGlitchScan]
+    [endSrLoad, notify, openTab, savedFiles, scheduleBackgroundGlitchScan, startSrLoad]
   );
 
   const handleOpenSrFileObject = useCallback(
     async (file: File) => {
       const id = `tab-file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      setLoadingSr({
-        sessionId: id,
-        fileName: file.name,
-        phase: "opening",
-        chunksDone: 0,
-        chunksTotal: 0,
-        percent: 2,
-      });
+      startSrLoad(id, file.name);
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
         const { tab, restoredSession, warnings } = await hydrateLoadedSrBytes(id, file.name, bytes, (ev) => {
@@ -957,10 +960,10 @@ export function App() {
         void closeSession(id).catch(() => {});
         notify(`Open ${file.name} failed: ${String(err)}`);
       } finally {
-        setLoadingSr((prev) => (prev?.sessionId === id ? null : prev));
+        endSrLoad(id);
       }
     },
-    [notify, openTab, scheduleBackgroundGlitchScan]
+    [endSrLoad, notify, openTab, scheduleBackgroundGlitchScan, startSrLoad]
   );
 
   const handleOpenSrFile = useCallback(async () => {
@@ -1070,6 +1073,14 @@ export function App() {
   });
   const { isCapturing, capturingTabId, captureProgress } = capture;
 
+  const recovery = useCaptureRecovery({
+    openTab,
+    notify,
+    onLoadStart: startSrLoad,
+    onLoadEnd: endSrLoad,
+    scheduleBackgroundGlitchScan,
+  });
+
   const {
     saveTab,
     pendingQuit,
@@ -1082,7 +1093,17 @@ export function App() {
     savedFiles,
     capturingTabId,
     isTabCapturing: capture.isTabCapturing,
+    recoveryListed: recovery.listed,
     updateTab,
+    notify,
+  });
+
+  useCaptureBackup({
+    tabs,
+    tabsRef,
+    capturingTabId,
+    isTabCapturing: capture.isTabCapturing,
+    renamesDone: capture.renamesDone,
     notify,
   });
 
@@ -2041,6 +2062,16 @@ export function App() {
     </div>
   );
 
+  const recoveryBanner = (
+    <CaptureRecoveryBanner
+      captures={recovery.offered}
+      busy={recovery.busy}
+      onRestore={recovery.restoreAll}
+      onDiscard={recovery.discardAll}
+      onLater={recovery.postpone}
+    />
+  );
+
   // .sr Archive Load Progress Bar + Floating Status Card
   const srLoadOverlay = loadingSr && (
     <>
@@ -2183,6 +2214,7 @@ export function App() {
           }
           onToggleTheme={toggleTheme}
         />
+        {recoveryBanner}
         {crashBanner}
         {srLoadOverlay}
         <EmptyWorkspace
@@ -2247,6 +2279,7 @@ export function App() {
         onToggleTheme={toggleTheme}
       />
 
+      {recoveryBanner}
       {crashBanner}
       {srLoadOverlay}
 

@@ -32,6 +32,8 @@ interface SaveControllerDeps {
   capturingTabId: string | null;
   /** Current as of the call, not of the last render. */
   isTabCapturing: (tabId: string) => boolean;
+  /** Backups of a UI before this one can no longer be mistaken for those of its tabs. */
+  recoveryListed: boolean;
   updateTab: (id: string, updater: (prev: CaptureTab) => CaptureTab) => void;
   notify: (msg: string, opts?: { reportTelemetry?: boolean; durationMs?: number }) => void;
 }
@@ -52,6 +54,7 @@ export function useSaveController({
   savedFiles,
   capturingTabId,
   isTabCapturing,
+  recoveryListed,
   updateTab,
   notify,
 }: SaveControllerDeps) {
@@ -193,15 +196,19 @@ export function useSaveController({
   const hasUnsavedWork = atRisk.length > 0;
   const hasUnsavedWorkRef = useRef(hasUnsavedWork);
   hasUnsavedWorkRef.current = hasUnsavedWork;
+  const recoveryListedRef = useRef(recoveryListed);
+  recoveryListedRef.current = recoveryListed;
 
-  // The backend decides synchronously whether a close request has to ask first. Cleared on
-  // unmount: without this component (after a UI crash) nobody could answer.
+  // The backend decides synchronously whether a close request has to ask first. Unknown on
+  // unmount: without this component (after a UI crash) nobody could answer, but backups of
+  // unsaved work must stay. Unknown at first as well: this UI may have replaced another one.
   useEffect(() => {
-    void setUnsavedWork(hasUnsavedWork).catch(() => {});
-  }, [hasUnsavedWork]);
+    const settled = recoveryListed ? false : null;
+    void setUnsavedWork(hasUnsavedWork || settled).catch(() => {});
+  }, [hasUnsavedWork, recoveryListed]);
   useEffect(
     () => () => {
-      void setUnsavedWork(false).catch(() => {});
+      void setUnsavedWork(null).catch(() => {});
     },
     []
   );
@@ -209,12 +216,13 @@ export function useSaveController({
   const quit = useCallback(async () => {
     quittingRef.current = true;
     try {
-      await confirmQuit();
+      const openTabs = tabsRef.current.map((t) => t.id);
+      await confirmQuit(recoveryListedRef.current ? openTabs : null);
     } catch (err) {
       quittingRef.current = false;
       notify(`Could not quit: ${String(err)}`);
     }
-  }, [notify]);
+  }, [notify, tabsRef]);
 
   useEffect(() => {
     let disposed = false;
