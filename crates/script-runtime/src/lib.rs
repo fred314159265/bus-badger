@@ -1685,6 +1685,13 @@ export function decode(ctx) {
         );
     }
 
+    /// The real limits with time to spare, for tests whose script does real work. Unoptimised builds
+    /// on a busy CI machine can need more than the real 5 s for it.
+    const UNHURRIED_RUN_LIMITS: ExecutionLimits = ExecutionLimits {
+        wall_clock: Duration::from_secs(60),
+        ..RUN_LIMITS
+    };
+
     #[test]
     fn emit_caps_frames_and_label_length() {
         let store = CaptureStore::with_default_channels(1_000_000, 1).unwrap();
@@ -1702,7 +1709,13 @@ export function decode(ctx) {
         )
         .unwrap();
         let out = spam
-            .run(&store, &BTreeMap::new(), &BTreeMap::new(), &[])
+            .run_with_limits(
+                &store,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &[],
+                UNHURRIED_RUN_LIMITS,
+            )
             .unwrap();
         assert_eq!(out.frames.len(), 25_005);
         assert!(out.truncation.is_none());
@@ -1710,7 +1723,7 @@ export function decode(ctx) {
         // Reaching the cap stops the script but keeps what it emitted, and says so.
         let limits = ExecutionLimits {
             max_frames: 100,
-            ..RUN_LIMITS
+            ..UNHURRIED_RUN_LIMITS
         };
         let out = spam
             .run_with_limits(&store, &BTreeMap::new(), &BTreeMap::new(), &[], limits)
@@ -1774,7 +1787,13 @@ export function decode(ctx) {
         )
         .unwrap();
         let out = noisy
-            .run(&store, &BTreeMap::new(), &BTreeMap::new(), &[])
+            .run_with_limits(
+                &store,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &[],
+                UNHURRIED_RUN_LIMITS,
+            )
             .unwrap();
         assert_eq!(out.logs.len(), MAX_LOG_ENTRIES);
         assert_eq!(out.logs[0].chars().count(), MAX_LOG_LINE_CHARS);
@@ -2061,7 +2080,13 @@ export function decode(ctx) {
         )
         .unwrap();
         let out = big_loop
-            .run(&store, &BTreeMap::new(), &BTreeMap::new(), &[])
+            .run_with_limits(
+                &store,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &[],
+                UNHURRIED_RUN_LIMITS,
+            )
             .unwrap();
         assert_eq!(out.frames[0].fields["sum"], json!(200000));
     }
