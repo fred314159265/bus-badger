@@ -1741,3 +1741,212 @@ async fn an_mcp_capture_cannot_ask_for_an_endless_trigger_wait() {
     }
     call_ok(&mut engine, "capture", args(json!(86_400_000))).await;
 }
+
+// ---------------------------------------------------------------------------------------
+// CAN detail
+// ---------------------------------------------------------------------------------------
+
+fn can_fixture(name: &str) -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../decoders/tests/fixtures/can")
+        .join(name)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A script decoder that emits `frames` frames carrying a `can_trace` of about 4 KB each, so
+/// that paging and caching can be tested on more trace data than the fixtures hold.
+async fn load_traced_decoder(engine: &mut SessionEngine, frames: usize) {
+    let source = format!(
+        "const meta = {{ id: 'traced' }};
+         function decode(ctx) {{
+             for (let i = 0; i < {frames}; i++) {{
+                 ctx.emit({{
+                     start_sample: i * 10, end_sample: i * 10 + 10, frame_type: 'can_frame',
+                     label: 'frame ' + i,
+                     fields: {{
+                         id: 291,
+                         can_trace: {{
+                             fields: [{{ name: 'SOF', start_sample: 0, end_sample: 1 }}],
+                             bits: {{ values: '01'.repeat(2000) }}
+                         }}
+                     }}
+                 }});
+             }}
+         }}"
+    );
+    call_ok(engine, "load_script_decoder", json!({ "source": source })).await;
+}
+
+#[tokio::test]
+async fn decoder_options_are_described_where_an_agent_looks_for_them() {
+    let mut engine = SessionEngine::with_defaults();
+    let init = handle_raw_line(
+        &mut engine,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }).to_string(),
+    )
+    .await
+    .unwrap();
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    for expected in ["detail", "fd_variant", "recovery", "can_trace", "start_sample"] {
+        assert!(instructions.contains(expected), "`{expected}` missing from {instructions}");
+    }
+
+    let listed = handle_raw_line(
+        &mut engine,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string(),
+    )
+    .await
+    .unwrap();
+    let run_decoder = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "run_decoder")
+        .unwrap();
+    let options = run_decoder["inputSchema"]["properties"]["options"]["description"]
+        .as_str()
+        .unwrap();
+    // Every option of every native decoder, from the decoders' own declarations.
+    for meta in bus_badger_decoders::default_registry().list() {
+        let entry = options
+            .lines()
+            .find(|line| line.starts_with(&format!("{}:", meta.id)))
+            .unwrap_or_else(|| panic!("{} is missing from {options}", meta.id));
+        for option in &meta.options {
+            assert!(entry.contains(&format!("{}=", option.id)), "{}: {entry}", option.id);
+        }
+    }
+    let can = options.lines().find(|line| line.starts_with("can:")).unwrap();
+    for expected in ["detail=", "bits", "fd_variant=", "non_iso", "recovery=", "adaptive"] {
+        assert!(can.contains(expected), "`{expected}` missing from {can}");
+    }
+}
+
+#[tokio::test]
+async fn can_detail_reaches_full_results_and_leaves_compact_and_summary_alone() {
+    let mut engine = SessionEngine::with_defaults();
+    call_ok(&mut engine, "load_capture", json!({ "path": can_fixture("can_fd_std_brs_8.sr") })).await;
+    let args = |detail: &str, format: &str| {
+        json!({
+            "decoder": "can", "channels": { "rx": 0 }, "format": format,
+            "options": { "bitrate": 1_000_000, "detail": detail }
+        })
+    };
+
+    let full = call_ok(&mut engine, "run_decoder", args("bits", "full")).await;
+    let fields = &full["frames"][0]["fields"];
+    assert_eq!(fields["crc"], fields["crc_expected"], "{fields}");
+    assert_eq!(fields["crc_bits"], 17);
+    let trace = &fields["can_trace"];
+    assert!(trace["fields"].as_array().unwrap().iter().any(|f| f["name"] == "CRC"), "{trace}");
+    let count = trace["bits"]["samples"].as_array().unwrap().len();
+    assert_eq!(trace["bits"]["values"].as_str().unwrap().len(), count);
+    assert!(full.get("page_limited").is_none(), "one frame always fits: {full}");
+
+    let fields_only = call_ok(&mut engine, "run_decoder", args("fields", "full")).await;
+    let trace = &fields_only["frames"][0]["fields"]["can_trace"];
+    assert!(trace["fields"].is_array() && trace["bits"].is_null(), "{trace}");
+
+    let summary_detail = call_ok(&mut engine, "run_decoder", args("summary", "full")).await;
+    assert!(summary_detail["frames"][0]["fields"].get("can_trace").is_none());
+
+    for format in ["compact", "summary"] {
+        let plain = call_ok(&mut engine, "run_decoder", args("summary", format)).await;
+        let detailed = call_ok(&mut engine, "run_decoder", args("bits", format)).await;
+        assert_eq!(plain, detailed, "{format}");
+        assert!(!detailed.to_string().contains("can_trace"), "{detailed}");
+    }
+}
+
+#[tokio::test]
+async fn paging_real_can_detail_reaches_every_frame_once() {
+    let mut engine = SessionEngine::with_defaults();
+    let path = can_fixture("mcp2515dm-bm-125kbits_bus_load_25percent.sr");
+    call_ok(&mut engine, "load_capture", json!({ "path": path })).await;
+    let args = json!({
+        "decoder": "can", "channels": { "rx": 2 },
+        "options": { "bitrate": 125_000, "detail": "bits" }, "limit": 5
+    });
+    let mut starts = Vec::new();
+    loop {
+        let page =
+            call_ok(&mut engine, "run_decoder", with(args.clone(), json!({ "offset": starts.len() })))
+                .await;
+        let frames = page["frames"].as_array().unwrap();
+        assert!(!frames.is_empty(), "{page}");
+        for frame in frames {
+            assert!(frame["fields"]["can_trace"]["bits"].is_object(), "{frame}");
+            starts.push(frame["start_sample"].as_u64().unwrap());
+        }
+        if page["has_more"] == false {
+            assert_eq!(page["total_frames"], starts.len());
+            break;
+        }
+    }
+    assert!(starts.len() >= 14, "{starts:?}");
+    assert!(starts.windows(2).all(|p| p[0] < p[1]), "{starts:?}");
+}
+
+#[tokio::test]
+async fn a_page_of_traces_is_cut_to_a_bounded_size_and_says_where_to_continue() {
+    let mut engine = SessionEngine::with_defaults();
+    call_ok(&mut engine, "capture", demo_uart_capture()).await;
+    load_traced_decoder(&mut engine, 50).await;
+
+    let mut seen = 0u64;
+    let mut pages = 0;
+    loop {
+        let args = json!({ "decoder": "traced", "offset": seen });
+        let page = call_ok(&mut engine, "run_decoder", args).await;
+        assert!(page.to_string().len() < 128 * 1024, "{} bytes", page.to_string().len());
+        let frames = page["frames"].as_array().unwrap();
+        assert_eq!(page["returned_frames"], frames.len());
+        assert_eq!(page["total_frames"], 50);
+        assert_eq!(frames[0]["label"], format!("frame {seen}"));
+        seen += frames.len() as u64;
+        pages += 1;
+        if page["has_more"] == false {
+            assert!(page.get("page_limited").is_none(), "{}", page["page_limited"]);
+            break;
+        }
+        assert_eq!(page["page_limited"]["next_offset"], seen);
+    }
+    assert_eq!(seen, 50);
+    assert!(pages > 1);
+
+    // Rows without the traces are not cut.
+    let args = json!({ "decoder": "traced", "format": "compact" });
+    let compact = call_ok(&mut engine, "run_decoder", args).await;
+    assert_eq!(compact["returned_frames"], 50);
+    assert_eq!(compact["has_more"], false);
+}
+
+#[tokio::test]
+async fn a_text_search_does_not_look_inside_can_traces() {
+    let mut engine = SessionEngine::with_defaults();
+    call_ok(&mut engine, "capture", demo_uart_capture()).await;
+    load_traced_decoder(&mut engine, 2).await;
+    for (query, matches) in [("0101", 0), ("SOF", 0), ("\"id\":291", 2), ("frame 1", 1)] {
+        let args = json!({ "decoder": "traced", "query": query, "format": "summary" });
+        let found = call_ok(&mut engine, "run_decoder", args).await;
+        assert_eq!(found["total_frames"], matches, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn only_small_can_detail_results_are_cached() {
+    let mut engine = SessionEngine::with_defaults();
+    call_ok(&mut engine, "capture", demo_uart_capture()).await;
+    let args = json!({ "decoder": "traced", "limit": 1 });
+
+    load_traced_decoder(&mut engine, 3).await;
+    call_ok(&mut engine, "run_decoder", args.clone()).await;
+    assert_eq!(engine.decode_cache_stats().entries, 1);
+
+    load_traced_decoder(&mut engine, 100).await;
+    let first = call_ok(&mut engine, "run_decoder", args.clone()).await;
+    assert_eq!(engine.decode_cache_stats().entries, 0);
+    // Asking again decodes again, with the same answer.
+    assert_eq!(call_ok(&mut engine, "run_decoder", args).await, first);
+}
