@@ -19,6 +19,7 @@ Bus Badger is a modern, cross-platform (macOS + Windows + Linux) open-source log
 ├── Cargo.toml
 ├── docs/
 │   ├── research.md             # Ecosystem & DSLogic U2Basic research dossier
+│   ├── hardware-bench/         # Test bench: wiring, setup per analyzer, tests, design
 │   └── architecture.md         # This document
 ├── apps/
 │   └── desktop/                # Tauri v2 + React + TypeScript + Canvas 2D desktop UI
@@ -27,6 +28,7 @@ Bus Badger is a modern, cross-platform (macOS + Windows + Linux) open-source log
     ├── driver-api/             # LogicDriver & LogicDevice traits, DeviceCapabilities, DriverRegistry
     ├── drivers/                # Hardware & synthetic drivers (demo, dslogic, fx2lafw)
     ├── decoders/               # Tier-1 compiled Rust streaming decoders (uart, spi, i2c, can/can-fd, onewire, i2s, swd) + real-capture golden corpus
+    ├── bench/                  # `bus-badger-bench`: drives an analyzer with known signals from Raspberry Pi Pico 2 boards and checks the result
     ├── script-runtime/         # Tier-2 embedded JS hot-reload decoder & HLA engine (boa_engine)
     ├── mcp/                    # Native JSON-RPC 2.0 MCP stdio server (`bus-badger-mcp`, 17 tools) + session manager
     └── cli/                    # `bus-badger-cli` binary (devices, capture, info, edges, decoders, decode, glitches, convert, doctor, firmware, mcp)

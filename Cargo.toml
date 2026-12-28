@@ -8,6 +8,7 @@ members = [
     "crates/script-runtime",
     "crates/mcp",
     "crates/cli",
+    "crates/bench",
     "apps/desktop/src-tauri",
 ]
 
@@ -49,6 +50,10 @@ bus-badger-mcp = { path = "crates/mcp" }
 
 # Keep billion-sample .sr decompression, planar transposition, and pyramid builds fast even in `tauri dev`.
 [profile.dev.package.bus-badger-core]
+opt-level = 3
+
+# Its tests simulate and check millions of samples.
+[profile.dev.package.bus-badger-bench]
 opt-level = 3
 
 [profile.dev.package.zip]

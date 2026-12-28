@@ -1,0 +1,29 @@
+[package]
+name = "bus-badger-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Hardware-in-the-loop test bench: drives a logic analyzer with known signals from Raspberry Pi Pico 2 boards"
+
+[[bin]]
+name = "bus-badger-bench"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bus-badger-core.workspace = true
+bus-badger-decoders.workspace = true
+bus-badger-driver-api.workspace = true
+bus-badger-drivers.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# No libudev: the bench only needs USB serial ports, which it finds without it.
+serialport = { version = "4", default-features = false }
+tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

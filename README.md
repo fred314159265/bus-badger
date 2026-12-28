@@ -45,6 +45,8 @@ Bus Badger connects directly to USB logic analyzers without requiring separate s
 | **Cypress FX2LP / `fx2lafw` Analyzers** *(8-ch & 16-ch)* | 8 ch / 16 ch | Up to 24 MHz (8 ch) / 12 MHz (16 ch) | Supports inexpensive Saleae Logic clones, generic CY7C68013A boards, sigrok `fx2lafw` boards, and CWAV USBee AX/SX/DX. |
 | **Built-in Demo Simulator** | 8 ch *(16 ch in browser preview)* | Configurable | No hardware needed — generates live UART, SPI, I2C, and PWM traffic with injected glitches for instant testing. |
 
+> **Test your own analyzer:** the [hardware bench](docs/hardware-bench/README.md) checks an analyzer and Bus Badger with known signals from one or two Raspberry Pi Pico 2 boards.
+
 > **More hardware coming:** Bus Badger uses a clean pluggable driver interface. Want support for another logic analyzer? [Open an issue](https://github.com/fred314159265/bus-badger/issues) or check [TODO.md](TODO.md).
 
 ---

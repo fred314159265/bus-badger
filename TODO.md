@@ -45,6 +45,8 @@
 - [x] `demo` (multi-protocol synthetic capture with injected runt pulses)
 - [x] `dslogic` (DSLogic U2Basic & Plus via pure-Rust `nusb` + bundled MIT FPGA bitstreams)
 - [x] `fx2lafw` (Cypress FX2LP 8ch 24 MHz & 16ch 12 MHz clones)
+- [x] Hardware bench (`crates/bench`, [docs](docs/hardware-bench/README.md)): one or two Raspberry Pi Pico 2 play known signals, every captured edge, trigger and decoded frame is checked
+- [ ] First run of the hardware bench on real Picos; adjust its limits where needed
 - [ ] Real-hardware validation pass on DSLogic U2Basic & FX2LP once bench hardware is attached
 - [ ] `pico-logic` (Raspberry Pi Pico / RP2040 sigrok-pico CDC/bulk driver)
 - [ ] `kingst-la` (Kingst LA1010 / LA2016)
