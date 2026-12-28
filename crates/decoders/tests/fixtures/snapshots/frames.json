@@ -167,22 +167,22 @@
   },
   "can_nmea2000_250k_undersampled": {
     "blocks": [
-      "5821b29cb836f2f8",
-      "5b8fac596a28d8b9"
+      "518654cabfb3028e",
+      "a65cec511b0d2180"
     ],
-    "frames": 120
+    "frames": 113
   },
   "can_nmea2000_250k_undersampled@middle": {
     "blocks": [
-      "baee49a0dd929019"
+      "3347ffd0fadbe6c2"
     ],
-    "frames": 44
+    "frames": 40
   },
   "can_nmea2000_250k_undersampled@tail": {
     "blocks": [
-      "4cc9843d0ceb5d01"
+      "ae2f5736ebdf49dc"
     ],
-    "frames": 57
+    "frames": 52
   },
   "demo_can_on_spi_clk_inverted": {
     "blocks": [

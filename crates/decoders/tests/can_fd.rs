@@ -542,6 +542,13 @@ fn an_error_flag_in_the_data_phase_is_an_error_frame() {
     assert_eq!(frames[0].severity, FrameSeverity::Error);
     assert_eq!(frames[0].start_sample, starts[0]);
     assert_eq!(frames[1].fields["data"], json!([0x42]));
+    let inspected = decode_with(&store, &TIMING, &[("detail", json!("bits"))]);
+    let spans = inspected[0].fields["can_trace"]["fields"].as_array().unwrap();
+    let flag = &spans[spans.len() - 2];
+    assert_eq!(flag["name"], "Error flag");
+    assert_eq!(flag["start_sample"], frames[0].fields["flag_start_sample"]);
+    assert_eq!(spans.last().unwrap()["name"], "Error delimiter");
+    assert!(spans[spans.len() - 3]["value"].is_null());
 }
 
 #[test]
@@ -571,6 +578,9 @@ fn fd_options_are_validated_and_declared() {
     for (option, value) in [
         ("data_bitrate", json!(0)),
         ("data_bitrate", json!("fast")),
+        ("detail", json!("wide")),
+        ("fd_variant", json!("maybe")),
+        ("recovery", json!("always")),
         ("data_sample_point", json!(5.0)),
         ("data_sample_point", json!(99.0)),
     ] {
@@ -583,7 +593,7 @@ fn fd_options_are_validated_and_declared() {
 
     let meta = registry.get("can").unwrap().meta();
     let ids: Vec<&str> = meta.options.iter().map(|o| o.id.as_str()).collect();
-    assert_eq!(ids, ["bitrate", "sample_point", "data_bitrate", "data_sample_point", "invert"]);
+    assert_eq!(ids, ["bitrate", "sample_point", "data_bitrate", "data_sample_point", "invert", "detail", "fd_variant", "recovery"]);
     for option in &meta.options {
         assert!(option.choices.contains(&option.default), "{}", option.id);
     }
@@ -609,5 +619,345 @@ fn fd_options_are_validated_and_declared() {
             )
             .unwrap();
         assert_eq!(frames[0].frame_type, "can_fd_frame", "data_sample_point {choice}");
+    }
+}
+
+#[test]
+fn adaptive_retries_only_when_the_alternative_checks_out() {
+    let data: Vec<_> = (0..8).collect();
+    let reference = can_fd_reference_bits(0x123, false, true, false, 8, &data);
+    let timing = Timing {
+        sample_rate: 40_000_000,
+        nominal_bitrate: 1_000_000,
+        data_sp: 0.75,
+        ..TIMING
+    };
+    let wire = Wire::new(&reference, true);
+    let opts = [("recovery", json!("adaptive")), ("detail", json!("bits"))];
+    for offset in [10, 14, 30] {
+        let (mut store, starts) = capture_from_runs(&timing, &[wire.runs(&timing), wire.runs(&timing)]);
+        let glitch = starts[0] + 5 * 40 + offset;
+        let invert = store.sample_at(0, glitch).unwrap() == 0;
+        store.fill_range(0, glitch, glitch + 1, invert).unwrap();
+        assert_eq!(decode(&store, &timing)[0].severity, FrameSeverity::Error);
+        let frames = decode_with(&store, &timing, &opts);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].severity, FrameSeverity::Warning);
+        assert_eq!(frames[0].fields["recovered"], true);
+        assert!(frames[0].fields["original_error"].is_string());
+        assert_eq!(frames[0].fields["data"], json!(data));
+        assert_eq!(frames[1].severity, FrameSeverity::Normal);
+        assert_eq!(frames[1].start_sample, starts[1]);
+    }
+    let mut bad = wire;
+    *bad.crc_field.last_mut().unwrap() ^= 1;
+    let (store, _) = capture_from_runs(&timing, &[bad.runs(&timing)]);
+    let frames = decode_with(&store, &timing, &opts);
+    let frame = &frames[0];
+    assert_eq!(frame.frame_type, "crc_error");
+    assert!(!frame.fields.contains_key("recovered"));
+    let crc = frame.fields["can_trace"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "CRC")
+        .unwrap();
+    assert!(crc["issue"].is_string());
+    assert!(crc["error_sample"].is_null());
+    assert_eq!(crc["value"], frame.fields["crc"]);
+}
+
+#[test]
+fn non_iso_crc_uses_zero_seed_and_omits_count() {
+    for (dlc, len) in [(0, 0), (8, 8), (10, 16), (11, 20), (15, 64)] {
+        let data = payload(len, 10);
+        let reference = can_fd_reference_bits(0x123, false, true, true, dlc, &data);
+        let mut wire = Wire::new(&reference, true);
+        // Cancel the reference divider's ISO seed before dividing the stuffed head.
+        let mut input = wire.head.clone();
+        input[0] ^= 1;
+        let crc = if len <= 16 {
+            reference_crc_fd(&input, &CAN_FD_CRC17_GENERATOR)
+        } else {
+            reference_crc_fd(&input, &CAN_FD_CRC21_GENERATOR)
+        };
+        wire.crc_field.clear();
+        let mut last = *wire.head.last().unwrap();
+        for idx in 0..reference.crc_bits {
+            if idx % 4 == 0 {
+                wire.crc_field.push(last ^ 1);
+            }
+            last = ((crc >> (reference.crc_bits - 1 - idx)) & 1) as u8;
+            wire.crc_field.push(last);
+        }
+        let (store, _) = capture_from_runs(&TIMING, &[wire.runs(&TIMING)]);
+        let frames = decode_with(
+            &store,
+            &TIMING,
+            &[("fd_variant", json!("non_iso")), ("detail", json!("fields"))],
+        );
+        let f = &frames[0];
+        assert_eq!(f.severity, FrameSeverity::Normal);
+        assert_eq!(f.fields["crc"], crc);
+        assert_eq!(f.fields["fd_variant"], "non_iso");
+        assert!(!f.fields.contains_key("stuff_count_ok"));
+        assert!(f.fields["can_trace"]["bits"].is_null());
+        assert!(!f.fields["can_trace"]["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "SBC"));
+        assert_ne!(decode(&store, &TIMING)[0].severity, FrameSeverity::Normal);
+    }
+}
+
+#[test]
+fn inspect_wire_bits_and_cut_frame() {
+    let data = payload(64, 7);
+    let reference = can_fd_reference_bits(0x1abcdef, true, true, false, 15, &data);
+    let wire = Wire::new(&reference, true);
+    let runs = wire.runs(&TIMING);
+    let (store, starts) = capture_from_runs(&TIMING, std::slice::from_ref(&runs));
+    assert!(!decode(&store, &TIMING)[0].fields.contains_key("can_trace"));
+    let frames = decode_with(
+        &store,
+        &TIMING,
+        &[("detail", json!("bits")), ("data_sample_point", json!(80))],
+    );
+    let f = &frames[0];
+    let trace = &f.fields["can_trace"];
+    let spans = trace["fields"].as_array().unwrap();
+    assert_eq!(spans[0]["start_sample"], starts[0]);
+    assert_eq!(spans.last().unwrap()["end_sample"], f.end_sample);
+    assert!(spans
+        .windows(2)
+        .all(|p| p[0]["end_sample"] == p[1]["start_sample"]));
+    assert!(spans.iter().any(|s| s["name"] == "D63" && s["value"] == data[63]));
+    let bits = &trace["bits"];
+    let samples = bits["samples"].as_array().unwrap();
+    let values: String = runs.iter().map(|(b, _)| char::from(b'0' + b)).collect();
+    assert_eq!(bits["values"], values);
+    assert_eq!(samples.len(), runs.len());
+    assert_eq!(
+        bits["kinds"].as_str().unwrap().matches('s').count(),
+        reference.stuff_bits
+    );
+    assert_eq!(bits["kinds"].as_str().unwrap().matches('f').count(), 7);
+    let mut pos = starts[0] as f64;
+    for (i, (_, width)) in runs.iter().enumerate() {
+        let fast = i > wire.brs_index && i <= wire.head.len() + wire.crc_field.len();
+        assert_eq!(samples[i], pos as u64 + if fast { 8 } else { 30 });
+        assert_eq!(
+            bits["phases"].as_str().unwrap().as_bytes()[i],
+            if fast { b'D' } else { b'N' }
+        );
+        pos += width;
+    }
+    let cut = starts[0] + 1800;
+    let req = DecodeRequest::new()
+        .with_channel("rx", 0)
+        .with_range(None, Some(cut));
+    assert!(default_registry().decode("can", &store, &req).unwrap().is_empty());
+    let partial = default_registry()
+        .decode("can", &store, &req.with_option("detail", json!("fields")))
+        .unwrap();
+    assert_eq!(partial.len(), 1);
+    assert_eq!(partial[0].frame_type, "truncated_frame");
+    assert_eq!(partial[0].end_sample, cut);
+    assert_eq!(partial[0].severity, FrameSeverity::Warning);
+    assert!(partial[0].fields["can_trace"]["fields"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["issue"]
+        .is_string());
+}
+
+#[test]
+fn a_corrupt_frame_cannot_swallow_the_next_sof() {
+    let reference = can_fd_reference_bits(0x123, false, false, false, 8, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    let fd = Wire::new(&reference, false).runs(&TIMING);
+    let classic = classic_frame_runs(0x555, &[0xA5], &TIMING);
+    for head in [&classic, &fd] {
+        for bit in 1..head.len() - 10 {
+            let mut pieces = head.clone();
+            pieces[bit].0 ^= 1;
+            pieces.push((1, 120.0)); // minimum three-bit intermission
+            let next = 560 + pieces.len() as u64 * 40 + 80;
+            pieces.extend_from_slice(&fd);
+            let (store, _) = capture_from_runs(&TIMING, &[pieces]);
+            for mode in ["strict", "adaptive"] {
+                let frames = decode_with(&store, &TIMING, &[("recovery", json!(mode))]);
+                assert!(
+                    frames.iter().any(|f| f.start_sample == next
+                        && f.severity == FrameSeverity::Normal
+                        && f.fields["id"] == 0x123),
+                    "{mode}, {} bits, flipped {bit}, got {:?}",
+                    head.len(),
+                    frames
+                        .iter()
+                        .map(|f| (&f.frame_type, f.start_sample))
+                        .collect::<Vec<_>>()
+                );
+                assert!(!frames.iter().any(|f| f.fields.contains_key("recovered")));
+            }
+        }
+    }
+}
+
+#[test]
+fn late_ack_after_two_recessive_delimiter_bits() {
+    let reference = can_fd_reference_bits(0x123, false, true, false, 8, &[1; 8]);
+    let frame = decode_one(&reference, true, |wire| wire.ack = vec![1, 0]);
+    assert_eq!(frame.severity, FrameSeverity::Normal);
+    assert_eq!(frame.fields["ack"], true);
+    assert_eq!(frame.fields["long_crc_delimiter"], true);
+}
+
+#[test]
+fn isolated_sample_at_each_wire_position_and_real_nack() {
+    let timing = Timing {
+        sample_rate: 40_000_000,
+        nominal_bitrate: 1_000_000,
+        data_sp: 0.75,
+        ..TIMING
+    };
+    let data: Vec<_> = (0..8).collect();
+    let reference = can_fd_reference_bits(0x123, false, true, false, 8, &data);
+    let mut wire = Wire::new(&reference, true);
+    let opts = [("detail", json!("bits")), ("recovery", json!("adaptive"))];
+    let (mut store, _) = capture_from_runs(&timing, &[wire.runs(&timing)]);
+    let baseline = decode_with(&store, &timing, &opts);
+    let trace = &baseline[0].fields["can_trace"];
+    for sample in trace["bits"]["samples"].as_array().unwrap() {
+        let pos = sample.as_u64().unwrap();
+        let level = store.sample_at(0, pos).unwrap() != 0;
+        store.fill_range(0, pos, pos + 1, !level).unwrap();
+        let frames = decode_with(&store, &timing, &opts);
+        assert_eq!(frames.len(), 1, "sample {pos}");
+        let f = &frames[0];
+        assert_eq!(f.fields.get("data"), Some(&json!(data)), "sample {pos}");
+        assert_eq!(f.fields["crc_ok"], true);
+        assert_eq!(f.fields["ack"], true, "sample {pos}");
+        assert_eq!(f.fields["form_ok"], true);
+        // A resync can place the strict sample outside the injected pulse.
+        // Only insist on a recovery warning where strict sampling actually failed.
+        let strict = decode(&store, &timing);
+        if strict.first().is_none_or(|f| f.severity != FrameSeverity::Normal) {
+            assert_eq!(f.severity, FrameSeverity::Warning, "sample {pos}");
+            assert_eq!(f.fields["recovered"], true);
+        }
+        store.fill_range(0, pos, pos + 1, level).unwrap();
+    }
+    wire.ack = vec![1];
+    let (store, _) = capture_from_runs(&timing, &[wire.runs(&timing)]);
+    let frames = decode_with(&store, &timing, &opts);
+    assert_eq!(frames[0].fields["ack"], false);
+    assert!(!frames[0].fields.contains_key("recovered"));
+}
+
+#[test]
+fn nack_followed_by_active_error_flag_is_not_a_late_ack() {
+    for brs in [true, false] {
+        let reference = can_fd_reference_bits(0x123, false, brs, false, 8, &[1; 8]);
+        let mut wire = Wire::new(&reference, brs);
+        wire.ack = vec![1];
+        wire.ack_delimiter = 0;
+        wire.eof[..5].fill(0);
+        let (store, _) = capture_from_runs(&TIMING, &[wire.runs(&TIMING)]);
+        for recovery in ["strict", "adaptive"] {
+            let frames = decode_with(
+                &store,
+                &TIMING,
+                &[("recovery", json!(recovery)), ("detail", json!("bits"))],
+            );
+            let f = &frames[0];
+            assert_eq!(f.fields["ack"], false);
+            assert_eq!(f.fields["long_ack"], false);
+            assert!(!f.fields.contains_key("long_crc_delimiter"));
+            assert!(f.fields["can_trace"]["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == "ACK" && s["issue"].is_string()));
+        }
+    }
+}
+
+#[test]
+fn wire_trace_matches_decoded_values_on_hardware_including_recovered_stuff() {
+    let mut recovered = false;
+    for name in common::golden_names() {
+        let golden = common::load_golden(&name);
+        if golden.decoder != "can" {
+            continue;
+        }
+        let capture = common::load_capture(&golden.capture);
+        let req = common::request_for(&golden).with_option("detail", json!("bits"));
+        for frame in default_registry().decode("can", &capture, &req).unwrap() {
+            let f = &frame.fields;
+            if !f.contains_key("crc") {
+                continue;
+            }
+            let trace = &f["can_trace"];
+            recovered |= trace["bits"]["kinds"].as_str().unwrap().contains('r');
+            let value = |name: &str| {
+                trace["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|s| s["name"] == name)
+                    .unwrap()["value"]
+                    .as_u64()
+                    .unwrap()
+            };
+            let id = if f["extended"] == true {
+                (value("ID") << 18) | value("ID_EXT")
+            } else {
+                value("ID")
+            };
+            assert_eq!(f["id"], id);
+            assert_eq!(f["dlc"], value("DLC"));
+            assert_eq!(f["crc"], value("CRC"));
+            for (i, b) in f["data"].as_array().unwrap().iter().enumerate() {
+                assert_eq!(
+                    *b,
+                    value(&format!("D{i}")),
+                    "{name} at sample {}",
+                    frame.start_sample
+                );
+            }
+        }
+    }
+    assert!(recovered);
+}
+
+#[test]
+fn malformed_length_cannot_borrow_bits_from_another_frame() {
+    let data: Vec<_> = (0..8).collect();
+    let reference = can_fd_reference_bits(0x123, false, false, false, 8, &data);
+    let runs = Wire::new(&reference, false).runs(&TIMING);
+    let mut damaged = runs.clone();
+    damaged[reference.brs_index + 5].0 ^= 1; // DLC 8 -> 9 (12 bytes)
+    damaged.push((1, 120.0));
+    let next = 560 + runs.len() as u64 * 40 + 120;
+    damaged.extend(runs);
+    let (store, _) = capture_from_runs(&TIMING, &[damaged]);
+    for end in [Some(next + 400), None] {
+        let request = DecodeRequest::new()
+            .with_channel("rx", 0)
+            .with_range(None, end)
+            .with_option("detail", json!("bits"));
+        let frames = default_registry().decode("can", &store, &request).unwrap();
+        assert_eq!(frames.len(), 2, "window {end:?}");
+        let f = &frames[0];
+        assert_eq!(f.severity, FrameSeverity::Error);
+        assert!(f.end_sample <= next);
+        assert!(f.fields["can_trace"]["bits"]["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s.as_u64().unwrap() < next));
+        assert_eq!(frames[1].start_sample, next);
     }
 }
