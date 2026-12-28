@@ -27,6 +27,8 @@ export function captureToastMessage(
       return `Stopped — kept ${summary}`;
     case "hardware_limit":
       return `Hardware sample counter limit reached — saved ${summary}`;
+    case "short_capture":
+      return `Device stored fewer samples than requested — saved ${summary}`;
     case "usb_error":
       return `USB transfer failed mid-capture — kept ${summary}`;
     case "usb_timeout":
@@ -37,6 +39,24 @@ export function captureToastMessage(
       return `Device disconnected mid-capture — kept ${summary}`;
     default:
       return `Captured ${summary}`;
+  }
+}
+
+/** Warning for a capture opened from a file whose device cut it short, or `null`. */
+export function endedEarlyWarning(stopReason: string | null | undefined): string | null {
+  switch (stopReason) {
+    case "short_capture":
+      return "This capture is incomplete: the device stored fewer samples than requested";
+    case "usb_error":
+      return "This capture is incomplete: a USB transfer failed";
+    case "usb_timeout":
+      return "This capture is incomplete: the device stopped sending data";
+    case "stream_overflow":
+      return "This capture is incomplete: the host could not keep up with the device";
+    case "device_disconnected":
+      return "This capture is incomplete: the device was disconnected";
+    default:
+      return null;
   }
 }
 

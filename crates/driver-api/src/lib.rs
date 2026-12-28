@@ -210,6 +210,9 @@ pub mod stop_reason {
     pub const USER_STOPPED: &str = "user_stopped";
     /// A continuous capture reached the device's own sample-counter limit.
     pub const HARDWARE_LIMIT: &str = "hardware_limit";
+    /// The device itself stored fewer samples than requested, e.g. its on-board memory
+    /// filled up because the signals did not compress enough.
+    pub const SHORT_CAPTURE: &str = "short_capture";
     /// A USB transfer failed after samples had already been received.
     pub const USB_ERROR: &str = "usb_error";
     /// The device stopped sending data after samples had already been received.
@@ -236,6 +239,7 @@ pub mod stop_reason {
             MEMORY_LIMIT => "the host memory limit was reached",
             USER_STOPPED => "the capture was stopped on request",
             HARDWARE_LIMIT => "the device reached its maximum sample count",
+            SHORT_CAPTURE => "the device stored fewer samples than requested",
             USB_ERROR => "a USB transfer failed part-way through the capture",
             USB_TIMEOUT => "the device stopped sending data part-way through the capture",
             STREAM_OVERFLOW => {

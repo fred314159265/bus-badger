@@ -7,6 +7,7 @@ import {
   type RecoverableCapture,
 } from "../backend/api";
 import type { CaptureTab } from "../types/studio";
+import { appendWarnings, toastDurationMs } from "../utils/captureMessages";
 import { hydrateLoadedSrFromSummary } from "./tabFactory";
 
 interface CaptureRecoveryDeps {
@@ -68,6 +69,7 @@ export function useCaptureRecovery(deps: CaptureRecoveryDeps) {
   );
 
   const restoreAll = useCallback(async () => {
+    const warnings: string[] = [];
     const failures = await forEachOffered(offered, async (capture) => {
       const { openTab, onLoadStart, onLoadEnd, scheduleBackgroundGlitchScan } = depsRef.current;
       const id = `tab-file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -75,6 +77,7 @@ export function useCaptureRecovery(deps: CaptureRecoveryDeps) {
       try {
         const loaded = await restoreCapture(capture.id, id);
         const { tab } = await hydrateLoadedSrFromSummary(id, capture.title, undefined, loaded);
+        warnings.push(...(loaded.warnings ?? []).map((w) => `${capture.title}: ${w}`));
         openTab({ ...tab, dirty: true });
         scheduleBackgroundGlitchScan(tab);
       } catch (err) {
@@ -86,12 +89,17 @@ export function useCaptureRecovery(deps: CaptureRecoveryDeps) {
     });
     if (failures === null) return;
     const restored = offered.length - failures.length;
-    depsRef.current.notify(
+    const message =
       failures.length > 0
         ? `Could not restore ${failures.join("; ")}`
-        : `Restored ${restored} unsaved ${restored === 1 ? "capture" : "captures"} — save to keep`,
+        : `Restored ${restored} unsaved ${restored === 1 ? "capture" : "captures"} — save to keep`;
+    depsRef.current.notify(
+      appendWarnings(message, warnings),
       // Titles are the user's own words.
-      { reportTelemetry: false, durationMs: failures.length > 0 ? 8_000 : 4_000 }
+      {
+        reportTelemetry: false,
+        durationMs: Math.max(failures.length > 0 ? 8_000 : 4_000, toastDurationMs(null, warnings)),
+      }
     );
   }, [forEachOffered, offered]);
 

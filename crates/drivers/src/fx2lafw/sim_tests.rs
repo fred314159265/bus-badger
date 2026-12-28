@@ -1667,3 +1667,65 @@ fn a_narrower_capture_than_the_device_allows_is_reported_unless_chosen() {
     assert!(warnings(0x608D, 12_000_000, vec![]).is_empty());
     assert!(warnings(0x608C, 24_000_000, vec![]).is_empty());
 }
+
+#[test]
+fn a_16_bit_trigger_keeps_every_byte_however_the_stream_is_split() {
+    use crate::fx2lafw::protocol::{Fx2SampleUnpacker, Fx2SoftTrigger};
+    use bus_badger_core::{CaptureStore, TriggerCondition, TriggerSpec, TriggerStage};
+
+    // D15 rises at sample 5; the other bits tell every sample apart.
+    let samples: Vec<u16> = (0..12u16).map(|i| (i * 0x0111) | (u16::from(i >= 5) << 15)).collect();
+    let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let spec = TriggerSpec {
+        stages: vec![TriggerStage {
+            conditions: [(15, TriggerCondition::Rising)].into_iter().collect(),
+            repeat_count: 1,
+        }],
+        pre_trigger_ratio: 0.5,
+    };
+    for first in 0..=bytes.len() {
+        for second in first..=bytes.len() {
+            let mut store = CaptureStore::with_default_channels(1_000_000, 16).unwrap();
+            let mut unpacker = Fx2SampleUnpacker::new(16, true, None);
+            let mut trigger = Fx2SoftTrigger::new(&spec, true, Some(12), 1_000_000);
+            for part in [&bytes[..first], &bytes[first..second], &bytes[second..]] {
+                trigger.process_bytes(part, &mut unpacker, &mut store).unwrap();
+            }
+            let trigger_at = store.trigger_sample().unwrap() as usize;
+            let got: Vec<u16> = (0..store.sample_count())
+                .map(|i| {
+                    (0..16).fold(0, |word, ch| {
+                        let bits = store.channel_words(ch).unwrap();
+                        word | (((bits[(i / 64) as usize] >> (i % 64)) & 1) as u16) << ch
+                    })
+                })
+                .collect();
+            assert_eq!(got, samples[5 - trigger_at..], "split at {first} and {second}");
+        }
+    }
+}
+
+#[test]
+fn a_tiny_capture_still_contains_its_trigger() {
+    use crate::fx2lafw::protocol::{Fx2SampleUnpacker, Fx2SoftTrigger};
+    use bus_badger_core::{CaptureStore, TriggerCondition, TriggerSpec, TriggerStage};
+
+    let spec = TriggerSpec {
+        stages: vec![TriggerStage {
+            conditions: [(0, TriggerCondition::Rising)].into_iter().collect(),
+            repeat_count: 1,
+        }],
+        pre_trigger_ratio: 0.9,
+    };
+    let bytes: Vec<u8> = (0..40).map(|i| u8::from(i >= 20)).collect();
+    for target in 1..=12 {
+        let mut store = CaptureStore::with_default_channels(1_000_000, 8).unwrap();
+        let mut unpacker = Fx2SampleUnpacker::new(8, false, Some(target));
+        let mut trigger = Fx2SoftTrigger::new(&spec, false, Some(target), 1_000_000);
+        trigger.process_bytes(&bytes, &mut unpacker, &mut store).unwrap();
+        assert_eq!(store.sample_count(), target);
+        let at = store.trigger_sample().unwrap();
+        assert!(at < target, "{target} samples, trigger at {at}");
+        assert_eq!(store.sample_at(0, at).unwrap(), 1, "{target} samples");
+    }
+}

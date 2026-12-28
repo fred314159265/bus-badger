@@ -153,6 +153,33 @@ pub fn encode_ctl_rd_pre(dest: u8, offset: u16, size: u8) -> [u8; 4] {
     [dest, off[0], off[1], size]
 }
 
+/// An on/off driver option, or `None` when it is not set. Clients send these as a bool, a
+/// number or text (the CLI turns `key=1` into a number), so all three are understood; a value
+/// that is none of them is an error rather than a silent "off".
+fn switch_option(config: &CaptureConfig, key: &str) -> Result<Option<bool>> {
+    let Some(value) = config.options.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let text = match value.as_f64() {
+        Some(1.0) => "1".to_string(),
+        Some(0.0) => "0".to_string(),
+        _ => value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_ascii_lowercase),
+    };
+    match text.as_str() {
+        "true" | "1" => Ok(Some(true)),
+        "false" | "0" => Ok(Some(false)),
+        // The glitch filter is documented by the shortest pulse it removes.
+        "1t" if key == "filter" => Ok(Some(true)),
+        "none" if key == "filter" => Ok(Some(false)),
+        _ => Err(DriverError::InvalidConfig(format!(
+            "DSLogic option `{key}` cannot be {value}: use {}",
+            if key == "filter" { "\"none\" or \"1t\"" } else { "true or false" }
+        ))),
+    }
+}
+
 /// Largest share of the per-channel on-board memory that can hold pre-trigger samples.
 fn max_trigger_percent(stream: bool) -> u64 {
     if stream {
@@ -168,17 +195,17 @@ fn pre_trigger_samples(spec: &TriggerSpec, span: u64, max_ratio: f32) -> u64 {
     ((percent / 100.0) * (span as f64)) as u64
 }
 
-/// The trigger position to program: the requested pre-trigger samples within what the
+/// The trigger position to program: the requested share of `span` samples within what the
 /// hardware can do, in whole 64-sample units (at least one).
 fn pre_trigger_position(
     trigger: Option<&TriggerSpec>,
-    limit_samples: u64,
+    span: u64,
     hw_channel_depth: u64,
     stream: bool,
 ) -> u64 {
     let max_ratio = DS_MAX_TRIG_PERCENT as f32 / 100.0;
     let mut tpos = trigger
-        .map_or(0, |t| pre_trigger_samples(t, limit_samples, max_ratio))
+        .map_or(0, |t| pre_trigger_samples(t, span, max_ratio))
         .max(DSLOGIC_ATOMIC_SAMPLES);
     let max_tpos = hw_channel_depth * max_trigger_percent(stream) / 100;
     if max_tpos >= DSLOGIC_ATOMIC_SAMPLES {
@@ -231,29 +258,22 @@ impl DsLogicCapturePlan {
             ));
         }
 
-        let internal_test = config
-            .options
-            .get("internal_test")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let filter_1t = config
-            .options
-            .get("filter")
-            .and_then(|v| v.as_str())
-            .map(|s| matches!(s.to_ascii_lowercase().as_str(), "1t" | "1" | "true"))
-            .or_else(|| config.options.get("filter_1t").and_then(|v| v.as_bool()))
-            .unwrap_or(false);
-        let external_clock = config
-            .options
-            .get("external_clock")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let clock_falling_edge = config
-            .options
-            .get("clock_edge")
-            .and_then(|v| v.as_str())
-            .map(|s| s.eq_ignore_ascii_case("falling"))
-            .unwrap_or(false);
+        let internal_test = switch_option(config, "internal_test")?.unwrap_or(false);
+        let older_name = switch_option(config, "filter_1t")?;
+        let filter_1t = switch_option(config, "filter")?.or(older_name).unwrap_or(false);
+        let external_clock = switch_option(config, "external_clock")?.unwrap_or(false);
+        let clock_falling_edge = match config.options.get("clock_edge") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(v) => match v.as_str().map(str::to_ascii_lowercase).as_deref() {
+                Some("rising") => false,
+                Some("falling") => true,
+                _ => {
+                    return Err(DriverError::InvalidConfig(format!(
+                        "DSLogic option `clock_edge` cannot be {v}: use \"rising\" or \"falling\""
+                    )))
+                }
+            },
+        };
         let trigger_timeout_ms = trigger_timeout_option(config);
 
         let effective_mode = if internal_test {
@@ -346,10 +366,17 @@ impl DsLogicCapturePlan {
             4
         };
 
+        // An open-ended capture has no length to take the pre-trigger ratio of; like the
+        // fx2lafw driver, read the ratio as a share of one second.
+        let pre_trigger_span = if config.continuous {
+            config.sample_rate
+        } else {
+            limit_samples
+        };
         let setting = DslSetting::from_plan_fields(
             &channel_mode,
             config.sample_rate,
-            limit_samples,
+            pre_trigger_span,
             actual_samples,
             hw_channel_depth,
             ch_num as usize,
@@ -399,17 +426,10 @@ impl DsLogicCapturePlan {
             ));
         }
         if let Some(spec) = config.trigger.as_ref().filter(|t| !t.stages.is_empty()) {
-            // An open-ended capture has no length to take a ratio of; like the fx2lafw driver,
-            // read the ratio as a share of one second.
-            let span = if config.continuous {
-                config.sample_rate
-            } else {
-                limit_samples
-            };
-            let requested = pre_trigger_samples(spec, span, 1.0);
+            let requested = pre_trigger_samples(spec, pre_trigger_span, 1.0);
             let actual = pre_trigger_position(
                 Some(spec),
-                limit_samples,
+                pre_trigger_span,
                 hw_channel_depth,
                 channel_mode.stream,
             );
@@ -421,10 +441,11 @@ impl DsLogicCapturePlan {
                     format!(
                         "in {} mode the {} keeps at most {max_percent}% of its on-board memory per \
                          channel ({max_samples} samples here) as pre-trigger. Lower \
-                         pre_trigger_ratio or the sample count, or enable fewer channels, to get \
+                         pre_trigger_ratio or the sample {}, or enable fewer channels, to get \
                          the full pre-trigger window.",
                         if channel_mode.stream { "stream" } else { "buffer" },
-                        profile.model
+                        profile.model,
+                        if config.continuous { "rate" } else { "count" }
                     )
                 } else {
                     format!(
@@ -504,7 +525,7 @@ impl DslSetting {
     pub fn from_plan_fields(
         channel_mode: &DsLogicChannelMode,
         sample_rate: u64,
-        limit_samples: u64,
+        pre_trigger_span: u64,
         actual_samples: u64,
         hw_channel_depth: u64,
         enabled_channel_count: usize,
@@ -583,7 +604,7 @@ impl DslSetting {
 
         // Pre-trigger position (`dsl.c:1100-1108`)
         let tpos_u32 =
-            pre_trigger_position(trigger, limit_samples, hw_channel_depth, channel_mode.stream)
+            pre_trigger_position(trigger, pre_trigger_span, hw_channel_depth, channel_mode.stream)
                 as u32;
         let tpos_l = tpos_u32 as u16;
         let tpos_h = (tpos_u32 >> 16) as u16;
