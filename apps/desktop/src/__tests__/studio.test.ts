@@ -2037,6 +2037,9 @@ describe("I2S, SWD, CAN FD, and I2C filter decoder schemas and radix formatting"
       data_bitrate: 2_000_000,
       data_sample_point: 75.0,
       invert: false,
+      detail: "summary",
+      fd_variant: "iso",
+      recovery: "strict",
     });
     expect(getDefaultDecoderOptions("i2c")).toEqual({ glitch_filter_ns: 0 });
     expect(getNativeRowLabels("i2s", "I2S")).toEqual(["I2S Left", "I2S Right"]);

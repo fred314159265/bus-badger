@@ -159,6 +159,89 @@ async function openEditSaveClose(): Promise<{ sessionId: string; saved: any }> {
 }
 
 describe("opening a saved capture", () => {
+  it("saves the CAN status row switch per decoder without rerunning the decoder", async () => {
+    installSrFile(JSON.stringify({
+      ...SAVED_SESSION,
+      analyzers: [0, 1].map((rx) => ({
+        ...SAVED_SESSION.analyzers[0], id: `can${rx}`, name: `CAN${rx}`, decoderId: "can", channels: { rx },
+      })),
+    }));
+    fakeBackend.on("run_native_decoder", () => ({
+      elapsed_ms: 1,
+      frames: [{
+        start_sample: 5000, end_sample: 7000, frame_type: "crc_error", label: "CRC ERR",
+        fields: { crc_ok: false }, row: 0, severity: "error",
+      }],
+    }));
+    const view = render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /Open \.sr Capture/ }));
+    await screen.findByRole("tab", { name: /bench\.sr/ });
+    fireEvent.click(screen.getByRole("button", { name: "Protocol Analyzers" }));
+    const openSettings = () => {
+      for (const button of screen.getAllByTitle("Configure pins and decoder options")) {
+        fireEvent.click(button);
+      }
+      return screen.getAllByRole("switch", { name: "Error & status row" });
+    };
+    const heights = () => Array.from(view.container.querySelectorAll<HTMLElement>(".decoder-row-gutter"), r => r.style.height);
+    const switches = openSettings();
+    expect(heights()).toEqual(["40px", "40px"]);
+    fireEvent.click(switches[0]);
+    expect(heights()).toEqual(["25px", "40px"]);
+    expect(fakeBackend.callsTo("run_native_decoder")).toHaveLength(2);
+    fireEvent.keyDown(document.body, { key: "s", ctrlKey: true });
+    await waitFor(() => expect(fakeBackend.callsTo("save_sr_file")).toHaveLength(1));
+    const saved = fakeBackend.lastCall("save_sr_file")!.args.sessionJson;
+    expect(JSON.parse(saved).analyzers[0].options).not.toHaveProperty("showCanStatusRow");
+    view.unmount();
+    installSrFile(saved);
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /Open \.sr Capture/ }));
+    await screen.findByRole("tab", { name: /bench\.sr/ });
+    fireEvent.click(screen.getByRole("button", { name: "Protocol Analyzers" }));
+    expect(openSettings().map(el => el.getAttribute("aria-checked"))).toEqual(["false", "true"]);
+  });
+
+  it("selects a partly visible CAN frame in place and still navigates from the frames list", async () => {
+    const viewport = { startSample: 6000, endSample: 6500 };
+    installSrFile(JSON.stringify({
+      ...SAVED_SESSION,
+      channels: SAVED_SESSION.channels.map((c) => ({ ...c, groupId: null, visible: c.index === 0 })),
+      groups: [],
+      analyzers: [{
+        ...SAVED_SESSION.analyzers[0], id: "can0", name: "CAN", decoderId: "can", channels: { rx: 0 },
+      }],
+      viewport,
+    }));
+    fakeBackend.on("run_native_decoder", () => ({
+      elapsed_ms: 1,
+      frames: [5500, 25000].map((start, i) => ({
+        start_sample: start, end_sample: start + 5000, frame_type: "can_fd_frame",
+        label: i ? "0x456 FD" : "0x123 FD", fields: { fd: true }, row: 0, severity: "normal",
+      })),
+    }));
+    fakeBackend.on("inspect_can_frame", () => null);
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /Open \.sr Capture/ }));
+    const waveform = await screen.findByRole("application", { name: /Waveform/ });
+    fireEvent.mouseDown(waveform, { clientX: 120, clientY: 48 });
+    await waitFor(() => expect(fakeBackend.lastCall("inspect_can_frame")?.args.start).toBe(5500));
+    const saveView = async () => {
+      const before = fakeBackend.callsTo("save_sr_file").length;
+      fireEvent.keyDown(document.body, { key: "s", ctrlKey: true });
+      await waitFor(() => expect(fakeBackend.callsTo("save_sr_file")).toHaveLength(before + 1));
+      return JSON.parse(fakeBackend.lastCall("save_sr_file")!.args.sessionJson).viewport;
+    };
+    expect(await saveView()).toEqual(viewport);
+    fireEvent.click(screen.getByTitle(/Toggle Protocol Frames/));
+    fireEvent.click(await screen.findByRole("row", { name: /0x123 FD/ }));
+    expect(await saveView()).toEqual(viewport);
+    fireEvent.click(await screen.findByRole("row", { name: /0x456 FD/ }));
+    const moved = await saveView();
+    expect(moved.startSample).toBeLessThan(27500);
+    expect(moved.endSample).toBeGreaterThan(27500);
+  });
+
   it("shows what the loader could not take from the file", async () => {
     installSrFile("");
     fakeBackend.on("load_sr_file", (args) => ({

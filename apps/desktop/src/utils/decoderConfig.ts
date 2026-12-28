@@ -223,8 +223,11 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
       },
       {
         id: "sample_point",
-        label: "Sample Point",
-        kind: "select",
+        label: "Sample Point (%)",
+        kind: "number",
+        min: 10,
+        max: 95,
+        step: 0.1,
         defaultValue: 75.0,
         choices: [
           { label: "62.5%", value: 62.5 },
@@ -252,8 +255,11 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
       },
       {
         id: "data_sample_point",
-        label: "FD Data Sample Point",
-        kind: "select",
+        label: "FD Data Sample Point (%)",
+        kind: "number",
+        min: 10,
+        max: 95,
+        step: 0.1,
         defaultValue: 75.0,
         choices: [
           { label: "62.5%", value: 62.5 },
@@ -268,6 +274,37 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
         label: "Invert Polarity",
         kind: "boolean",
         defaultValue: false,
+      },
+      {
+        id: "detail",
+        label: "Trace Detail",
+        kind: "select",
+        defaultValue: "summary",
+        choices: [
+          { label: "Summary (Fast)", value: "summary" },
+          { label: "Fields", value: "fields" },
+          { label: "Fields + Bits", value: "bits" },
+        ],
+      },
+      {
+        id: "fd_variant",
+        label: "FD Variant",
+        kind: "select",
+        defaultValue: "iso",
+        choices: [
+          { label: "ISO 11898-1", value: "iso" },
+          { label: "Non-ISO (Bosch)", value: "non_iso" },
+        ],
+      },
+      {
+        id: "recovery",
+        label: "Error Recovery",
+        kind: "select",
+        defaultValue: "strict",
+        choices: [
+          { label: "Strict", value: "strict" },
+          { label: "Adaptive Retry", value: "adaptive" },
+        ],
       },
     ],
   },

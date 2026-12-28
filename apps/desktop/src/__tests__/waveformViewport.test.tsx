@@ -235,6 +235,141 @@ describe("waveform pointer", () => {
   });
 });
 
+describe("decoder frame navigation", () => {
+  const next = (name = "I2C0") => screen.getByRole("button", { name: `Next frame on ${name}` });
+  const prev = (name = "I2C0") => screen.getByRole("button", { name: `Previous frame on ${name}` });
+
+  it.each([["MacIntel", "Option"], ["Win32", "Alt"]])(
+    "shows a short frame tooltip with platform shortcuts on %s",
+    async (platform, modifier) => {
+      const platformSpy = vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+      try {
+        const view = await mount({ selectedFrameId: "i2c-d1" });
+        expect(next().title).toBe([
+          "Next frame",
+          `${modifier}-click — Fit frame`,
+          "Shift-click — Next warning or error",
+          `Shift+${modifier}-click — Fit next warning or error`,
+        ].join("\n"));
+        await view.update({ selectedFrameId: "i2c-p" });
+        expect(next().title).toBe("Next frame");
+        expect(prev().title).toContain("Shift-click — Previous warning or error");
+      } finally {
+        platformSpy.mockRestore();
+      }
+    }
+  );
+
+  it("steps through point events, keeps an in-view selection still and skips to issues with Shift", async () => {
+    const view = await mount({ selectedFrameId: "i2c-d0" });
+    fireEvent.click(next());
+    await view.update({ selectedFrameId: "i2c-sr" });
+    fireEvent.click(prev());
+    fireEvent.click(next(), { shiftKey: true });
+    await view.update({ selectedFrameId: "i2c-bad" });
+    fireEvent.click(next(), { shiftKey: true });
+    await view.update({ selectedFrameId: "i2c-p" });
+    fireEvent.click(prev(), { shiftKey: true });
+    expect((next() as HTMLButtonElement).disabled).toBe(true);
+    expect(view.events).toEqual([
+      ["onSelectFrame", "i2c-sr"],
+      ["onSelectFrame", "i2c-d0"],
+      ["onSelectFrame", "i2c-bad"],
+      ["onSelectFrame", "i2c-warn"],
+      ["onSelectFrame", "i2c-warn"],
+    ]);
+  });
+
+  it("navigates from a gap after a manual pan and preserves zoom in both directions", async () => {
+    const tab = busyTab({ viewport: { startSample: 1265, endSample: 1269 } });
+    const view = await mount({ tab, selectedFrameId: "i2c-warn" });
+    fireEvent.click(next());
+    fireEvent.click(prev());
+    expect(view.events[0]).toEqual(["onSelectFrame", "i2c-d0"]);
+    expect(view.events[2]).toEqual(["onSelectFrame", "i2c-addr"]);
+    for (const [event, edge] of [[1, 1270], [3, 1060]]) {
+      const [name, start, end, record] = view.events[event];
+      expect(name).toBe("onViewportChange");
+      expect(record).toBe(true);
+      expect(Number(end) - Number(start)).toBeCloseTo(4);
+      expect(start).toBeCloseTo(edge - 0.4);
+    }
+  });
+
+  it("fits a whole frame on Alt-click, including when combined with Shift", async () => {
+    const view = await mount({ selectedFrameId: "i2c-d0" });
+    fireEvent.click(prev(), { altKey: true });
+    fireEvent.click(next(), { altKey: true, shiftKey: true });
+    expect(view.events).toEqual([
+      ["onSelectFrame", "i2c-addr"], ["onViewportChange", 1020, 1300, true],
+      ["onSelectFrame", "i2c-bad"], ["onViewportChange", 1670, 1790, true],
+    ]);
+  });
+
+  it("can fit a frame wider than the current view", async () => {
+    const tab = busyTab({ viewport: { startSample: 1060, endSample: 1100 } });
+    const view = await mount({ tab, selectedFrameId: "i2c-addr" });
+    fireEvent.click(next(), { altKey: true });
+    expect(view.events).toEqual([
+      ["onSelectFrame", "i2c-d0"], ["onViewportChange", 1230, 1510, true],
+    ]);
+  });
+
+  it("fits a backward jump at the capture start even when only the zoom changes", async () => {
+    const tab = busyTab({ viewport: { startSample: 0, endSample: 2000 } });
+    tab.analyzers[0].frames[0].startSample = 0;
+    tab.analyzers[0].frames[0].endSample = 0;
+    const view = await mount({ tab, selectedFrameId: "i2c-addr" });
+    fireEvent.click(prev(), { altKey: true });
+    expect(view.events).toEqual([
+      ["onSelectFrame", "i2c-s"], ["onViewportChange", 0, 120, true],
+    ]);
+  });
+
+  it("steps out of an unselected long frame and clamps to the capture boundaries", async () => {
+    const tab = busyTab({ viewport: { startSample: 4500, endSample: 5500 } });
+    const analyzer = tab.analyzers[0];
+    const base = analyzer.frames[1];
+    analyzer.frames = [
+      { ...base, id: "first", startSample: 0, endSample: 40 },
+      { ...base, id: "long", startSample: 3000, endSample: 7000 },
+      { ...base, id: "last", startSample: 9990, endSample: 10000 },
+    ];
+    const view = await mount({ tab });
+    fireEvent.click(prev());
+    fireEvent.click(next());
+    expect(view.events).toEqual([
+      ["onSelectFrame", "first"], ["onViewportChange", 0, 1000, true],
+      ["onSelectFrame", "last"], ["onViewportChange", 9000, 10000, true],
+    ]);
+  });
+
+  it("does not wrap or select a clean frame after the last issue", async () => {
+    const view = await mount({ selectedFrameId: "i2c-warn" });
+    expect(next().title).toContain("No later warning or error");
+    fireEvent.click(next(), { shiftKey: true });
+    expect(view.events).toEqual([]);
+  });
+
+  it("keeps interleaved decoder rows independent, including frames at the same sample", async () => {
+    const tab = busyTab();
+    const analyzer = tab.analyzers[0];
+    analyzer.rowLabels = ["MOSI", "MISO"];
+    const base = analyzer.frames[1];
+    analyzer.frames = [
+      { ...base, id: "out1" },
+      { ...base, id: "in1", row: 1 },
+      { ...base, id: "out2" },
+      { ...base, id: "in2", row: 1 },
+    ];
+    const view = await mount({ tab, selectedFrameId: "out1" });
+    expect((prev("MOSI") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(next("MOSI"));
+    fireEvent.click(next("MISO"));
+    expect(view.events).toEqual([["onSelectFrame", "out2"], ["onSelectFrame", "in1"]]);
+  });
+});
+
 describe("ruler pointer", () => {
   it("moves a marker by its label", async () => {
     const view = await mount({ tab: busyTab({ snapEnabled: false }) });

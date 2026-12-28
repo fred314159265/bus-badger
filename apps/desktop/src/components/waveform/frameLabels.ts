@@ -1,10 +1,22 @@
 import type { DecodedFrame, RadixFormat } from "../../types/studio";
+import { formatCanPayloadBytes } from "../../utils/canTrace";
 
 const SPI_RADIX_FRAME_TYPES = new Set(["mosi_word", "miso_word", "mosi", "miso", "transfer"]);
 
 /** The text on a decoded frame, with its value in the chosen number format. */
 export function formatFrameByRadix(frame: DecodedFrame, radix: RadixFormat): string {
   const protoUpper = frame.protocol.toUpperCase();
+  if (protoUpper === "CAN" || protoUpper === "CAN FD") {
+    if (radix === "hex") return frame.label;
+    const rawData = frame.fields.data;
+    if (!Array.isArray(rawData) || rawData.length === 0) return frame.label;
+    const bytes = rawData.filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+    if (bytes.length === 0) return frame.label;
+    const formatted = formatCanPayloadBytes(bytes, radix);
+    const dataHex = typeof frame.fields.data_hex === "string" ? frame.fields.data_hex : "";
+    // Only substitute the payload, even when the byte sequence occurs in the ID.
+    return dataHex ? frame.label.replace(`] ${dataHex}`, () => `] ${formatted}`) : frame.label;
+  }
   if (protoUpper === "SWD" && frame.frameType === "data" && typeof frame.fields.value === "number") {
     const uval = frame.fields.value >>> 0;
     const suffix =
@@ -79,4 +91,39 @@ export function formatFrameByRadix(frame: DecodedFrame, radix: RadixFormat): str
     return formatted;
   }
   return frame.label;
+}
+
+/** Never turn a CAN identifier into a misleading prefix such as "0" or "0x0…". */
+export function fitCanSummary(
+  label: string,
+  fits: (text: string) => boolean
+): string {
+  if (fits(label)) return label;
+  const id = label.match(/^0x[0-9A-F]+X?(?=\s|$)/i)?.[0];
+  if (!id) {
+    const first = label.split(" ", 1)[0];
+    return fits(first) ? first : "";
+  }
+  const compact = id.replace(/^0x0*(?=[0-9A-F])/i, "");
+  const headerEnd = label.indexOf("]");
+  if (headerEnd !== -1) {
+    const header = label.slice(0, headerEnd + 1);
+    if (fits(header)) {
+      // A wide summary can still show useful payload. Cut at a byte boundary.
+      let lo = header.length;
+      let hi = label.length;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        if (fits(label.slice(0, mid) + "…")) lo = mid;
+        else hi = mid - 1;
+      }
+      const end = label.lastIndexOf(" ", lo);
+      return end > header.length ? label.slice(0, end) + "…" : header;
+    }
+    const shortHeader = compact + header.slice(id.length);
+    // Prefer an explicit hex ID over shortening it just to add a length.
+    if (/ (FD|RTR)\b/.test(header) && fits(shortHeader)) return shortHeader;
+  }
+  const flags = label.slice(id.length).match(/^ (FD|RTR)\b/)?.[0] ?? "";
+  return [id + flags, id, compact + flags, compact].find(fits) ?? "";
 }

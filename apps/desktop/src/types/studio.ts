@@ -84,6 +84,8 @@ export interface AnalyzerInstance {
   enabled: boolean;
   expanded: boolean;
   radix: RadixFormat;
+  /** Display preference only. Unset shows the row when there are statuses to label. */
+  showCanStatusRow?: boolean;
   channels: Record<string, number>;
   options: Record<string, unknown>;
   source?: string;

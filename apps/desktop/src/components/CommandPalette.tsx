@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Search } from "lucide-react";
+import { usesAppleKeyNames } from "../utils/keyboard";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import type { CaptureTab, DecodedFrame } from "../types/studio";
 import {
@@ -224,11 +225,6 @@ interface CommandPaletteHostProps {
   onClose: () => void;
 }
 
-function primaryModifierLabel(): string {
-  const platform = typeof navigator !== "undefined" ? navigator.platform || navigator.userAgent : "";
-  return /mac|iphone|ipad/i.test(platform) ? "⌘" : "Ctrl+";
-}
-
 /** Builds the palette's entries from the workspace and shows the palette. */
 export function CommandPaletteHost({
   tabs,
@@ -249,7 +245,7 @@ export function CommandPaletteHost({
         activeTab,
         isCapturing,
         theme,
-        mod: primaryModifierLabel(),
+        mod: usesAppleKeyNames() ? "⌘" : "Ctrl+",
         actions: () => {
           const actions = actionsRef.current;
           if (!actions) throw new Error("Command palette actions are not ready");

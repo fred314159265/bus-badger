@@ -42,6 +42,7 @@ import {
   formatAnalyzerChannelSummary,
   getNativeDecoderSchema,
 } from "../utils/decoderConfig";
+import { getCanAnalyzerBadges } from "../utils/canTrace";
 import { resolveSignalColorForTheme } from "../utils/themeColors";
 import { descendantsOf, eligibleParents, rootAnalyzers } from "../state/analyzerChain";
 
@@ -66,6 +67,7 @@ interface RightInspectorProps {
   onSelectDevice: (device: BackendDeviceInfo) => void;
   onRescanDevices: () => void;
   onToggleAnalyzerEnabled: (id: string) => void;
+  onSetCanStatusRow: (id: string, show: boolean) => void;
   onUpdateAnalyzerConfig: (
     id: string,
     channels: Record<string, number>,
@@ -176,6 +178,7 @@ export function RightInspector({
   onSelectDevice,
   onRescanDevices,
   onToggleAnalyzerEnabled,
+  onSetCanStatusRow,
   onUpdateAnalyzerConfig,
   onAddAnalyzer,
   onDeleteAnalyzer,
@@ -530,6 +533,7 @@ export function RightInspector({
                   const isExpanded = Boolean(expandedConfigs[a.id]);
                   const isDecoding = decodingAnalyzerId === a.id;
                   const pinSummary = formatAnalyzerChannelSummary(a, tab.channels);
+                  const canBadges = a.kind === "native" ? getCanAnalyzerBadges(a) : [];
 
                   return (
                     <div key={a.id} className="analyzer-item">
@@ -600,6 +604,19 @@ export function RightInspector({
                               title={pinSummary}
                             >
                               {pinSummary}
+                            </div>
+                          )}
+                          {canBadges.length > 0 && (
+                            <div className="can-analyzer-badges" data-testid="can-analyzer-badges">
+                              {canBadges.map((b) => (
+                                <span
+                                  key={b.label}
+                                  className={`can-badge tone-${b.tone}`}
+                                  title={b.title}
+                                >
+                                  {b.label}
+                                </span>
+                              ))}
                             </div>
                           )}
                         </div>
@@ -872,6 +889,23 @@ export function RightInspector({
                                     </label>
                                   );
                                 })}
+                                {a.decoderId === "can" && (
+                                  <label
+                                    className="analyzer-config-field analyzer-config-bool"
+                                    title="Show a separate row only when this capture contains errors, warnings or ESI. Turn off to keep colour markers only."
+                                  >
+                                    <span className="analyzer-config-label">Error &amp; status row</span>
+                                    <button
+                                      type="button"
+                                      role="switch"
+                                      aria-checked={a.showCanStatusRow !== false}
+                                      className={`toggle-switch${a.showCanStatusRow !== false ? " on" : ""}`}
+                                      onClick={() => onSetCanStatusRow(a.id, a.showCanStatusRow === false)}
+                                    >
+                                      <span className="toggle-thumb" />
+                                    </button>
+                                  </label>
+                                )}
                               </div>
                             </>
                           )}

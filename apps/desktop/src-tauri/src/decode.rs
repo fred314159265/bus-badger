@@ -181,6 +181,11 @@ fn cache_get(cache: &Mutex<FrameCache>, key: &str) -> Option<Arc<Vec<DecodedFram
 }
 
 fn cache_put(cache: &Mutex<FrameCache>, key: String, frames: &Arc<Vec<DecodedFrame>>) {
+    // Inspection traces are intentionally ephemeral. This cache is sized by frame
+    // count, so keeping even a few full wire traces can displace many summaries.
+    if frames.first().is_some_and(|frame| frame.fields.contains_key("can_trace")) {
+        return;
+    }
     if let Ok(mut guard) = cache.lock() {
         guard.insert(key, Arc::clone(frames));
     }
@@ -515,4 +520,66 @@ pub(crate) async fn run_script_decoder(
     })
     .await
     .map_err(|e| format!("run_script_decoder worker failed: {e}"))?
+}
+
+/// Re-read one selected CAN frame even when the list used summaries or hit the
+/// trace budget. Leave the original list, frame IDs and stacked decoders alone.
+pub(crate) fn inspect_can_frame_core(
+    store: &CaptureStore,
+    decoders: &DecoderRegistry,
+    channels: BTreeMap<String, usize>,
+    mut options: BTreeMap<String, Value>,
+    start: u64,
+    end: u64,
+) -> Result<Option<Value>, String> {
+    options.insert("detail".into(), Value::from("bits"));
+    let mut request = DecodeRequest {
+        channels,
+        options,
+        ..Default::default()
+    };
+    let bitrate = request
+        .option_u64("bitrate", 500_000)
+        .map_err(|e| e.to_string())?;
+    if start >= end || bitrate == 0 || end > store.sample_count() {
+        return Err("Invalid CAN frame range or bitrate".into());
+    }
+    // Include idle before SOF, and a little lookahead for error delimiters.
+    let padding = store.sample_rate().saturating_mul(9).div_ceil(bitrate);
+    request.start_sample = Some(start.saturating_sub(padding));
+    request.end_sample = Some(end.saturating_add(padding).min(store.sample_count()));
+    let mut frames = Vec::new();
+    decoders
+        .get("can")
+        .ok_or("CAN decoder unavailable")?
+        .decode_stream(
+            store,
+            &request,
+            &mut frames,
+            DecodeControl::new().with_max_frames(3),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(frames
+        .into_iter()
+        .find(|frame| frame.start_sample == start && frame.end_sample == end)
+        .and_then(|mut frame| frame.fields.remove("can_trace")))
+}
+
+#[tauri::command]
+pub(crate) async fn inspect_can_frame(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    channels: BTreeMap<String, usize>,
+    options: BTreeMap<String, Value>,
+    start: u64,
+    end: u64,
+) -> Result<Option<Value>, String> {
+    let session = state.get_session(&session_id)?;
+    let decoders = Arc::clone(&state.decoders);
+    tokio::task::spawn_blocking(move || {
+        let store = session.read().map_err(|_| "session lock poisoned".to_string())?;
+        inspect_can_frame_core(&store, &decoders, channels, options, start, end)
+    })
+    .await
+    .map_err(|e| format!("CAN inspection worker failed: {e}"))?
 }

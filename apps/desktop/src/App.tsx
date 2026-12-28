@@ -20,6 +20,7 @@ import {
   type BackendDeviceInfo,
   type FirmwareRequiredPayload,
 } from "./backend/api";
+import { useSelectedCanTrace } from "./hooks/useSelectedCanTrace";
 import { BottomWorkbench } from "./components/BottomWorkbench";
 import { CaptureRecoveryBanner } from "./components/CaptureRecoveryBanner";
 import { CloseTabConfirmModal } from "./components/CloseTabConfirmModal";
@@ -404,6 +405,7 @@ export function App() {
     : DEFAULT_TAB_UI;
   const channelFilter = activeTabUi.channelFilter;
   const selectedFrameId = activeTabUi.selectedFrameId;
+  const inspectedTab = useSelectedCanTrace(activeTab, selectedFrameId);
   const activeJsAnalyzerId = activeTabUi.activeJsAnalyzerId;
   const activeGlitchIndex = activeTabUi.activeGlitchIndex;
   const workbenchFilterState = activeTabUi.workbenchFilterState;
@@ -927,14 +929,15 @@ export function App() {
     }
   };
 
-  const handleSelectFrame = (frame: DecodedFrame) => {
+  const handleNavigateToFrame = (frame: DecodedFrame) => {
     setSelectedFrameId(frame.id);
     if (!activeTab) return;
+    // A long frame can fill the screen while its midpoint is far outside it.
+    const { startSample, endSample } = activeTab.viewport;
+    if (frame.endSample >= startSample && frame.startSample <= endSample) return;
     const mid = (frame.startSample + frame.endSample) / 2;
-    if (mid < activeTab.viewport.startSample || mid > activeTab.viewport.endSample) {
-      const frameSpan = Math.max(2000, (frame.endSample - frame.startSample) * 6);
-      jumpToSample(mid, frameSpan);
-    }
+    const frameSpan = Math.max(2000, (frame.endSample - frame.startSample) * 6);
+    jumpToSample(mid, frameSpan);
   };
 
   const handleAddAnalyzer = async (
@@ -1251,7 +1254,7 @@ export function App() {
       isCapturing={isCapturing}
       theme={theme}
       actionsRef={paletteActionsRef}
-      onSelectFrame={handleSelectFrame}
+      onSelectFrame={handleNavigateToFrame}
       onClose={() => setPaletteOpen(false)}
     />
   );
@@ -1527,7 +1530,7 @@ export function App() {
 
           {/* CENTER WAVEFORM + STACKED DECODER CANVAS */}
           <WaveformViewport
-            tab={activeTab}
+            tab={inspectedTab ?? activeTab}
             theme={theme}
             gutterWidth={gutterWidth}
             compactRows={compactRows}
@@ -1560,7 +1563,7 @@ export function App() {
             onCycleAnalyzerRadix={(analyzerId) =>
               updateActiveTab((t) => cycleAnalyzerRadix(t, analyzerId))
             }
-            onSelectFrame={handleSelectFrame}
+            onSelectFrame={(frame) => setSelectedFrameId(frame.id)}
             onZoomToCursors={() => updateActiveTab(zoomToCursors)}
             onAddMarkerAtCursorA={handleAddMarkerAtCursorA}
             onKeyboardAction={handleWaveformKeyAction}
@@ -1581,7 +1584,7 @@ export function App() {
           {/* BOTTOM-DOCKED WORKBENCH */}
           {workbenchOpen && workbenchDock === "bottom" && (
             <BottomWorkbench
-              tab={activeTab}
+              tab={inspectedTab ?? activeTab}
               theme={theme}
               activeTab={workbenchTab}
               dock={workbenchDock}
@@ -1606,7 +1609,7 @@ export function App() {
               onPopOutJsStudio={handlePopOutJsStudio}
               onClose={() => setWorkbenchOpen(false)}
               onResizeHeight={setWorkbenchHeight}
-              onSelectFrame={handleSelectFrame}
+              onSelectFrame={handleNavigateToFrame}
               onSelectJsAnalyzer={setActiveJsAnalyzerId}
               onUpdateJsSource={handleUpdateJsSource}
               onRunJsAnalyzer={(id) => void executeJsAnalyzer(activeTab, id)}
@@ -1615,7 +1618,7 @@ export function App() {
               onOpenWatchJsFile={(id) => void handleOpenWatchJsFile(id)}
               onUnwatchJsFile={(id) => void handleUnwatchJsFile(id)}
               onSaveJsFile={(id) => void handleSaveJsFile(id)}
-              onJumpToSample={(sa) => jumpToSample(sa, 8000)}
+              onJumpToSample={(sa, span) => jumpToSample(sa, span ?? 8000)}
               onNotify={notify}
             />
           )}
@@ -1624,7 +1627,7 @@ export function App() {
         {/* RIGHT-DOCKED WORKBENCH (for ultrawide JS Studio) */}
         {workbenchOpen && workbenchDock === "right" && (
           <BottomWorkbench
-            tab={activeTab}
+            tab={inspectedTab ?? activeTab}
             theme={theme}
             activeTab={workbenchTab}
             dock={workbenchDock}
@@ -1649,7 +1652,7 @@ export function App() {
             onPopOutJsStudio={handlePopOutJsStudio}
             onClose={() => setWorkbenchOpen(false)}
             onResizeHeight={setWorkbenchHeight}
-            onSelectFrame={handleSelectFrame}
+            onSelectFrame={handleNavigateToFrame}
             onSelectJsAnalyzer={setActiveJsAnalyzerId}
             onUpdateJsSource={handleUpdateJsSource}
             onRunJsAnalyzer={(id) => void executeJsAnalyzer(activeTab, id)}
@@ -1658,7 +1661,7 @@ export function App() {
             onOpenWatchJsFile={(id) => void handleOpenWatchJsFile(id)}
             onUnwatchJsFile={(id) => void handleUnwatchJsFile(id)}
             onSaveJsFile={(id) => void handleSaveJsFile(id)}
-            onJumpToSample={(sa) => jumpToSample(sa, 8000)}
+            onJumpToSample={(sa, span) => jumpToSample(sa, span ?? 8000)}
             onNotify={notify}
           />
         )}
@@ -1685,6 +1688,9 @@ export function App() {
           onRescanDevices={handleRescanDevices}
           onToggleAnalyzerEnabled={handleToggleAnalyzerEnabled}
           onUpdateAnalyzerConfig={handleUpdateAnalyzerConfig}
+          onSetCanStatusRow={(id, showCanStatusRow) =>
+            updateActiveTab((t) => patchAnalyzer(t, id, { showCanStatusRow }))
+          }
           onAddAnalyzer={handleAddAnalyzer}
           onDeleteAnalyzer={handleDeleteAnalyzer}
           onCancelDecode={handleCancelDecode}

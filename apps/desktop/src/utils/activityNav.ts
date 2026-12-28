@@ -1,4 +1,4 @@
-import type { ChannelActivityBounds } from "../types/studio";
+import type { ChannelActivityBounds, DecodedFrame } from "../types/studio";
 
 export type ActivityDirection = "prev" | "next";
 
@@ -23,6 +23,11 @@ const EDGE_OFFSET_PX = 6;
 const BORDER_INSET_PX = 6;
 const APPROX_PILL_WIDTH_PX = 26;
 const ARRIVAL_MARGIN_RATIO = 0.1;
+
+/** Match the inspector's whole-frame view, including context for point events. */
+export function frameFitSpan(frame: DecodedFrame): number {
+  return Math.max(120, Math.round((frame.endSample - frame.startSample) * 1.4));
+}
 
 /**
  * Compute the new viewport `[startSample, endSample]` when jumping to an off-screen

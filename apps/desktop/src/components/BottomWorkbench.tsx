@@ -34,6 +34,8 @@ import {
 import { saveGeneratedFile } from "../backend/api";
 import { framesToCsv, framesToJson, safeJsonStringify } from "../utils/frameExport";
 import { compileFrameFilter } from "../utils/frameFilter";
+import { isCanFrame, serializeSearchableFrameFields } from "../utils/canTrace";
+import { CanFrameInspector } from "./CanFrameInspector";
 import { formatFrameByRadix } from "./waveform/frameLabels";
 
 export { safeJsonStringify };
@@ -70,7 +72,7 @@ interface BottomWorkbenchProps {
   onOpenWatchJsFile: (analyzerId: string) => void;
   onUnwatchJsFile: (analyzerId: string) => void;
   onSaveJsFile: (analyzerId: string) => void;
-  onJumpToSample: (sample: number) => void;
+  onJumpToSample: (sample: number, desiredSpan?: number) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -323,7 +325,7 @@ export function BottomWorkbench({
       if (onlyErrors && f.severity !== "warning" && f.severity !== "error") return false;
       if (effectiveCursorsRange && (f.endSample < cursorLo || f.startSample > cursorHi)) return false;
       if (compiledFilter.mode !== "empty") {
-        const hay = `${f.protocol} ${f.analyzerName} ${f.frameType} ${f.label} ${formatFrameByRadix(f, analyzerRadixMap.get(f.analyzerId) ?? "hex")} ${safeJsonStringify(f.fields)}`;
+        const hay = `${f.protocol} ${f.analyzerName} ${f.frameType} ${f.label} ${formatFrameByRadix(f, analyzerRadixMap.get(f.analyzerId) ?? "hex")} ${serializeSearchableFrameFields(f.fields)}`;
         if (!compiledFilter.test(hay)) return false;
       }
       return true;
@@ -836,23 +838,38 @@ export function BottomWorkbench({
               </div>
 
               {selectedFrame && (
-                <aside className="frame-detail-pane" aria-label="Selected frame details">
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <strong style={{ fontSize: 12 }}>{selectedFrame.label}</strong>
-                    <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                      @{selectedFrame.startSample}
-                    </span>
-                  </div>
-                  <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 3 }}>
-                    {selectedFrame.analyzerName} · {selectedFrame.frameType} ·{" "}
-                    {formatDuration(
-                      selectedFrame.endSample - selectedFrame.startSample,
-                      tab.recordedSampleRate
-                    )}
-                  </div>
-                  <pre className="frame-detail-pre">
-                    {safeJsonStringify(selectedFrame.fields, 2)}
-                  </pre>
+                <aside
+                  className={`frame-detail-pane${isCanFrame(selectedFrame) ? " can-detail-pane" : ""}`}
+                  aria-label="Selected frame details"
+                >
+                  {isCanFrame(selectedFrame) ? (
+                    <CanFrameInspector
+                      frame={selectedFrame}
+                      radix={analyzerRadixMap.get(selectedFrame.analyzerId) ?? "hex"}
+                      sampleRate={tab.recordedSampleRate}
+                      triggerSample={tab.triggerSample}
+                      onJumpToSample={onJumpToSample}
+                    />
+                  ) : (
+                    <>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <strong style={{ fontSize: 12 }}>{selectedFrame.label}</strong>
+                        <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                          @{selectedFrame.startSample}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 3 }}>
+                        {selectedFrame.analyzerName} · {selectedFrame.frameType} ·{" "}
+                        {formatDuration(
+                          selectedFrame.endSample - selectedFrame.startSample,
+                          tab.recordedSampleRate
+                        )}
+                      </div>
+                      <pre className="frame-detail-pre">
+                        {safeJsonStringify(selectedFrame.fields, 2)}
+                      </pre>
+                    </>
+                  )}
                 </aside>
               )}
             </div>

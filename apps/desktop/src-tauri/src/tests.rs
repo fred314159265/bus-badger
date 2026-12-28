@@ -1384,3 +1384,54 @@ fn begin_decode_supersedes_previous_and_close_session_cancels_tab_decodes() {
     assert!(!other_tab.load(Ordering::Relaxed), "other tab's decode must be untouched");
     state.finish_decode("tab-2", "an-1", &other_tab);
 }
+
+#[test]
+fn can_inspection_passes_wire_detail_through_without_retaining_it() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/decoders/tests/fixtures/can/can_fd_std_brs_8.sr");
+    let (store, _) = load_sr_with_session(&path).unwrap();
+    let decoders = bus_badger_decoders::default_registry();
+    let cache = Mutex::new(FrameCache::default());
+    let res = run_native_decoder_core(
+        &store,
+        &decoders,
+        &cache,
+        "can",
+        channel_map(&[("rx", 0)]),
+        BTreeMap::from([
+            ("bitrate".into(), Value::from(1_000_000)),
+            ("detail".into(), Value::from("bits")),
+        ]),
+        None,
+        DESKTOP_MAX_DECODE_FRAMES,
+    )
+    .unwrap();
+    assert_eq!(res.frames.len(), 1);
+    let frames = serde_json::to_value(&res.frames).unwrap();
+    assert_eq!(frames[0]["fields"]["crc"], 0x1b77f);
+    let trace = &frames[0]["fields"]["can_trace"];
+    assert_eq!(trace["fields"][0]["name"], "SOF");
+    assert!(trace["bits"]["samples"].as_array().unwrap().len() > 100);
+    assert_eq!(cache.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn selected_can_trace_is_anchored_to_the_requested_frame() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/decoders/tests/fixtures/can/can_fd_std_brs_8.sr");
+    let (store, _) = load_sr_with_session(&path).unwrap();
+    let decoders = bus_badger_decoders::default_registry();
+    let inspect = |start| {
+        crate::decode::inspect_can_frame_core(
+            &store,
+            &decoders,
+            channel_map(&[("rx", 0)]),
+            BTreeMap::from([("bitrate".into(), Value::from(1_000_000))]),
+            start,
+            9031,
+        )
+        .unwrap()
+    };
+    assert!(inspect(1014).unwrap()["bits"]["values"].is_string());
+    assert!(inspect(1015).is_none());
+}

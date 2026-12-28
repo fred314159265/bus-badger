@@ -837,6 +837,39 @@
   color: var(--text-primary);
 }
 
+.frame-navigation {
+  display: inline-flex;
+  flex: none;
+  margin-left: auto;
+}
+
+.frame-navigation button {
+  display: grid;
+  place-items: center;
+  width: 19px;
+  height: 19px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.frame-navigation button:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.frame-navigation button:enabled:hover,
+.frame-navigation button:focus-visible {
+  background: var(--bg-elevated);
+  color: var(--accent);
+}
+
+.frame-navigation + .radix-mini-btn {
+  margin-left: 0;
+}
+
 .radix-mini-btn {
   height: 16px;
   padding: 0 4px;
@@ -1416,6 +1449,17 @@
   font-size: 12px;
 }
 
+.frame-detail-pane.can-detail-pane {
+  width: 340px;
+  min-width: 280px;
+}
+
+.bottom-workbench.dock-right .frame-detail-pane.can-detail-pane {
+  width: auto;
+  min-width: 0;
+  max-height: 240px;
+}
+
 .frame-detail-pre {
   margin: 6px 0 0;
   padding: 7px 8px;
@@ -1427,6 +1471,336 @@
   white-space: pre-wrap;
   word-break: break-word;
   user-select: text;
+}
+
+/* CAN Analyzer & Frame Inspector */
+.can-analyzer-badges,
+.can-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.can-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.can-badge.tone-accent {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.can-badge.tone-ok {
+  background: var(--status-ok-bg);
+  border-color: transparent;
+  color: var(--status-ok);
+}
+
+.can-badge.tone-warn {
+  background: var(--status-warn-bg);
+  border-color: transparent;
+  color: var(--status-warn);
+}
+
+.can-badge.tone-error {
+  background: var(--status-err-bg);
+  border-color: transparent;
+  color: var(--status-err);
+}
+
+.can-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.can-inspector-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.can-inspector-title {
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.can-jump-chip {
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+
+.can-inspector-meta {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  margin-top: -4px;
+}
+
+.can-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.can-callout.tone-warn {
+  background: var(--status-warn-bg);
+  border-color: var(--status-warn);
+  color: var(--text-primary);
+}
+
+.can-callout.tone-neutral {
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+}
+
+.can-summary-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.can-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 5px;
+  border-top: 1px solid var(--row-divider);
+}
+
+.can-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.can-section-title {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.can-bits-pill {
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
+.can-issue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.can-issue-btn {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+  padding: 4px 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+.can-issue-btn.sev-error {
+  background: var(--status-err-bg);
+  border-color: var(--status-err-strong);
+  color: var(--text-primary);
+}
+
+.can-issue-btn.sev-warning {
+  background: var(--status-warn-bg);
+  border-color: var(--status-warn);
+  color: var(--text-primary);
+}
+
+.can-issue-btn:hover {
+  filter: brightness(1.06);
+}
+
+.can-issue-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.can-issue-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 10.5px;
+}
+
+.can-issue-loc {
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
+.can-issue-msg {
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-top: 1px;
+  word-break: break-word;
+}
+
+.can-kv-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 3px 10px;
+  font-size: 11px;
+  align-items: baseline;
+}
+
+.can-kv-key {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.can-kv-val {
+  color: var(--text-primary);
+  min-width: 0;
+}
+
+.can-kv-wrap {
+  word-break: break-word;
+}
+
+.can-kv-sub {
+  color: var(--text-muted);
+}
+
+.can-crc-pair {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.can-field-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 180px;
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.can-field-row {
+  display: grid;
+  grid-template-columns: 6px 86px 1fr auto;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 2.5px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  text-align: left;
+  font-size: 10.5px;
+}
+
+.can-field-row:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+}
+
+.can-field-row.cat-error {
+  background: var(--status-err-bg);
+  border-color: var(--status-err-strong);
+}
+
+.can-field-dot {
+  width: 4px;
+  height: 11px;
+  border-radius: 1px;
+  background: var(--border-strong);
+}
+
+.can-field-dot.cat-arbitration {
+  background: var(--cursor-a);
+}
+
+.can-field-dot.cat-control {
+  background: var(--marker-accent);
+}
+
+.can-field-dot.cat-data {
+  background: var(--accent);
+}
+
+.can-field-dot.cat-integrity {
+  background: var(--status-warn);
+}
+
+.can-field-dot.cat-ack {
+  background: var(--status-ok);
+}
+
+.can-field-dot.cat-error {
+  background: var(--status-err-strong);
+}
+
+.can-field-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.can-field-val {
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.can-field-span {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.can-raw-json {
+  border-top: 1px solid var(--row-divider);
+  padding-top: 5px;
+}
+
+.can-raw-json > summary {
+  cursor: pointer;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.can-raw-json > summary:hover {
+  color: var(--text-primary);
 }
 
 /* UART Terminal */

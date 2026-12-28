@@ -1,4 +1,5 @@
 import type { AnalyzerInstance, BusGroup, CaptureTab, ChannelConfig } from "../../types/studio";
+import { canLayout, type CanLayout } from "./canLayout";
 
 export type RenderRow =
   | { kind: "group"; group: BusGroup; height: number; y: number }
@@ -7,6 +8,7 @@ export type RenderRow =
       kind: "decoder";
       analyzer: AnalyzerInstance;
       rowIndex: number;
+      can?: CanLayout;
       label: string;
       groupColor: string | null;
       height: number;
@@ -80,17 +82,20 @@ export function buildRows(
 
     for (const a of ordered) {
       const labels = a.rowLabels.length > 0 ? a.rowLabels : [a.name];
+      const can = a.decoderId === "can" ? canLayout(a) : undefined;
       labels.forEach((lbl, rIdx) => {
+        const height = decRowH + (can ? can.bitHeight + can.statusHeight : 0);
         out.push({
           kind: "decoder",
           analyzer: a,
+          can,
           rowIndex: rIdx,
           label: lbl,
           groupColor,
-          height: decRowH,
+          height,
           y,
         });
-        y += decRowH;
+        y += height;
       });
     }
   };

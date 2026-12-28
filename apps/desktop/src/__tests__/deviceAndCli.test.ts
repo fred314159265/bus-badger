@@ -59,7 +59,7 @@ describe("the CLI command of a tab", () => {
       makeScript("hla", "js_hla", "bus"),
     ];
     expect(buildCliCommand(makeTab({ analyzers }))).toBe(
-      "bus-badger-cli decode bench.sr --decoder i2c && bus-badger-cli decode bench.sr --script hla.js"
+      "bus-badger-cli decode bench.sr --decoder i2c --channel scl=0 --channel sda=1 && bus-badger-cli decode bench.sr --script hla.js"
     );
   });
 
@@ -67,7 +67,7 @@ describe("the CLI command of a tab", () => {
     const live = makeTab({ kind: "live", analyzers: [makeNative("bus")] } as never);
     expect(buildCliCommand(live)).toBe(
       "bus-badger-cli capture --device dslogic:1 --rate 1000000 --samples 40000 --vth 1.65 -o capture.sr" +
-        " && bus-badger-cli decode capture.sr --decoder i2c"
+        " && bus-badger-cli decode capture.sr --decoder i2c --channel scl=0 --channel sda=1"
     );
     live.hardware.continuous = true;
     expect(buildCliCommand(live)).toContain(" --continuous ");

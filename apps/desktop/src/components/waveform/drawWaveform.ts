@@ -17,7 +17,9 @@ import {
 import { resolveSignalColorForTheme } from "../../utils/themeColors";
 import type { OverscanBinsCache } from "../../utils/waveformCache";
 import { timeGrid } from "./canvas";
-import { formatFrameByRadix } from "./frameLabels";
+import { drawCanStatus, drawCanSummaryErrorTicks, drawCanTraceFrame } from "./drawCanTrace";
+import { fitCanSummary, formatFrameByRadix } from "./frameLabels";
+import { parseCanTrace } from "../../utils/canTrace";
 import type { WaveformPalette } from "./palette";
 import type { ChannelRow, DecoderRow, RenderRow } from "./rows";
 
@@ -548,8 +550,13 @@ function drawDecoderRow(
     maxDur
   );
 
-  const pillTop = row.y + 2.5;
-  const pillH = row.height - 5.5;
+  const isCan = analyzer.decoderId === "can";
+  const statusHeight = row.can?.statusHeight ?? 0;
+  const bitHeight = row.can?.bitHeight ?? 0;
+  const bodyY = row.y + statusHeight;
+  const bodyHeight = row.height - statusHeight;
+  const pillH = bodyHeight - bitHeight - 5.5;
+  const pillTop = bodyY + bitHeight / 2 + 2.5;
   const midY = pillTop + pillH / 2;
   const chm = Math.min(5, pillH * 0.35);
 
@@ -603,6 +610,29 @@ function drawDecoderRow(
     }
 
     const isSelected = f.id === selectedFrameId;
+    const canTrace = f.fields.can_trace !== undefined ? parseCanTrace(f.fields) : null;
+    const drewTrace = canTrace && drawCanTraceFrame({
+      ctx,
+      frame: f,
+      trace: canTrace,
+      radix: analyzer.radix,
+      theme,
+      palette,
+      rowY: bodyY,
+      rowHeight: bodyHeight,
+      bitHeight,
+      canvasWidth,
+      viewportStart: tab.viewport.startSample,
+      viewportEnd: tab.viewport.endSample,
+      sampleToX,
+      isSelected,
+    });
+    if (statusHeight || (isCan && analyzer.showCanStatusRow === false)) {
+      const statusY = statusHeight ? row.y : row.y + row.height - 3;
+      drawCanStatus(ctx, f, theme, Math.max(0, x1), Math.min(canvasWidth, x2), statusY, statusHeight);
+    }
+    if (drewTrace) continue;
+
     const isDataNack = f.frameType === "data" && f.fields.ack === false;
     let fill = pillBg;
     let stroke = row.groupColor ? resolveSignalColorForTheme(row.groupColor, theme) : pillBorder;
@@ -621,7 +651,7 @@ function drawDecoderRow(
     }
 
     // Hexagonal beveled protocol pill (classic logic analyzer diamond-end packet)
-    const c = Math.min(chm, pw * 0.28);
+    const c = Math.min(chm, pw * (isCan ? 0.08 : 0.28));
     ctx.beginPath();
     ctx.moveTo(x1 + c, pillTop);
     ctx.lineTo(x2 - c, pillTop);
@@ -644,7 +674,9 @@ function drawDecoderRow(
       ctx.fillStyle = textCol;
 
       let textToDraw = full;
-      if (ctx.measureText(textToDraw).width > innerW) {
+      if (isCan) {
+        textToDraw = fitCanSummary(full, (label) => ctx.measureText(label).width <= innerW);
+      } else if (ctx.measureText(textToDraw).width > innerW) {
         // Try compact domain-aware label before falling back to ellipsis
         const compact = full
           .replace(/^'(.)'$/, "$1")
@@ -667,9 +699,24 @@ function drawDecoderRow(
       ctx.rect(x1 + c + 1, pillTop, innerW, pillH);
       ctx.clip();
       ctx.textAlign = "center";
-      ctx.fillText(textToDraw, (x1 + x2) / 2, midY + 3.5);
+      if (textToDraw) ctx.fillText(textToDraw, (x1 + x2) / 2, midY + 3.5);
       ctx.restore();
       ctx.textAlign = "left";
+    }
+
+    if (canTrace) {
+      drawCanSummaryErrorTicks(
+        ctx,
+        f,
+        canTrace,
+        bodyY + bitHeight / 2,
+        bodyHeight - bitHeight,
+        canvasWidth,
+        tab.viewport.startSample,
+        tab.viewport.endSample,
+        sampleToX,
+        errCol
+      );
     }
   }
 
