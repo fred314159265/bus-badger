@@ -855,6 +855,11 @@ impl Fx2SoftTrigger {
             self.trigger_sample_index = Some(pre_samples);
             store.set_trigger_sample(Some(pre_samples));
             unpacker.push_bytes(&data[byte_off..], store)?;
+            // From here on bytes go straight to the unpacker, so it must also get the first
+            // half of a sample that this buffer ended in the middle of.
+            if let Some(lo) = self.odd_byte.take() {
+                unpacker.push_bytes(&[lo], store)?;
+            }
         } else {
             self.push_ring_slice(data);
         }

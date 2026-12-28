@@ -27,6 +27,8 @@ export function captureToastMessage(
       return `Stopped — kept ${summary}`;
     case "hardware_limit":
       return `Hardware sample counter limit reached — saved ${summary}`;
+    case "short_capture":
+      return `Device stored fewer samples than requested — saved ${summary}`;
     case "usb_error":
       return `USB transfer failed mid-capture — kept ${summary}`;
     case "usb_timeout":

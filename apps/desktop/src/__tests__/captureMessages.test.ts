@@ -16,6 +16,7 @@ describe("capture toast messages", () => {
     expect(captureToastMessage("disk_limit", SUMMARY)).toContain("Disk spool limit");
     expect(captureToastMessage("memory_limit", SUMMARY)).toContain("Host RAM limit");
     expect(captureToastMessage("hardware_limit", SUMMARY)).toContain("sample counter limit");
+    expect(captureToastMessage("short_capture", SUMMARY)).toContain("fewer samples than requested");
   });
 
   it("says a USB or device fault cut the capture short, and that the data was kept", () => {
@@ -33,7 +34,7 @@ describe("capture toast messages", () => {
       expect(msg.startsWith("Captured")).toBe(false);
       expect(isCaptureFault(code)).toBe(true);
     }
-    for (const code of [null, undefined, "", "user_stopped", "disk_limit", "hardware_limit"]) {
+    for (const code of [null, undefined, "", "user_stopped", "disk_limit", "hardware_limit", "short_capture"]) {
       expect(isCaptureFault(code)).toBe(false);
     }
   });

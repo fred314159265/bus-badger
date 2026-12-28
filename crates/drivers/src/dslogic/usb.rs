@@ -1191,6 +1191,18 @@ impl<T: DslTransport> DsLogicController<T> {
             Some(stop_reason::USER_STOPPED)
         } else if plan.continuous {
             Some(stop_reason::HARDWARE_LIMIT)
+        } else if target_samples < plan.limit_samples {
+            let reason = if plan.rle_mode {
+                "its on-board memory filled up, because RLE could not compress these signals \
+                 enough. Capture fewer samples, enable fewer channels, or use stream mode"
+            } else {
+                "it stopped early"
+            };
+            self.capture_warnings.push(format!(
+                "The device stored only {target_samples} of the {} requested samples: {reason}.",
+                plan.limit_samples
+            ));
+            Some(stop_reason::SHORT_CAPTURE)
         } else {
             None
         };

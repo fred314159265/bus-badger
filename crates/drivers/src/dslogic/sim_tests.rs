@@ -14,8 +14,9 @@ use crate::dslogic::protocol::{
 };
 use crate::dslogic::usb::{BulkInEvent, DsLogicController, DslTransport};
 use async_trait::async_trait;
-use bus_badger_core::{TriggerCondition, TriggerSpec, TriggerStage};
-use bus_badger_driver_api::{CaptureConfig, CaptureMode, DriverError, Result};
+use bus_badger_core::{CaptureStore, TriggerCondition, TriggerSpec, TriggerStage};
+use bus_badger_driver_api::{stop_reason, CaptureConfig, CaptureMode, DriverError, Result};
+use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1795,4 +1796,144 @@ fn trigger_timeout_option_accepts_json_integers_only() {
         assert_eq!(parse(Some(ignored.clone())), 30_000, "{ignored}");
     }
     assert_eq!(parse(None), 30_000);
+}
+
+/// Run a buffer capture of which the device reports `remain_cnt` samples unstored.
+async fn capture_with_remain_cnt(
+    rle: bool,
+    sample_count: u64,
+    remain_cnt: u64,
+) -> (CaptureStore, Vec<String>) {
+    let profile = lookup_profile(DS_VENDOR_ID, 0x0029).unwrap();
+    let cfg = CaptureConfig {
+        sample_rate: 100_000_000,
+        sample_count,
+        mode: CaptureMode::Buffer,
+        enabled_channels: vec![0, 1, 2, 3],
+        rle_compression: rle,
+        ..CaptureConfig::default()
+    };
+    let plan = DsLogicCapturePlan::build(profile, &cfg).unwrap();
+    let valid_words = ((plan.actual_samples - remain_cnt) / 64) as usize;
+    let payload = encode_cross_data(&vec![vec![0x5555_5555_5555_5555u64; valid_words]; 4]);
+    let script = VecDeque::from([
+        BulkInEvent::Data(make_trigger_header(TRIG_CHECKID, 0, remain_cnt, false)),
+        BulkInEvent::Data(payload),
+    ]);
+    let sim = MockDsLogicTransport::new(SimState {
+        fpga_done: true,
+        bulk_in_script: script,
+        ..SimState::default()
+    });
+    let mut ctrl = DsLogicController::new(profile, sim);
+    ctrl.initialize_hardware().await.unwrap();
+    let store = ctrl.run_capture(&plan).await.unwrap();
+    let warnings = ctrl.take_capture_warnings();
+    (store, warnings)
+}
+
+#[tokio::test]
+async fn sim_rle_capture_that_fills_the_device_memory_says_it_is_short() {
+    let (store, warnings) = capture_with_remain_cnt(true, 8192, 4096).await;
+    assert_eq!(store.sample_count(), 4096);
+    assert_eq!(store.stop_reason(), Some(stop_reason::SHORT_CAPTURE));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("4096 of the 8192"), "{warnings:?}");
+    assert!(warnings[0].contains("RLE"), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn sim_short_capture_without_rle_does_not_blame_compression() {
+    let (store, warnings) = capture_with_remain_cnt(false, 8192, 4096).await;
+    assert_eq!(store.stop_reason(), Some(stop_reason::SHORT_CAPTURE));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(!warnings[0].contains("RLE"), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn sim_full_buffer_capture_has_no_stop_reason() {
+    // The hardware counts in units of 1024 samples, so 7000 are captured as 7168.
+    for (sample_count, captured) in [(8192, 8192), (7000, 7168)] {
+        let (store, warnings) = capture_with_remain_cnt(true, sample_count, 0).await;
+        assert_eq!(store.sample_count(), captured);
+        assert_eq!(store.stop_reason(), None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+}
+
+#[test]
+fn driver_switches_accept_every_form_a_client_can_send() {
+    use super::protocol::{CLK_TYPE_BIT, FILTER_BIT, INT_TEST_BIT};
+    let profile = lookup_profile(DS_VENDOR_ID, 0x0029).unwrap();
+    let mode_word = |key: &str, value: &serde_json::Value| {
+        let cfg = CaptureConfig {
+            sample_rate: 1_000_000,
+            sample_count: 2048,
+            mode: CaptureMode::Buffer,
+            options: [(key.to_string(), value.clone())].into_iter().collect(),
+            ..CaptureConfig::default()
+        };
+        DsLogicCapturePlan::build(profile, &cfg).map(|plan| plan.setting.mode)
+    };
+    for (key, bit) in [
+        ("filter", FILTER_BIT),
+        ("filter_1t", FILTER_BIT),
+        ("external_clock", CLK_TYPE_BIT),
+        ("internal_test", INT_TEST_BIT),
+    ] {
+        // The CLI turns `key=1` into a number and `key=true` into a bool.
+        for on in [json!(1), json!(true), json!("1"), json!("TRUE")] {
+            assert_ne!(mode_word(key, &on).unwrap() & (1 << bit), 0, "{key}={on}");
+        }
+        for off in [json!(0), json!(false), json!("0"), json!("false"), json!(null)] {
+            assert_eq!(mode_word(key, &off).unwrap() & (1 << bit), 0, "{key}={off}");
+        }
+        for bad in [json!("2t"), json!(2), json!(0.5), json!([])] {
+            let err = mode_word(key, &bad).unwrap_err().to_string();
+            assert!(err.contains(key), "{key}={bad}: {err}");
+        }
+    }
+    assert_ne!(mode_word("filter", &json!("1T")).unwrap() & (1 << FILTER_BIT), 0);
+    assert_eq!(mode_word("filter", &json!("none")).unwrap() & (1 << FILTER_BIT), 0);
+}
+
+#[test]
+fn continuous_pre_trigger_is_a_share_of_one_second() {
+    let profile = lookup_profile(DS_VENDOR_ID, 0x0029).unwrap();
+    let plan_for = |pre_trigger_ratio: f32, sample_rate: u64| {
+        let cfg = CaptureConfig {
+            sample_rate,
+            sample_count: 0,
+            continuous: true,
+            mode: CaptureMode::Stream,
+            enabled_channels: vec![0, 1, 2, 3],
+            trigger: Some(TriggerSpec {
+                stages: vec![TriggerStage {
+                    conditions: [(0, TriggerCondition::Rising)].into_iter().collect(),
+                    repeat_count: 1,
+                }],
+                pre_trigger_ratio,
+            }),
+            ..CaptureConfig::default()
+        };
+        DsLogicCapturePlan::build(profile, &cfg).unwrap()
+    };
+    let position = |plan: &DsLogicCapturePlan| {
+        (u64::from(plan.setting.tpos_h) << 16) | u64::from(plan.setting.tpos_l)
+    };
+
+    // 25% of one second at 1 MHz, in whole 64-sample units.
+    let plan = plan_for(0.25, 1_000_000);
+    assert_eq!(position(&plan), 250_000 / 64 * 64);
+    assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+
+    // More than the on-board memory can hold is capped, and the warning gives the
+    // position that was really programmed.
+    let plan = plan_for(0.9, 50_000_000);
+    assert!(position(&plan) < 45_000_000);
+    assert!(
+        plan.warnings.iter().any(|w| w.contains(&format!("capped at {} samples", position(&plan)))),
+        "{:?}",
+        plan.warnings
+    );
 }
