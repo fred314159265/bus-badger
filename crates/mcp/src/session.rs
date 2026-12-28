@@ -32,6 +32,13 @@ const DECODE_CACHE_MAX_ENTRIES: usize = 8;
 /// Total decoded frames kept across cached results. The most recent result is always kept
 /// (it was just materialised anyway); older ones are dropped until the total fits.
 const DECODE_CACHE_MAX_FRAMES: usize = 2_000_000;
+/// Most frames with a `can_trace` a cached result may hold. A traced CAN FD frame takes on
+/// the order of 100 KB, hundreds of times what a plain one does, so a larger result is
+/// decoded again for each page instead of being kept.
+const DECODE_CACHE_MAX_TRACED_FRAMES: usize = 32;
+/// The field in which the CAN decoder puts a frame's field spans and wire bits
+/// (`detail=fields|bits`).
+pub(crate) const CAN_TRACE_FIELD: &str = "can_trace";
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -744,6 +751,15 @@ struct FullDecode {
 }
 
 impl FullDecode {
+    /// Whether the result is small enough to keep for later pages.
+    fn is_cacheable(&self) -> bool {
+        self.frames
+            .iter()
+            .filter(|f| f.fields.contains_key(CAN_TRACE_FIELD))
+            .nth(DECODE_CACHE_MAX_TRACED_FRAMES)
+            .is_none()
+    }
+
     /// Whether this result is what a run under `max_frames` would produce.
     fn answers(&self, max_frames: Option<usize>) -> bool {
         match &self.truncation {
@@ -2172,7 +2188,8 @@ impl DecodeJob {
     ///
     /// When the run stops early the result says so in `truncated` / `truncation` and holds
     /// what was decoded up to that point. A result cut short by `control.max_frames` is
-    /// cached as exactly that; a cancelled one is never cached.
+    /// cached as exactly that; a cancelled one is never cached, nor is one with many CAN
+    /// field traces.
     pub fn run(self, mut control: DecodeRunControl) -> Result<DecodeRunResult> {
         let cached = self
             .cache_key
@@ -2191,7 +2208,8 @@ impl DecodeJob {
                     truncation,
                 };
                 let cancelled = decode.truncation.as_ref().is_some_and(DecodeTruncation::is_cancelled);
-                if let (Some(key), false) = (self.cache_key, cancelled) {
+                let keep = !cancelled && decode.is_cacheable();
+                if let (Some(key), true) = (self.cache_key, keep) {
                     lock_cache(&self.cache).insert(DecodeCacheEntry {
                         key,
                         decode: decode.clone(),
@@ -2250,6 +2268,19 @@ fn truncation_of(
     })
 }
 
+/// A frame's fields as the JSON text a query is matched against. The CAN trace is left out:
+/// it is large, and its sample numbers and bit strings would match almost any number.
+fn searchable_fields(frame: &DecodedFrame) -> String {
+    let text = if frame.fields.contains_key(CAN_TRACE_FIELD) {
+        let fields: BTreeMap<&String, &Value> =
+            frame.fields.iter().filter(|(id, _)| *id != CAN_TRACE_FIELD).collect();
+        serde_json::to_string(&fields)
+    } else {
+        serde_json::to_string(&frame.fields)
+    };
+    text.unwrap_or_default()
+}
+
 /// Filter a full decode by the query's window, type, severity and text, and cut the page
 /// it asks for.
 fn page_of(query: &DecodeQuery, store: &CaptureStore, decode: &FullDecode) -> DecodeRunResult {
@@ -2293,9 +2324,7 @@ fn page_of(query: &DecodeQuery, store: &CaptureStore, decode: &FullDecode) -> De
                 let in_fields = if in_label || in_type {
                     true
                 } else {
-                    serde_json::to_string(&f.fields)
-                        .map(|s| s.to_ascii_lowercase().contains(needle))
-                        .unwrap_or(false)
+                    searchable_fields(f).to_ascii_lowercase().contains(needle)
                 };
                 if !in_fields {
                     return false;

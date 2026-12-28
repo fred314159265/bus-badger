@@ -1,3 +1,8 @@
+export function usesAppleKeyNames(): boolean {
+  const platform = typeof navigator !== "undefined" ? navigator.platform || navigator.userAgent : "";
+  return /mac|iphone|ipad/i.test(platform);
+}
+
 /**
  * True when a key event started in something the user types into (form field,
  * contenteditable, the CodeMirror script editor). Global shortcuts must not fire there.

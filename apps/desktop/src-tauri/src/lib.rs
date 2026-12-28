@@ -118,6 +118,7 @@ pub fn run() {
             waveform::find_glitches,
             waveform::channel_stats,
             decode::run_native_decoder,
+            decode::inspect_can_frame,
             decode::cancel_decode,
             decode::run_script_decoder,
             user_files::pick_open_path,

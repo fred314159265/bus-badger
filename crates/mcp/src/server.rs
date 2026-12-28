@@ -1,8 +1,8 @@
 use crate::session::{
     parse_severity, severity_label, DecodeQuery, DecodeRunControl, DecodeRunResult,
-    DecodeTruncation, SessionEngine, DEFAULT_CAPTURE_SLOT,
+    DecodeTruncation, SessionEngine, CAN_TRACE_FIELD, DEFAULT_CAPTURE_SLOT,
 };
-use bus_badger_core::SummaryBin;
+use bus_badger_core::{DecodedFrame, SummaryBin};
 use bus_badger_driver_api::{CaptureConfig, CaptureMode};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -32,6 +32,10 @@ const MAX_DECODE_LIMIT: usize = 5000;
 pub const DEFAULT_MAX_DECODE_FRAMES: usize = 1_000_000;
 /// The largest frame cap a call may ask for.
 pub const MAX_DECODE_FRAMES: usize = 5_000_000;
+/// Most bytes of CAN field traces (`can_trace`, as JSON) one page of full frames holds. A
+/// CAN FD frame's bit trace is over 10 KB, so a page of the usual 200 frames would be
+/// megabytes. A page always holds at least one frame.
+const MAX_PAGE_TRACE_BYTES: usize = 64 * 1024;
 const MAX_EDGES_LIMIT: usize = 5000;
 const MAX_GLITCHES_LIMIT: usize = 2000;
 const MAX_BUS_EVENTS_LIMIT: usize = 2000;
@@ -44,7 +48,8 @@ Recommended workflow:
 2. Call `capture` (or `load_capture` for `.sr` files) to load waveforms into a named session slot (default: 'default').
 3. Inspect `get_capture_info` (includes per-channel stats and `channel_activity` first/last edge bounds) to orient quickly.
 4. Use `query_waveform_bins` (set `compact: true` for RLE-collapsed output), `inspect_edges`, `inspect_bus` (multi-channel timeline + ASCII diagram), `measure_timing` (pulse/delta/edge navigation), and `find_glitches` to investigate signals.
-5. Call `list_decoders` to inspect Tier-1 Rust decoders (`uart`, `spi`, `i2c`, `can` incl. CAN FD, `onewire`, `i2s`, `swd`, each with `emitted_frame_types`) and loaded Tier-2 JS decoders/HLAs, then run `run_decoder` (supports `start_sample`/`end_sample`, `frame_type`, `severity`, `query`, and `format: 'compact'|'summary'|'full'`). A result with `truncated: true` covers only part of the range (see its `truncation`); a decode that takes too long can be stopped with `notifications/cancelled`.
+5. Call `list_decoders` to inspect Tier-1 Rust decoders (`uart`, `spi`, `i2c`, `can` incl. CAN FD, `onewire`, `i2s`, `swd`, each with `emitted_frame_types`) and loaded Tier-2 JS decoders/HLAs, then run `run_decoder` (supports `start_sample`/`end_sample`, `frame_type`, `severity`, `query`, and `format: 'compact'|'summary'|'full'`). A result with `truncated: true` covers only part of the range (see its `truncation`); a decode that takes too long can be stopped with `notifications/cancelled`. Decoder settings go in `options`; its schema description and `list_decoders` give every option with its default and choices.
+   CAN debugging: start with the default `detail: 'summary'`, find the frame (e.g. `severity: 'error'`), then decode just that frame with `options: {detail: 'fields'}` (every field's sample span and value, with the `issue` found in it) or `'bits'` (also every wire bit with its sample point, stuff-bit kind and phase), in `fields.can_trace` of `format: 'full'` frames. Set `start_sample` about 9 nominal bit times before the frame's start (the decoder needs to see the bus idle for 7) and `end_sample` to its end; only the first frames of the range are traced, later ones have `can_trace_omitted: true`. `crc` and `crc_expected` hold the received and computed CRC. `recovery: 'adaptive'` retries a failed frame with other sampling and marks a success `recovered: true` with its `original_error`; `fd_variant: 'non_iso'` is for old Bosch CAN FD controllers.
 6. For custom protocols or High-Level Analyzers (HLAs), read resource `bus-badger://docs/script-api` and use `load_script_decoder` (with `run_immediately: true` for atomic compile+test).";
 
 const SCRIPT_API_DOC: &str = r#"# Bus Badger Tier-2 JavaScript Decoder & HLA API Reference
@@ -933,7 +938,7 @@ async fn decode_tool(
             let Some(res) = unless_cancelled(res, &cancel) else {
                 return Ok(None);
             };
-            format_decode_result(&res, format).map(Some)
+            format_decode_result(res, format).map(Some)
         }
         "export_decoded" => {
             let path = req_str(args_obj, "path")?;
@@ -982,7 +987,7 @@ async fn decode_tool(
                         .map_err(|e| e.to_mcp_error_string())?;
                     let res = run_blocking_job(move || job.run(control)).await?;
                     match unless_cancelled(res, &cancel) {
-                        Some(res) => Some(format_decode_result(&res, format)?),
+                        Some(res) => Some(format_decode_result(res, format)?),
                         None => return Ok(None),
                     }
                 }
@@ -1558,11 +1563,70 @@ fn parse_decode_query(
     })
 }
 
-fn format_decode_result(res: &DecodeRunResult, format: &str) -> Result<Value, String> {
+/// How many of `frames`, from the first, fit in a page without exceeding
+/// [`MAX_PAGE_TRACE_BYTES`]. Frames without a CAN trace do not count towards it.
+fn frames_within_trace_limit(frames: &[DecodedFrame]) -> usize {
+    let mut bytes = 0usize;
+    for (i, frame) in frames.iter().enumerate() {
+        if let Some(trace) = frame.fields.get(CAN_TRACE_FIELD) {
+            bytes += serde_json::to_string(trace).map_or(0, |s| s.len());
+            if bytes > MAX_PAGE_TRACE_BYTES {
+                return i.max(1);
+            }
+        }
+    }
+    frames.len()
+}
+
+/// What the `options` argument accepts: one line per native decoder with each option, its
+/// default and its choices, from the decoders' own declarations.
+fn decoder_options_description() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| {
+        let mut text = String::from(
+            "Decoder option overrides, e.g. {\"bitrate\": 1000000, \"detail\": \"fields\"}. Options per native decoder as id=default [suggested or allowed values]; `list_decoders` describes them, and those of script decoders:",
+        );
+        for meta in bus_badger_decoders::default_registry().list() {
+            let options: Vec<String> = meta
+                .options
+                .iter()
+                .map(|o| {
+                    let choices: Vec<String> = o.choices.iter().map(Value::to_string).collect();
+                    if choices.is_empty() {
+                        format!("{}={}", o.id, o.default)
+                    } else {
+                        format!("{}={} [{}]", o.id, o.default, choices.join("|"))
+                    }
+                })
+                .collect();
+            text.push_str(&format!("\n{}: {}", meta.id, options.join(", ")));
+        }
+        text
+    })
+}
+
+fn format_decode_result(mut res: DecodeRunResult, format: &str) -> Result<Value, String> {
     let us_per_sample = 1_000_000.0 / res.sample_rate.max(1) as f64;
     match format {
         "full" => {
-            let mut v = serde_json::to_value(res).map_err(|e| e.to_string())?;
+            let requested = res.frames.len();
+            let kept = frames_within_trace_limit(&res.frames);
+            if kept < requested {
+                res.frames.truncate(kept);
+                res.returned_frames = kept;
+                res.has_more = true;
+            }
+            let mut v = serde_json::to_value(&res).map_err(|e| e.to_string())?;
+            if kept < requested {
+                let next_offset = res.offset + kept;
+                v["page_limited"] = json!({
+                    "reason": "can_trace_size",
+                    "next_offset": next_offset,
+                    "message": format!(
+                        "This page holds {kept} frame(s) instead of {requested}, because their `can_trace` is large. Continue with `offset: {next_offset}`, or decode a single frame with `start_sample`/`end_sample`."
+                    ),
+                });
+            }
             if let Some(arr) = v.get_mut("frames").and_then(Value::as_array_mut) {
                 for f in arr {
                     if let Some(obj) = f.as_object_mut() {
@@ -1999,7 +2063,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_decoder",
-            "description": "Run a Tier-1 Rust decoder or Tier-2 JS decoder/HLA (including chained HLA-on-HLA) on the active capture. Supports windowed decoding (`start_sample`/`end_sample`), filtering (`frame_type`, `severity`, `query`), rollups (`frame_type_counts`, `severity_counts`), `uart_text` preview, and token-saving output formats (`compact`, `summary`, `full`).",
+            "description": "Run a Tier-1 Rust decoder or Tier-2 JS decoder/HLA (including chained HLA-on-HLA) on the active capture. Supports windowed decoding (`start_sample`/`end_sample`), filtering (`frame_type`, `severity`, `query`), rollups (`frame_type_counts`, `severity_counts`), `uart_text` preview, and token-saving output formats (`compact`, `summary`, `full`). For CAN, `options: {detail: 'fields'|'bits'}` adds each frame's field spans, issues and wire bits as `fields.can_trace` to `full` results.",
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
@@ -2007,11 +2071,11 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "decoder": { "type": "string" },
                     "channels": { "type": "object", "description": "Map of decoder channel id -> 0-based capture channel index (e.g. {\"rx\": 0})" },
-                    "options": { "type": "object", "description": "Decoder option overrides" },
+                    "options": { "type": "object", "description": decoder_options_description() },
                     "input_decoder": { "type": "string", "description": "Optional upstream decoder id when running a stacked HLA" },
                     "input_channels": { "type": "object", "description": "Channel map for the upstream decoder" },
-                    "input_options": { "type": "object", "description": "Option overrides for the upstream decoder" },
-                    "start_sample": { "type": "integer", "minimum": 0, "description": "Optional window start sample (inclusive)" },
+                    "input_options": { "type": "object", "description": "Option overrides for the upstream decoder (see `options`)" },
+                    "start_sample": { "type": "integer", "minimum": 0, "description": "Optional window start sample (inclusive). For CAN, about 9 nominal bit times before the frame of interest" },
                     "end_sample": { "type": "integer", "minimum": 0, "description": "Optional window end sample (exclusive)" },
                     "frame_type": { "type": "string", "description": "Filter returned frames to a specific frame_type" },
                     "severity": {
@@ -2021,10 +2085,10 @@ fn tool_definitions() -> Value {
                             { "type": "array", "items": { "type": "string", "enum": ["normal", "info", "warning", "error"] } }
                         ]
                     },
-                    "query": { "type": "string", "description": "Case-insensitive substring search across frame type, label, and JSON fields" },
+                    "query": { "type": "string", "description": "Case-insensitive substring search across frame type, label, and JSON fields (except `can_trace`)" },
                     "format": { "type": "string", "enum": ["full", "compact", "summary"], "default": "full", "description": "'compact' returns tabular rows [start, end, start_us, type, label, severity]; 'summary' returns counts + uart_text only" },
                     "offset": { "type": "integer", "minimum": 0, "default": 0 },
-                    "limit": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 200 },
+                    "limit": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 200, "description": "Most frames to return. A `full` page of frames with a `can_trace` may hold fewer: then `has_more` is true and `page_limited.next_offset` says where to continue." },
                     "max_frames": { "type": "integer", "minimum": 1, "maximum": 5000000, "default": 1000000, "description": "Frame cap for the decoder itself (before filtering and paging). When it is reached the result has `truncated: true` and `truncation` says how far the decoder got; decode the rest with `start_sample`." }
                 }
             }
@@ -2042,10 +2106,10 @@ fn tool_definitions() -> Value {
                     "format": { "type": "string", "enum": ["csv", "json", "md"], "default": "csv" },
                     "overwrite": { "type": "boolean", "default": false, "description": "Replace `path` if it already exists. Without it an existing file is never modified." },
                     "channels": { "type": "object" },
-                    "options": { "type": "object" },
+                    "options": { "type": "object", "description": "Decoder option overrides (see `run_decoder`)" },
                     "input_decoder": { "type": "string" },
                     "input_channels": { "type": "object" },
-                    "input_options": { "type": "object" },
+                    "input_options": { "type": "object", "description": "Option overrides for the upstream decoder (see `run_decoder`)" },
                     "start_sample": { "type": "integer", "minimum": 0 },
                     "end_sample": { "type": "integer", "minimum": 0 },
                     "frame_type": { "type": "string" },
@@ -2071,10 +2135,10 @@ fn tool_definitions() -> Value {
                     "path": { "type": "string", "description": "Path to a `.js` decoder file on disk (mutually exclusive with `source`)" },
                     "run_immediately": { "type": "boolean", "default": false },
                     "channels": { "type": "object" },
-                    "options": { "type": "object" },
+                    "options": { "type": "object", "description": "Decoder option overrides (see `run_decoder`)" },
                     "input_decoder": { "type": "string" },
                     "input_channels": { "type": "object" },
-                    "input_options": { "type": "object" },
+                    "input_options": { "type": "object", "description": "Option overrides for the upstream decoder (see `run_decoder`)" },
                     "start_sample": { "type": "integer", "minimum": 0 },
                     "end_sample": { "type": "integer", "minimum": 0 },
                     "frame_type": { "type": "string" },

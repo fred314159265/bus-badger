@@ -1125,3 +1125,214 @@ fn cli_glitches_says_when_and_where_results_are_cut_off() {
     assert!(complete.stdout.contains("Glitches found: 51\n"), "{}", complete.stdout);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn can_fixture(name: &str) -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../decoders/tests/fixtures/can")
+        .join(name)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The arguments that decode a CAN capture, with extra ones appended.
+fn can_args<'a>(sr: &'a str, channel: &'a str, bitrate: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["decode", sr, "-d", "can", "-c", channel, "--option", bitrate];
+    args.extend(extra);
+    args
+}
+
+#[test]
+fn cli_can_options_are_discoverable() {
+    let decoders = run_cli_json(&["decoders", "--json"]);
+    let native = decoders["native_rust"].as_array().unwrap();
+    let text = run_cli(&["decoders"]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    // The text listing names every option the registry declares, with its default.
+    for decoder in native {
+        for option in decoder["options"].as_array().unwrap() {
+            let id = option["id"].as_str().unwrap();
+            let default = match &option["default"] {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            assert!(
+                text.stdout.contains(&format!("--option {id}={default}")),
+                "{} option {id} is not listed:\n{}",
+                decoder["id"],
+                text.stdout
+            );
+        }
+    }
+    let can = native.iter().find(|d| d["id"] == "can").unwrap();
+    for id in ["detail", "fd_variant", "recovery"] {
+        assert!(
+            can["options"].as_array().unwrap().iter().any(|o| o["id"] == id),
+            "can should declare {id}"
+        );
+    }
+
+    let help = run_cli(&["decode", "--help"]).stdout;
+    for expected in ["--start-sample", "--end-sample", "detail=", "decoders"] {
+        assert!(help.contains(expected), "`{expected}` missing from:\n{help}");
+    }
+}
+
+#[test]
+fn cli_can_summary_output_has_no_trace() {
+    let sr = can_fixture("can_fd_std_brs_8.sr");
+    let text = run_cli(&can_args(&sr, "rx=0", "bitrate=1000000", &[]));
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert_eq!(text.stdout.lines().count(), 3, "{}", text.stdout);
+    let json = run_cli_json(&can_args(&sr, "rx=0", "bitrate=1000000", &["--json"]));
+    assert!(json["frames"][0]["fields"].get("can_trace").is_none(), "{json}");
+}
+
+#[test]
+fn cli_can_detail_shows_fields_bits_and_the_crc_pair() {
+    let sr = can_fixture("can_fd_std_brs_8.sr");
+    let json = run_cli_json(&can_args(
+        &sr,
+        "rx=0",
+        "bitrate=1000000",
+        &["--option", "detail=bits", "--json"],
+    ));
+    let fields = &json["frames"][0]["fields"];
+    let trace = &fields["can_trace"];
+    let spans = trace["fields"].as_array().expect("trace fields");
+    let bits = &trace["bits"];
+    let samples = bits["samples"].as_array().unwrap();
+    for parallel in ["values", "kinds", "phases"] {
+        assert_eq!(bits[parallel].as_str().unwrap().len(), samples.len(), "{parallel}");
+    }
+
+    let text = run_cli(&can_args(&sr, "rx=0", "bitrate=1000000", &["--option", "detail=bits"]));
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    for span in spans {
+        let (name, start, end) = (&span["name"], &span["start_sample"], &span["end_sample"]);
+        let listed = text.stdout.lines().any(|line| {
+            line.trim_start().starts_with(name.as_str().unwrap())
+                && line.contains(&start.to_string())
+                && line.contains(&end.to_string())
+        });
+        assert!(listed, "{span} is not listed in:\n{}", text.stdout);
+    }
+    let crc = format!(
+        "CRC-17: received 0x{:05X}, expected 0x{:05X} (match)",
+        fields["crc"].as_u64().unwrap(),
+        fields["crc_expected"].as_u64().unwrap()
+    );
+    assert!(text.stdout.contains(&crc), "`{crc}` missing from:\n{}", text.stdout);
+
+    // `fields` is the same table without the wire bits.
+    let text = run_cli(&can_args(&sr, "rx=0", "bitrate=1000000", &["--option", "detail=fields"]));
+    assert!(text.stdout.contains(&crc), "{}", text.stdout);
+    assert!(!text.stdout.contains("WIRE"), "{}", text.stdout);
+}
+
+#[test]
+fn cli_can_detail_marks_a_crc_mismatch() {
+    let dir = std::env::temp_dir().join(format!("bus_badger_cli_can_crc_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad_crc.sr").to_string_lossy().to_string();
+    let store = bus_badger_core::load_sr(can_fixture("can_fd_std_without_brs_8.sr")).unwrap();
+    // Invert one 1 Mbit/s bit (100 samples) of the payload, choosing one that leaves the bit
+    // stuffing intact so that only the CRC notices.
+    let request = bus_badger_decoders::DecodeRequest::new()
+        .with_channel("rx", 0)
+        .with_option("bitrate", serde_json::json!(1_000_000));
+    let corrupted = (30..90)
+        .find_map(|bit| {
+            let mut copy = store.clone();
+            let start = 1014 + bit * 100;
+            let level = copy.sample_at(0, start + 50).unwrap();
+            copy.fill_range(0, start, start + 100, level == 0).unwrap();
+            let frames = bus_badger_decoders::default_registry()
+                .decode("can", &copy, &request)
+                .unwrap();
+            (frames.first()?.frame_type == "crc_error").then_some(copy)
+        })
+        .expect("some payload bit breaks only the CRC");
+    bus_badger_core::save_sr(&corrupted, &bad).unwrap();
+
+    let text = run_cli(&can_args(&bad, "rx=0", "bitrate=1000000", &["--option", "detail=fields"]));
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert!(text.stdout.contains("(MISMATCH)"), "{}", text.stdout);
+    assert!(
+        text.stdout.lines().any(|l| l.trim_start().starts_with("! ")),
+        "the CRC field carries an issue:\n{}",
+        text.stdout
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_decode_window_targets_one_frame() {
+    let sr = can_fixture("mcp2515dm-bm-125kbits_msg_222_5bytes.sr");
+    let all = run_cli_json(&can_args(&sr, "rx=2", "bitrate=125000", &["--json"]));
+    let frames = all["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 3);
+    let start = (frames[1]["start_sample"].as_u64().unwrap() - 300).to_string();
+    let end = frames[1]["end_sample"].to_string();
+
+    let window = ["--start-sample", start.as_str(), "--end-sample", end.as_str(), "--json"];
+    let one = run_cli_json(&can_args(&sr, "rx=2", "bitrate=125000", &window));
+    assert_eq!(one["total_frames"], 1, "{one}");
+    assert_eq!(one["frames"][0], frames[1]);
+
+    let reversed = ["--start-sample", end.as_str(), "--end-sample", start.as_str(), "--json"];
+    let run = run_cli(&can_args(&sr, "rx=2", "bitrate=125000", &reversed));
+    assert_ne!(run.code, Some(0));
+    let doc: Value = serde_json::from_str(&run.stdout).expect("error as JSON");
+    assert!(doc["error"]["message"].as_str().unwrap().contains("--start-sample"), "{doc}");
+}
+
+#[test]
+fn cli_can_frames_beyond_the_trace_budget_can_be_targeted_with_the_printed_window() {
+    let dir = std::env::temp_dir().join(format!("bus_badger_cli_can_budget_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sr = dir.join("busy.sr").to_string_lossy().to_string();
+
+    // One recorded frame repeated back to back, with only the three-bit intermission between
+    // the copies: the least idle time the printed window has to work with.
+    let one = bus_badger_core::load_sr(can_fixture("can_fd_std_brs_8.sr")).unwrap();
+    let (frame_start, frame_end) = (1014, 9031);
+    let mut runs = Vec::new();
+    let mut run_start = frame_start;
+    for at in frame_start + 1..=frame_end {
+        let level = one.sample_at(0, run_start).unwrap();
+        if at == frame_end || one.sample_at(0, at).unwrap() != level {
+            runs.push((run_start - frame_start, at - frame_start, level != 0));
+            run_start = at;
+        }
+    }
+    let copies = 515;
+    let period = frame_end - frame_start + 300;
+    let mut store =
+        bus_badger_core::CaptureStore::with_default_channels(one.sample_rate(), 1).unwrap();
+    store.fill_range(0, 0, 2_000 + copies * period, true).unwrap();
+    for copy in 0..copies {
+        let at = 1_000 + copy * period;
+        for &(start, end, high) in &runs {
+            store.fill_range(0, at + start, at + end, high).unwrap();
+        }
+    }
+    bus_badger_core::save_sr(&store, &sr).unwrap();
+
+    let detail = ["--option", "detail=fields", "--limit", "1000"];
+    let all = run_cli(&can_args(&sr, "rx=0", "bitrate=1000000", &detail));
+    assert_eq!(all.code, Some(0), "{}", all.stderr);
+    let hint = all.stdout.lines().last().unwrap();
+    assert!(hint.starts_with("3 shown frame(s) have no field trace"), "{hint}");
+
+    let window: Vec<&str> = hint[hint.find("--start-sample").unwrap()..].split(' ').collect();
+    let mut args = can_args(&sr, "rx=0", "bitrate=1000000", &detail);
+    args.extend(window);
+    args.push("--json");
+    let target = run_cli_json(&args);
+    assert_eq!(target["total_frames"], 1, "{target}");
+    let frame = &target["frames"][0];
+    assert_eq!(frame["start_sample"], 1_000 + 512 * period);
+    assert_eq!(frame["frame_type"], "can_fd_frame");
+    assert!(frame["fields"]["can_trace"]["fields"].is_array(), "{frame}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

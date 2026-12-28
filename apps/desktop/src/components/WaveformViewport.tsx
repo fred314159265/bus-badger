@@ -36,6 +36,7 @@ import {
 } from "../types/studio";
 import { prepareCanvas } from "./waveform/canvas";
 import { drawRuler, RULER_HEIGHT, type DrawnMarker } from "./waveform/drawRuler";
+import { FrameNavigation } from "./waveform/FrameNavigation";
 import { drawWaveform, type DrawnGlitchBadge } from "./waveform/drawWaveform";
 import { readPalette } from "./waveform/palette";
 import { buildRows, isChannelRow } from "./waveform/rows";
@@ -1429,6 +1430,14 @@ export function WaveformViewport({
                 >
                   {row.label}
                 </span>
+                <FrameNavigation
+                  row={row}
+                  viewport={tab.viewport}
+                  sampleCount={tab.recordedSampleCount}
+                  selectedFrameId={selectedFrameId}
+                  onSelectFrame={onSelectFrame}
+                  onViewportChange={onViewportChange}
+                />
                 {row.analyzer.kind === "native" && (
                   <button
                     type="button"

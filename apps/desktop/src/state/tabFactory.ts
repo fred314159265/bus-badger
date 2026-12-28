@@ -369,6 +369,7 @@ export async function hydrateLoadedSrFromSummary(
           enabled: a.enabled,
           expanded: true,
           radix: a.radix ?? (a.decoderId === "uart" ? "ascii" : "hex"),
+          showCanStatusRow: a.showCanStatusRow,
           channels: a.channels,
           options: a.options,
           frames: [],

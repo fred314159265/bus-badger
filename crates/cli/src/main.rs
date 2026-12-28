@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod can_trace;
+
 #[derive(Parser)]
 #[command(
     name = "bus-badger-cli",
@@ -229,9 +231,20 @@ enum Commands {
         #[arg(short = 'c', long = "channel")]
         channels: Vec<String>,
 
-        /// Decoder option `key=value` (repeatable, e.g. `--option baud=115200`)
+        /// Decoder option `key=value` (repeatable, e.g. `--option baud=115200`). The
+        /// `decoders` command lists every decoder's options. For CAN, `detail=fields` adds
+        /// each frame's fields, errors and CRC pair, and `detail=bits` also the wire bits
         #[arg(long = "option")]
         options: Vec<String>,
+
+        /// Decode from this sample on. For CAN, start at least seven bit times before the
+        /// frame, so that the decoder sees the idle bus first
+        #[arg(long, value_name = "SAMPLE")]
+        start_sample: Option<u64>,
+
+        /// Stop decoding at this sample (exclusive)
+        #[arg(long, value_name = "SAMPLE")]
+        end_sample: Option<u64>,
 
         /// Upstream decoder ID when running a stacked JS High-Level Analyzer (overrides script meta)
         #[arg(long)]
@@ -823,6 +836,20 @@ async fn run(cli: Cli) -> Result<()> {
                         chs.join(", "),
                         d.description
                     );
+                    for o in &d.options {
+                        let choices: Vec<String> = o.choices.iter().map(option_value_text).collect();
+                        println!(
+                            "      --option {}={}  {}{}",
+                            o.id,
+                            option_value_text(&o.default),
+                            o.description,
+                            if choices.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" [{}]", choices.join(", "))
+                            }
+                        );
+                    }
                 }
             }
         }
@@ -833,6 +860,8 @@ async fn run(cli: Cli) -> Result<()> {
             script,
             channels,
             options,
+            start_sample,
+            end_sample,
             stack,
             input_channels,
             input_options,
@@ -842,6 +871,11 @@ async fn run(cli: Cli) -> Result<()> {
             progress,
             json,
         } => {
+            if let (Some(start), Some(end)) = (start_sample, end_sample) {
+                if start > end {
+                    bail!("invalid sample window: --start-sample {start} is after --end-sample {end}");
+                }
+            }
             let interrupt = InterruptWatch::install(json).await;
             let summary = load_capture_file(&mut engine, &file, false)?;
 
@@ -869,6 +903,8 @@ async fn run(cli: Cli) -> Result<()> {
                 Some(parse_kv_options(&input_options)?)
             };
 
+            // The options a CAN decoder in this run gets: its own, or the upstream ones.
+            let can_options = in_opt_map.clone().unwrap_or_else(|| opt_map.clone());
             let job = engine.prepare_decode(&DecodeQuery {
                 decoder_id,
                 channels: ch_map,
@@ -876,6 +912,8 @@ async fn run(cli: Cli) -> Result<()> {
                 input_decoder: stack,
                 input_channels: in_ch_map,
                 input_options: in_opt_map,
+                start_sample,
+                end_sample,
                 frame_type,
                 limit,
                 ..DecodeQuery::default()
@@ -908,6 +946,9 @@ async fn run(cli: Cli) -> Result<()> {
                         println!("  [log] {l}");
                     }
                 }
+                if res.frames.iter().any(can_trace::has_bits) {
+                    println!("{}", can_trace::WIRE_LEGEND);
+                }
                 println!(
                     "{:<12} {:<12} {:<14} {:<15} LABEL",
                     "START", "END", "TIME (us)", "TYPE"
@@ -921,6 +962,12 @@ async fn run(cli: Cli) -> Result<()> {
                         f.frame_type,
                         f.label
                     );
+                    print!("{}", can_trace::describe(f));
+                }
+                if let Some(hint) =
+                    can_trace::omitted_hint(&res.frames, summary.sample_rate, &can_options)
+                {
+                    println!("{hint}");
                 }
             }
 
@@ -1650,6 +1697,14 @@ fn parse_kv_channels(items: &[String]) -> Result<BTreeMap<String, usize>> {
         map.insert(k.to_string(), idx);
     }
     Ok(map)
+}
+
+/// A decoder option's value as `--option key=value` takes it: strings without quotes.
+fn option_value_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
 }
 
 fn parse_kv_options(items: &[String]) -> Result<BTreeMap<String, Value>> {

@@ -1700,3 +1700,13 @@ export async function openGitHubIssueUrl(url: string): Promise<void> {
 }
 
 
+
+export function inspectCanFrame(
+  sessionId: string,
+  channels: Record<string, number>,
+  options: Record<string, unknown>,
+  start: number,
+  end: number
+): Promise<Record<string, unknown> | null> {
+  return invoke("inspect_can_frame", { sessionId, channels, options, start, end });
+}

@@ -33,6 +33,7 @@ export interface SavedSessionAnalyzer {
   parentId?: string;
   enabled: boolean;
   radix?: RadixFormat;
+  showCanStatusRow?: boolean;
   channels: Record<string, number>;
   options: Record<string, unknown>;
   source?: string;
@@ -184,6 +185,7 @@ export function serializeSessionJson(
       parentId: a.parentId,
       enabled: a.enabled,
       radix: a.radix,
+      showCanStatusRow: a.showCanStatusRow,
       channels: a.channels,
       options: a.options,
       source: a.source,
@@ -287,6 +289,8 @@ function parseAnalyzers(v: unknown, captureFilePath?: string): SavedSessionAnaly
       parentId: asString(raw.parentId),
       enabled: typeof raw.enabled === "boolean" ? raw.enabled : true,
       radix,
+      showCanStatusRow: decoderId === "can" && typeof raw.showCanStatusRow === "boolean"
+        ? raw.showCanStatusRow : undefined,
       channels: parseChannelMap(raw.channels),
       options: isRecord(raw.options) ? raw.options : {},
       source: asString(raw.source),

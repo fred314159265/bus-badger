@@ -47,6 +47,11 @@ export function installRecordingCanvas(): void {
   HTMLElement.prototype.getBoundingClientRect = () => new DOMRect(0, 0, CANVAS_WIDTH, 300);
 }
 
+/** Raw canvas calls for checking geometry independently of the drawing checksum. */
+export function drawingCallsOf(canvas: HTMLCanvasElement): readonly string[] {
+  return drawings.get(canvas) ?? [];
+}
+
 /** What `canvas` shows: its text in full, and a checksum of what is drawn in between. */
 export function drawingOf(canvas: HTMLCanvasElement): string {
   const out: string[] = [];
@@ -55,7 +60,7 @@ export function drawingOf(canvas: HTMLCanvasElement): string {
     if (run.length > 0) out.push(`${run.length} calls, checksum ${checksum(run.join())}`);
     run = [];
   };
-  for (const line of drawings.get(canvas) ?? []) {
+  for (const line of drawingCallsOf(canvas)) {
     if (line.startsWith("fillText(")) {
       endRun();
       out.push(line);
