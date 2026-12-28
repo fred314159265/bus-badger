@@ -65,7 +65,10 @@ async function openSession(): Promise<string> {
   render(<App />);
   fireEvent.click(await screen.findByRole("button", { name: /Open \.sr Capture/ }));
   await screen.findByRole("tab", { name: /bench\.sr/ });
-  await waitFor(() => expect(fakeBackend.callsTo("run_script_decoder")).toHaveLength(2));
+  // At least: a debounced second pass may already have run on a slow machine.
+  await waitFor(() =>
+    expect(fakeBackend.callsTo("run_script_decoder").length).toBeGreaterThanOrEqual(2)
+  );
   await settle();
   return fakeBackend.lastCall("load_sr_file")!.args.sessionId;
 }
@@ -552,12 +555,14 @@ describe("the popped-out JS Studio", () => {
     vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { clipboard: { writeText } }));
 
     received.length = 0;
+    const isTemplateRun = (r: any) => r.options?.max_us === 2;
+    expect(scriptRuns().some(isTemplateRun)).toBe(false);
     await send({ type: "load_template", templateId: "glitch-detector" });
     // The window must take this source over even if it was just typing.
     const forced = received.filter((m) => m.type === "state_sync" && m.snapshot.sourceForced);
     expect(forced).toHaveLength(1);
-    await waitFor(() => expect(scriptRuns().length).toBeGreaterThan(2));
-    expect(scriptRuns()[2]).toMatchObject({
+    await waitFor(() => expect(scriptRuns().some(isTemplateRun)).toBe(true));
+    expect(scriptRuns().find(isTemplateRun)).toMatchObject({
       analyzer_id: "an-hla1",
       channels: { sig: 3 },
       options: { max_us: 2 },
