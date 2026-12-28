@@ -276,6 +276,16 @@ describe("captures left behind by an earlier run", () => {
     await waitFor(() => expect(removals().map((c) => c.args.sessionId)).toEqual([sessionId]));
   });
 
+  it("say when the device had cut them short", async () => {
+    offer("Boot failure");
+    fakeBackend.on("restore_capture", (args) => ({ ...loaded(args), stop_reason: "usb_error" }));
+    render(<App />);
+    await click("Restore");
+    await screen.findByText(
+      /Restored 1 unsaved capture .*Warning: Boot failure: This capture is incomplete/
+    );
+  });
+
   it("stay on offer when they cannot be restored", async () => {
     offer("Good", "Damaged");
     fakeBackend.on("restore_capture", (args) =>

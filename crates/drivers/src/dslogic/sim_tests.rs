@@ -1863,7 +1863,7 @@ async fn sim_full_buffer_capture_has_no_stop_reason() {
 
 #[test]
 fn driver_switches_accept_every_form_a_client_can_send() {
-    use super::protocol::{CLK_TYPE_BIT, FILTER_BIT, INT_TEST_BIT};
+    use super::protocol::{CLK_EDGE_BIT, CLK_TYPE_BIT, FILTER_BIT, INT_TEST_BIT};
     let profile = lookup_profile(DS_VENDOR_ID, 0x0029).unwrap();
     let mode_word = |key: &str, value: &serde_json::Value| {
         let cfg = CaptureConfig {
@@ -1882,10 +1882,10 @@ fn driver_switches_accept_every_form_a_client_can_send() {
         ("internal_test", INT_TEST_BIT),
     ] {
         // The CLI turns `key=1` into a number and `key=true` into a bool.
-        for on in [json!(1), json!(true), json!("1"), json!("TRUE")] {
+        for on in [json!(1), json!(1.0), json!(true), json!("1"), json!("TRUE")] {
             assert_ne!(mode_word(key, &on).unwrap() & (1 << bit), 0, "{key}={on}");
         }
-        for off in [json!(0), json!(false), json!("0"), json!("false"), json!(null)] {
+        for off in [json!(0), json!(0.0), json!(false), json!("0"), json!("false"), json!(null)] {
             assert_eq!(mode_word(key, &off).unwrap() & (1 << bit), 0, "{key}={off}");
         }
         for bad in [json!("2t"), json!(2), json!(0.5), json!([])] {
@@ -1895,6 +1895,13 @@ fn driver_switches_accept_every_form_a_client_can_send() {
     }
     assert_ne!(mode_word("filter", &json!("1T")).unwrap() & (1 << FILTER_BIT), 0);
     assert_eq!(mode_word("filter", &json!("none")).unwrap() & (1 << FILTER_BIT), 0);
+
+    for (edge, bit) in [(json!("Falling"), 1), (json!("rising"), 0), (json!(null), 0)] {
+        assert_eq!((mode_word("clock_edge", &edge).unwrap() >> CLK_EDGE_BIT) & 1, bit, "{edge}");
+    }
+    for bad in [json!("fall"), json!(1), json!(true)] {
+        assert!(mode_word("clock_edge", &bad).unwrap_err().to_string().contains("clock_edge"));
+    }
 }
 
 #[test]
@@ -1936,4 +1943,5 @@ fn continuous_pre_trigger_is_a_share_of_one_second() {
         "{:?}",
         plan.warnings
     );
+    assert!(plan.warnings[0].contains("the sample rate"), "{:?}", plan.warnings);
 }

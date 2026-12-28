@@ -11,6 +11,7 @@ import type {
   PulseInspection,
   ScriptDiagnostic,
 } from "../types/studio";
+import { endedEarlyWarning } from "../utils/captureMessages";
 import { isAllowedGitHubIssueUrl } from "../utils/diagnostics";
 import {
   computeSyntheticStats,
@@ -316,6 +317,7 @@ interface LoadedCaptureInfo {
   memory_bytes: number;
   disk_bytes?: number;
   compression_ratio?: number;
+  stop_reason?: string | null;
   warnings?: string[];
   session_json: string | null;
   channels: {
@@ -331,6 +333,7 @@ interface LoadedCaptureInfo {
 export type LoadedCapture = CaptureSummaryResult & { sessionJson?: string | null };
 
 function toLoadedCapture(info: LoadedCaptureInfo): LoadedCapture {
+  const endedEarly = endedEarlyWarning(info.stop_reason);
   return {
     sessionId: info.session_id,
     sampleRate: info.sample_rate,
@@ -339,7 +342,8 @@ function toLoadedCapture(info: LoadedCaptureInfo): LoadedCapture {
     memoryBytes: info.memory_bytes,
     diskBytes: info.disk_bytes ?? 0,
     compressionRatio: info.compression_ratio ?? 1.0,
-    warnings: info.warnings ?? [],
+    stopReason: info.stop_reason ?? null,
+    warnings: [...(endedEarly ? [endedEarly] : []), ...(info.warnings ?? [])],
     sessionJson: info.session_json,
     channels: info.channels.map((c) => ({
       index: c.index,

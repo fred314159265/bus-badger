@@ -4,6 +4,7 @@ import {
   closeSession,
   isPathNotAllowedError,
   listDevices,
+  loadSrFile,
   onCaptureProgress,
   onJsFileChanged,
   pickOpenJsPath,
@@ -40,6 +41,33 @@ describe("desktop bridge — session lifecycle", () => {
   it("closeSession releases the backend session for that tab", async () => {
     await closeSession("tab-7");
     expect(fakeBackend.calls).toEqual([{ cmd: "close_session", args: { sessionId: "tab-7" } }]);
+  });
+
+  it("says that an opened file holds a capture the device cut short", async () => {
+    const open = (stop_reason: string | null) => {
+      fakeBackend.on("load_sr_file", (args) => ({
+        session_id: args.sessionId,
+        sample_rate: 1_000_000,
+        sample_count: 2_000,
+        trigger_sample: null,
+        stop_reason,
+        memory_bytes: 4_000,
+        session_json: null,
+        warnings: ["2 analog channels were not loaded"],
+        channels: fakeChannels(2),
+      }));
+      return loadSrFile("tab-1", "/caps/a.sr");
+    };
+    const short = await open("short_capture");
+    expect(short.stopReason).toBe("short_capture");
+    expect(short.warnings).toEqual([
+      "This capture is incomplete: the device stored fewer samples than requested",
+      "2 analog channels were not loaded",
+    ]);
+    // Stopping a capture on purpose is not a problem with the file.
+    for (const reason of [null, "user_stopped"]) {
+      expect((await open(reason)).warnings).toEqual(["2 analog channels were not loaded"]);
+    }
   });
 
   it("asks the backend for devices instead of inventing a demo device", async () => {

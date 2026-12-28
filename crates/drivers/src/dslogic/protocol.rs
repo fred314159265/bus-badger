@@ -160,9 +160,13 @@ fn switch_option(config: &CaptureConfig, key: &str) -> Result<Option<bool>> {
     let Some(value) = config.options.get(key).filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    let text = value
-        .as_str()
-        .map_or_else(|| value.to_string(), str::to_ascii_lowercase);
+    let text = match value.as_f64() {
+        Some(1.0) => "1".to_string(),
+        Some(0.0) => "0".to_string(),
+        _ => value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_ascii_lowercase),
+    };
     match text.as_str() {
         "true" | "1" => Ok(Some(true)),
         "false" | "0" => Ok(Some(false)),
@@ -255,17 +259,21 @@ impl DsLogicCapturePlan {
         }
 
         let internal_test = switch_option(config, "internal_test")?.unwrap_or(false);
-        let filter_1t = match switch_option(config, "filter")? {
-            Some(on) => on,
-            None => switch_option(config, "filter_1t")?.unwrap_or(false),
-        };
+        let older_name = switch_option(config, "filter_1t")?;
+        let filter_1t = switch_option(config, "filter")?.or(older_name).unwrap_or(false);
         let external_clock = switch_option(config, "external_clock")?.unwrap_or(false);
-        let clock_falling_edge = config
-            .options
-            .get("clock_edge")
-            .and_then(|v| v.as_str())
-            .map(|s| s.eq_ignore_ascii_case("falling"))
-            .unwrap_or(false);
+        let clock_falling_edge = match config.options.get("clock_edge") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(v) => match v.as_str().map(str::to_ascii_lowercase).as_deref() {
+                Some("rising") => false,
+                Some("falling") => true,
+                _ => {
+                    return Err(DriverError::InvalidConfig(format!(
+                        "DSLogic option `clock_edge` cannot be {v}: use \"rising\" or \"falling\""
+                    )))
+                }
+            },
+        };
         let trigger_timeout_ms = trigger_timeout_option(config);
 
         let effective_mode = if internal_test {
@@ -433,10 +441,11 @@ impl DsLogicCapturePlan {
                     format!(
                         "in {} mode the {} keeps at most {max_percent}% of its on-board memory per \
                          channel ({max_samples} samples here) as pre-trigger. Lower \
-                         pre_trigger_ratio or the sample count, or enable fewer channels, to get \
+                         pre_trigger_ratio or the sample {}, or enable fewer channels, to get \
                          the full pre-trigger window.",
                         if channel_mode.stream { "stream" } else { "buffer" },
-                        profile.model
+                        profile.model,
+                        if config.continuous { "rate" } else { "count" }
                     )
                 } else {
                     format!(

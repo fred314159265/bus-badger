@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   appendWarnings,
   captureToastMessage,
+  endedEarlyWarning,
   isCaptureFault,
   toastDurationMs,
 } from "../utils/captureMessages";
@@ -33,6 +34,7 @@ describe("capture toast messages", () => {
       expect(msg).toContain(`kept ${SUMMARY}`);
       expect(msg.startsWith("Captured")).toBe(false);
       expect(isCaptureFault(code)).toBe(true);
+      expect(endedEarlyWarning(code)).toContain("incomplete");
     }
     for (const code of [null, undefined, "", "user_stopped", "disk_limit", "hardware_limit", "short_capture"]) {
       expect(isCaptureFault(code)).toBe(false);

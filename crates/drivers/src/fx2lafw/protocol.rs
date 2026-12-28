@@ -62,7 +62,8 @@ pub fn soft_pre_trigger_samples(
     let ratio = (spec.pre_trigger_ratio as f64).clamp(0.0, MAX_SOFT_PRE_TRIGGER_RATIO);
     match target_samples {
         Some(t) => {
-            let requested = ((t as f64 * ratio).round() as u64).min(t);
+            // The triggering sample itself must fit too; rounding fills a tiny capture.
+            let requested = ((t as f64 * ratio).round() as u64).min(t.saturating_sub(1));
             (
                 requested,
                 requested.min(MAX_SOFT_PRE_TRIGGER_SAMPLES as u64) as usize,
