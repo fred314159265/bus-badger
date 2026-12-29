@@ -38,6 +38,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dense_clock_pulses_are_paged_as_trace_detail_only() {
+        let mut engine = SessionEngine::with_defaults();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../decoders/tests/fixtures/spi/mx25l1605d_probe.sr");
+        call_tool(&mut engine, "load_capture", json!({"path":path})).await;
+        let mut args = json!({"decoder":"spi","channels":{"cs":0,"miso":1,"clk":2,"mosi":3},
+            "format":"full","limit":150,"frame_type":"transfer"});
+        let summary = call_tool(&mut engine, "run_decoder", args.clone()).await;
+        assert_eq!(summary["bus_summary"]["single_sample_clock_pulses"], 7077);
+        assert_eq!(summary["returned_frames"], 150);
+        assert!(summary.get("page_limited").is_none());
+        assert!(!summary["frames"].to_string().contains("\"pulses\""));
+        args["options"] = json!({"detail":"bits"});
+        let page = call_tool(&mut engine, "run_decoder", args.clone()).await;
+        assert_eq!(page["bus_summary"], summary["bus_summary"]);
+        assert_eq!(page["page_limited"]["reason"], "clock_trace_size");
+        let next = page["page_limited"]["next_offset"].as_u64().unwrap() as usize;
+        assert_eq!(next, page["frames"].as_array().unwrap().len());
+        args["offset"] = json!(next);
+        let rest = call_tool(&mut engine, "run_decoder", args).await;
+        assert_eq!(rest["frames"][0]["start_sample"], summary["frames"][next]["start_sample"]);
+    }
+
+    #[tokio::test]
+    async fn clocked_summary_survives_filtering_and_trace_bits_are_not_search_hits() {
+        let mut engine = SessionEngine::with_defaults();
+        call_tool(&mut engine, "capture",
+            json!({"device":"demo","sample_rate":4_000_000,"sample_count":200_000})).await;
+        for format in ["full","compact","summary"] {
+            let res=call_tool(&mut engine,"run_decoder",json!({
+                "decoder":"i2c","channels":{"scl":5,"sda":6},"format":format,
+                "options":{"detail":"bits","min_setup_ns":10000},"query":"R/W"
+            })).await;
+            assert_eq!(res["total_frames"],0);
+            assert_eq!(res["bus_summary"]["addresses"]["0x48"]["read"],1);
+            assert_eq!(res["bus_summary"]["addresses"]["0x48"]["write"],1);
+            assert_eq!(res["bus_summary"]["addresses"]["0x48"]["nack"],0);
+            assert!(res["bus_summary"]["issues"]["setup_short"].as_u64().unwrap()>0);
+        }
+    }
+
+    #[tokio::test]
     async fn full_llm_workflow_capture_decode_and_hot_reload_hla() {
         let mut engine = SessionEngine::with_defaults();
 
