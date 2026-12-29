@@ -33,10 +33,13 @@ export interface NativeDecoderSchema {
   swappablePair?: [string, string];
 }
 
-const clockOptions: DecoderOptionField[] = [
+const traceOptions: DecoderOptionField[] = [
   { id: "detail", label: "Detail", kind: "select", defaultValue: "summary",
     choices: [{ label: "Summary", value: "summary" }, { label: "Wire bits", value: "bits" }] },
   { id: "trace_start_sample", label: "Bits from sample", kind: "number", defaultValue: 0, min: 0, step: 1 },
+];
+const clockOptions: DecoderOptionField[] = [
+  ...traceOptions,
   { id: "min_setup_ns", label: "Min setup (ns)", kind: "number", defaultValue: 0, min: 0, step: 1 },
   { id: "min_hold_ns", label: "Min hold (ns)", kind: "number", defaultValue: 0, min: 0, step: 1 },
   { id: "min_high_ns", label: "Min high (ns)", kind: "number", defaultValue: 0, min: 0, step: 1 },
@@ -342,12 +345,14 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
         id: "speed",
         label: "Bus Speed",
         kind: "select",
-        defaultValue: "standard",
+        defaultValue: "auto",
         choices: [
           { label: "Standard", value: "standard" },
-          { label: "Overdrive", value: "overdrive" },
+          { label: "Start in overdrive", value: "overdrive" },
+          { label: "Auto (follow commands)", value: "auto" },
         ],
       },
+      ...traceOptions,
     ],
   },
   i2s: {
@@ -456,6 +461,10 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
         kind: "boolean",
         defaultValue: false,
       },
+      { id: "no_reply_data", label: "Data after no reply", kind: "boolean", defaultValue: false },
+      { id: "target_sample", label: "Target sample", kind: "select", defaultValue: "falling",
+        choices: [{label:"Falling edge",value:"falling"},{label:"Before next rise",value:"before_rise"}] },
+      ...traceOptions,
     ],
     swappablePair: ["swclk", "swdio"],
   },

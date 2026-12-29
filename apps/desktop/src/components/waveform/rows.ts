@@ -98,7 +98,7 @@ export function buildRows(
       const labels = decoderLabels(a);
       const can = a.decoderId === "can" ? canLayout(a) : undefined;
       labels.forEach((lbl, rIdx) => {
-        const clocked = rIdx === 0 && (a.decoderId === "i2c" || a.decoderId === "spi");
+        const clocked = rIdx === 0 && ["i2c", "spi", "swd", "onewire"].includes(a.decoderId);
         const bitHeight = (uart || clocked) && a.options.detail === "bits" ? VALUE_HEIGHT : can?.bitHeight ?? 0;
         const height = decRowH + bitHeight + (can?.statusHeight ?? 0);
         out.push({

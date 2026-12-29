@@ -4,12 +4,12 @@ use crate::{DecodeRequest, DecoderError, OptionDecl, Result};
 use bus_badger_core::{DecodedFrame, FrameSeverity};
 use serde_json::{json, Value};
 
-pub(super) fn options(mut options: Vec<OptionDecl>) -> Vec<OptionDecl> {
+pub(super) fn trace_options(mut options: Vec<OptionDecl>) -> Vec<OptionDecl> {
     options.push(OptionDecl {
         id: "detail".into(),
         name: "Detail".into(),
         description:
-            "Add clock_trace with wire bits and one-sample pulse locations for up to 512 words."
+            "Add clock_trace with wire bits and sample positions for up to 512 words or phases."
                 .into(),
         default: json!("summary"),
         choices: vec![json!("summary"), json!("bits")],
@@ -22,6 +22,11 @@ pub(super) fn options(mut options: Vec<OptionDecl>) -> Vec<OptionDecl> {
         default: json!(0),
         choices: vec![],
     });
+    options
+}
+
+pub(super) fn options(options: Vec<OptionDecl>) -> Vec<OptionDecl> {
+    let mut options = trace_options(options);
     for (id, name, description) in [
         (
             "min_setup_ns",
@@ -65,13 +70,17 @@ pub(super) fn options(mut options: Vec<OptionDecl>) -> Vec<OptionDecl> {
 pub(super) struct Inspection {
     rate: u64,
     limits: [u64; 5],
+    trace: TraceBudget,
+}
+
+pub(super) struct TraceBudget {
     bits: bool,
     remaining: usize,
     from: u64,
 }
 
-impl Inspection {
-    pub fn new(req: &DecodeRequest, rate: u64) -> Result<Self> {
+impl TraceBudget {
+    pub fn new(req: &DecodeRequest) -> Result<Self> {
         let bits = match req.option_str("detail", "summary")? {
             "summary" => false,
             "bits" => true,
@@ -82,6 +91,41 @@ impl Inspection {
                 ))
             }
         };
+        Ok(Self {
+            bits,
+            remaining: 512,
+            from: req.option_u64("trace_start_sample", 0)?,
+        })
+    }
+
+    pub fn tracing(&self, sample: u64) -> bool {
+        self.bits && self.remaining > 0 && sample >= self.from
+    }
+
+    fn attach(&mut self, frame: &mut DecodedFrame, bits: Vec<Value>, narrow: &[ClockPulse]) {
+        if self.bits {
+            if self.tracing(frame.start_sample) && !bits.is_empty() {
+                let mut trace = json!({"bits":bits});
+                if !narrow.is_empty() {
+                    trace["pulses"] = json!(narrow);
+                }
+                frame.fields.insert("clock_trace".into(), trace);
+                self.remaining -= 1;
+            } else {
+                frame
+                    .fields
+                    .insert("clock_trace_omitted".into(), json!(true));
+            }
+        }
+    }
+
+    pub fn attach_bits(&mut self, frame: &mut DecodedFrame, bits: Vec<Value>) {
+        self.attach(frame, bits, &[]);
+    }
+}
+
+impl Inspection {
+    pub fn new(req: &DecodeRequest, rate: u64) -> Result<Self> {
         let mut limits = [0; 5];
         for (limit, id) in limits.iter_mut().zip([
             "min_setup_ns",
@@ -107,9 +151,7 @@ impl Inspection {
         Ok(Self {
             rate,
             limits,
-            bits,
-            remaining: 512,
-            from: req.option_u64("trace_start_sample", 0)?,
+            trace: TraceBudget::new(req)?,
         })
     }
 
@@ -120,24 +162,11 @@ impl Inspection {
     }
 
     pub fn tracing(&self, sample: u64) -> bool {
-        self.bits && self.remaining > 0 && sample >= self.from
+        self.trace.tracing(sample)
     }
 
     pub fn attach(&mut self, frame: &mut DecodedFrame, timing: Timing) {
-        if self.bits {
-            if self.tracing(frame.start_sample) && !timing.bits.is_empty() {
-                let mut trace = json!({"bits":timing.bits});
-                if !timing.narrow.is_empty() {
-                    trace["pulses"] = json!(timing.narrow);
-                }
-                frame.fields.insert("clock_trace".into(), trace);
-                self.remaining -= 1;
-            } else {
-                frame
-                    .fields
-                    .insert("clock_trace_omitted".into(), json!(true));
-            }
-        }
+        self.trace.attach(frame, timing.bits, &timing.narrow);
         if timing.cycles > 0 {
             let total = timing.high + timing.low;
             if self.rate > 0 {

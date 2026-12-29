@@ -843,12 +843,12 @@ export function BottomWorkbench({
 
               {selectedFrame && (
                 <aside
-                  className={`frame-detail-pane${isCanFrame(selectedFrame) || ["UART","I2C","SPI"].includes(selectedFrame.protocol.toUpperCase()) ? " can-detail-pane" : ""}`}
+                  className={`frame-detail-pane${isCanFrame(selectedFrame) || ["UART","I2C","SPI","SWD","ONEWIRE","1-WIRE"].includes(selectedFrame.protocol.toUpperCase()) ? " can-detail-pane" : ""}`}
                   aria-label="Selected frame details"
                 >
                   {selectedFrame.protocol.toUpperCase() === "UART" && selectedFrame.frameType !== "unknown_option" ? (
                     <UartFrameInspector frame={selectedFrame} sampleRate={tab.recordedSampleRate} onJumpToSample={onJumpToSample} />
-                  ) : ["I2C","SPI"].includes(selectedFrame.protocol.toUpperCase()) ? (
+                  ) : ["I2C","SPI","SWD","ONEWIRE","1-WIRE"].includes(selectedFrame.protocol.toUpperCase()) ? (
                     <ClockFrameInspector frame={selectedFrame} frames={analyzerById.get(selectedFrame.analyzerId)?.frames ?? []}
                       sampleRate={tab.recordedSampleRate} onJumpToSample={onJumpToSample} />
                   ) : isCanFrame(selectedFrame) ? (

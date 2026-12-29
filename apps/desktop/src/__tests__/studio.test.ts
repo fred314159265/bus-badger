@@ -2060,6 +2060,10 @@ describe("I2S, SWD, CAN FD, and I2C filter decoder schemas and radix formatting"
       turnaround: 1,
       overrun_detection: "auto",
       strict_start: false,
+      no_reply_data: false,
+      target_sample: "falling",
+      detail: "summary",
+      trace_start_sample: 0,
     });
     expect(getDefaultDecoderOptions("can")).toEqual({
       bitrate: 500_000,

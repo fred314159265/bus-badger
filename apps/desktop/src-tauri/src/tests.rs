@@ -1537,3 +1537,31 @@ fn selected_spi_word_replays_short_pulses_on_both_outer_edges() {
         assert_eq!(pulses[14]["sample"], 16);
     }
 }
+
+#[test]
+fn selected_swd_and_onewire_replay_match_the_original_samples() {
+    let decoders = bus_badger_decoders::default_registry();
+    for (decoder, path, channels) in [
+        ("swd", "swd/ftdi_init_write_0xabbabeeb.sr", channel_map(&[("swclk", 0), ("swdio", 1)])),
+        ("onewire", "onewire/ds18b20.sr", channel_map(&[("owr", 0)])),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../crates/decoders/tests/fixtures").join(path);
+        let (store, _) = load_sr_with_session(&path).unwrap();
+        let cache = Mutex::new(FrameCache::default());
+        let result = run_native_decoder_core(&store, &decoders, &cache, decoder, channels.clone(),
+            BTreeMap::from([("detail".into(), Value::from("bits"))]), None, 500).unwrap();
+        let mut anchor = 0;
+        let mut count = 0;
+        for frame in result.frames.iter() {
+            if decoder == "onewire" || frame.frame_type == "request" { anchor = frame.start_sample; }
+            if let Some(trace) = frame.fields.get("clock_trace") {
+                let replay = crate::decode::inspect_clock_frame_core(&store, &decoders, decoder,
+                    channels.clone(), BTreeMap::new(), (anchor, frame.start_sample, frame.end_sample)).unwrap();
+                assert_eq!(replay.as_ref(), Some(trace), "{decoder} @{}", frame.start_sample);
+                count += 1;
+            }
+        }
+        assert!(count > 90);
+    }
+}

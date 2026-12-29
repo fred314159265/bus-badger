@@ -52,8 +52,35 @@ export function ClockFrameInspector({ frame, frames, sampleRate, onJumpToSample 
     const n = f[key];
     if (typeof n === "number") metrics.push([label, (sampleRate > 0 ? formatDuration(n, sampleRate) + " · " : "") + n + " samples"]);
   }
+  const swd = frame.protocol.toUpperCase() === "SWD";
+  const source = f.read_source as {sample?: number; apsel?: number; ap_address?: number; address?: number} | undefined;
+  const hex = (n: number) => "0x" + n.toString(16).toUpperCase().padStart(2, "0");
+  const sourceAddress = source?.ap_address ?? source?.address;
+  for (const [key, label] of [
+    ["speed", "Speed"], ["rom", "ROM · wire order"], ["rom_role", "Operation"], ["family_hint", "Family hint"],
+    ["serial_number", "Serial number"], ["search_branches", "Search conflicts"], ["register", "Register"], ["apsel", "Access port"],
+    ["target_sample", "Target sample"], ["partial_phase", "Partial phase"], ["direction", "Direction"], ["turnaround_cycles", "Turnaround (clocks)"], ["partial_bits", "Partial bits"],
+  ]) {
+    if (typeof f[key] === "string" || typeof f[key] === "number") metrics.push([label, String(f[key])]);
+  }
+  for (const [key,label] of [["reset_us","Reset low"],["presence_wait_us","Presence delay"],["presence_us","Presence low"]]) {
+    const us = f[key];
+    if (typeof us === "number") metrics.push([label, Number(us.toFixed(3)) + " µs"]);
+  }
+  if (typeof f.family_code === "number") metrics.push(["Family code", hex(f.family_code)]);
+  if (typeof f.crc_received === "number" && typeof f.crc_expected === "number")
+    metrics.push(["ROM CRC", hex(f.crc_received) + (f.crc_ok ? " · valid" : " · expected " + hex(f.crc_expected))]);
+  if (swd && typeof f.ack === "string") metrics.push(["ACK", f.ack]);
+  if (swd && typeof f.ap_address === "number") metrics.push(["AP address", hex(f.ap_address)]);
+  if (swd && typeof f.parity_ok === "boolean") metrics.push(["Parity", f.ignored ? "Ignored" : f.parity_ok ? "Valid" : "Mismatch"]);
+  if (typeof f.result_register === "string") metrics.push(["Result register", f.result_register]);
+  if (swd && f.register_fields && typeof f.register_fields === "object") {
+    for (const [key, value] of Object.entries(f.register_fields)) {
+      if (typeof value === "number" || typeof value === "boolean") metrics.push([key, String(Number(value))]);
+    }
+  }
   const wire = bits[0];
-  const lines = wire?.sda !== undefined ? "SDA" : [wire?.mosi !== undefined && "MOSI", wire?.miso !== undefined && "MISO"].filter(Boolean).join("/");
+  const lines = wire?.value !== undefined ? (swd ? "SWDIO" : "DQ") : wire?.sda !== undefined ? "SDA" : [wire?.mosi !== undefined && "MOSI", wire?.miso !== undefined && "MISO"].filter(Boolean).join("/");
   return <div className="can-inspector">
     <div className="can-inspector-head">
       <strong className="can-inspector-title mono">{frame.label}</strong>
@@ -64,6 +91,9 @@ export function ClockFrameInspector({ frame, frames, sampleRate, onJumpToSample 
         {i.kind} · {i.message} @{i.sample}
       </button>
     ))}
+    {!pulses.length && typeof f.narrow_clock_sample === "number" && <button className="can-issue-btn" onClick={() => jump(Number(f.narrow_clock_sample))}>
+      One-sample clock pulse @{f.narrow_clock_sample}
+    </button>}
     {pulses.length > 0 && <div className="can-field-list mono">
       {pulses.map(p => <button key={p.sample} className="can-field-row"
         aria-label={`Clock ${p.level ? "high" : "low"} @${p.sample}`} onClick={() => jump(p.sample)}>
@@ -79,12 +109,22 @@ export function ClockFrameInspector({ frame, frames, sampleRate, onJumpToSample 
         <span className="can-kv-key">{label}</span><span className="can-kv-val">{value}</span>
       </div>)}
     </div>
+    {source && (typeof source.sample === "number" ?
+      <button className="can-issue-btn" onClick={() => jump(source.sample!)}>
+        Posted read from AP{source.apsel ?? "?"} {typeof sourceAddress === "number" && hex(sourceAddress)} @{source.sample}
+      </button> : <span>Posted read · previous request unknown</span>)}
+    {typeof f.parity_sample === "number" && <button className="can-issue-btn" onClick={() => jump(Number(f.parity_sample))}>
+      Parity bit {String(f.parity)} @{f.parity_sample}
+    </button>}
+    {typeof f.presence_sample === "number" && <button className="can-issue-btn" onClick={() => jump(Number(f.presence_sample))}>
+      Presence @{f.presence_sample}
+    </button>}
     {f.clock_trace_omitted === true && <span>Bit detail outside the current trace window</span>}
     {bits.length > 0 && <>
       <strong>Sample points · {lines}</strong>
       <div className="can-field-list mono">
         {bits.map(b => <button key={b.sample} className="can-field-row" title={"Jump to sample " + b.sample} onClick={() => jump(b.sample)}>
-          <span className="can-field-dot cat-data"/><span>{b.name}</span><span>{clockData(b)}</span><span className="can-field-span">@{b.sample}</span>
+          <span className="can-field-dot cat-data"/><span>{b.name}</span><span>{clockData(b)}{typeof b.low_samples === "number" && sampleRate > 0 && " · low " + formatDuration(b.low_samples, sampleRate)}</span><span className="can-field-span">@{b.sample}</span>
         </button>)}
       </div>
     </>}

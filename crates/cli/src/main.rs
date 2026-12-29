@@ -977,6 +977,15 @@ async fn run(cli: Cli) -> Result<()> {
                             }
                         }
                     }
+                    if let Some(count) = bus["narrow_clock_phases"].as_u64() {
+                        println!("  One-sample clock pulses in {count} SWD phases. Use --option detail=bits for positions.");
+                    }
+                    if let Some(acks) = bus["acks"].as_object() {
+                        for (ack, count) in acks { println!("  ACK {ack}  {count} in decode window"); }
+                    }
+                    if let Some(checks) = bus["rom_crc_checks"].as_u64() {
+                        println!("  {checks} ROM CRC checks in decode window");
+                    }
                     if let Some(addresses) = bus["addresses"].as_object() {
                         for (addr, stats) in addresses {
                             println!("  {addr}  reads {}  writes {}  address NACKs {}  write NACKs {}",
@@ -1002,7 +1011,7 @@ async fn run(cli: Cli) -> Result<()> {
                     );
                     if res.decoder_id == "uart" {
                         print!("{}", uart_trace::describe(f));
-                    } else if matches!(res.decoder_id.as_str(), "i2c" | "spi") {
+                    } else if matches!(res.decoder_id.as_str(), "i2c" | "spi" | "onewire" | "swd") {
                         print!("{}", clock_trace::describe(f));
                     } else {
                         print!("{}", can_trace::describe(f));
@@ -1013,7 +1022,7 @@ async fn run(cli: Cli) -> Result<()> {
                         println!("{hint}");
                     }
                 }
-                if matches!(res.decoder_id.as_str(), "i2c" | "spi") {
+                if matches!(res.decoder_id.as_str(), "i2c" | "spi" | "onewire" | "swd") {
                     let from = can_options.get("trace_start_sample").and_then(Value::as_u64).unwrap_or(0);
                     if let Some(f) = res.frames.iter().find(|f| f.start_sample >= from && f.fields.contains_key("clock_trace_omitted")) {
                         println!("Bit detail omitted. Use --option trace_start_sample={} to trace from this word.", f.start_sample);

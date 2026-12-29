@@ -3,9 +3,9 @@ import { renderHook, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { makeFrame, makeNative, makeTab } from "./helpers/fixtures";
 import { useSelectedWireTrace } from "../hooks/useSelectedWireTrace";
-import { inspectCanFrame, inspectUartFrame } from "../backend/api";
+import { inspectCanFrame, inspectUartFrame, inspectClockFrame } from "../backend/api";
 
-vi.mock("../backend/api", () => ({ inspectCanFrame: vi.fn(), inspectUartFrame: vi.fn(), isTauriRuntime: () => true }));
+vi.mock("../backend/api", () => ({ inspectCanFrame: vi.fn(), inspectClockFrame: vi.fn(), inspectUartFrame: vi.fn(), isTauriRuntime: () => true }));
 
 it("adds detail for one selected frame without mutating the capture or keeping stale detail", async () => {
   const frames = [makeFrame("can", 513), makeFrame("can", 514)];
@@ -53,4 +53,25 @@ it("replays a TX word at the resolved rate and preserves capture-wide timing", a
   expect(inspectUartFrame).toHaveBeenCalledWith(tab.id, 3, expect.objectContaining({
     baud: 19200, invert: true,
   }), frame.startSample, frame.endSample);
+});
+
+it.each([
+  ["on", undefined, "on"],
+  ["auto", undefined, "auto"],
+  ["on", false, "off"],
+  ["auto", true, "on"],
+] as const)("replays SWD with analyzer mode %s and recorded overrun %s", (base, recorded, expected) => {
+  const request = { ...makeFrame("swd", 1), frameType: "request",
+    fields: recorded === undefined ? {} : { overrun_detection: recorded } };
+  const data = { ...makeFrame("swd", 2), frameType: "data" };
+  const analyzer = makeNative("swd", "swd", {
+    frames: [request, data], channels: { swclk: 0, swdio: 1 },
+    options: { overrun_detection: base, turnaround: 2 },
+  });
+  const tab = makeTab({ analyzers: [analyzer] });
+  vi.mocked(inspectClockFrame).mockClear().mockResolvedValueOnce(null);
+  const { unmount } = renderHook(() => useSelectedWireTrace(tab, data.id));
+  expect(inspectClockFrame).toHaveBeenCalledWith(tab.id, "swd", analyzer.channels,
+    { turnaround: 2, overrun_detection: expected }, [request.startSample, data.startSample, data.endSample]);
+  unmount();
 });
