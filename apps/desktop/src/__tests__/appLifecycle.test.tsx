@@ -414,6 +414,10 @@ describe("opening a saved capture", () => {
       turnaround: 1,
       overrun_detection: "auto",
       strict_start: false,
+      no_reply_data: false,
+      target_sample: "falling",
+      detail: "summary",
+      trace_start_sample: 0,
     });
     expect(Object.keys(swdCall.args.channels as Record<string, number>).sort()).toEqual([
       "swclk",

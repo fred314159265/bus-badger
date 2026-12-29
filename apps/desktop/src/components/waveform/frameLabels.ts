@@ -89,6 +89,9 @@ export function formatFrameByRadix(frame: DecodedFrame, radix: RadixFormat): str
     } else {
       formatted = `0x${(val >>> 0).toString(16).toUpperCase().padStart(hexDigits, "0")}`;
     }
+    if (typeof frame.fields.rom === "string") {
+      return frame.fields.crc_ok === false ? `CRC ERR ${formatted}` : `${formatted} ROM ${frame.fields.rom}`;
+    }
     if (typeof frame.fields.ack === "boolean") {
       const pec = typeof frame.fields.pec_ok === "boolean" ? (frame.fields.pec_ok ? "PEC " : "!PEC ") : "";
       return `${pec}${formatted} ${frame.fields.ack ? "ACK" : "NACK"}`;

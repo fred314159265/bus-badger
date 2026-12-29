@@ -553,7 +553,8 @@ function drawDecoderRow(
   );
 
   const spi = analyzer.decoderId === "spi";
-  const clocked = analyzer.decoderId === "i2c" || spi;
+  const swd = analyzer.decoderId === "swd";
+  const clocked = analyzer.decoderId === "i2c" || spi || swd || analyzer.decoderId === "onewire";
   const isCan = analyzer.decoderId === "can";
   const statusHeight = row.can?.statusHeight ?? 0;
   const bitHeight = row.bitHeight ?? row.can?.bitHeight ?? 0;
@@ -586,9 +587,10 @@ function drawDecoderRow(
     const x2 = Math.min(canvasWidth + 2, rawX2);
     const pw = x2 - x1;
     const i2cBits = f.fields.first_byte_ack === true ? 18 : 9;
-    const wordBits = f.fields.bits ?? f.fields.word_size ?? (spi ? 8 : i2cBits);
+    const swdBits = f.frameType === "data" ? 32 : f.frameType === "ack" ? 3 : 8;
+    const wordBits = f.fields.bits ?? f.fields.word_size ?? (spi ? 8 : swd ? swdBits : i2cBits);
     const overview = clocked && bitHeight > 0 && rowIndex === 0 && typeof wordBits === "number" &&
-      rawX2 - rawX1 < (spi ? 9 : 5) * Math.max(1, wordBits - 1);
+      (!f.fields.clock_trace || rawX2 - rawX1 < (spi ? 9 : 5) * Math.max(1, wordBits - 1));
     const narrow = spi && pw < 36;
     // Introduce bevels gradually so zooming in never reduces the label space.
     const c = spi ? Math.min(chm, Math.max(0, pw - 36) / 3) : Math.min(chm, pw * (isCan ? 0.08 : 0.28));

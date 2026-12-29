@@ -743,7 +743,7 @@ export function WaveformViewport({
     }
 
     const row = rows.find((r) => localY >= r.y && localY < r.y + r.height);
-    if (row?.kind === "decoder" && ["i2c", "spi"].includes(row.analyzer.decoderId)) {
+    if (row?.kind === "decoder" && ["i2c", "spi", "swd", "onewire"].includes(row.analyzer.decoderId)) {
       const frame = frameAt(row, localX);
       if (frame && frame !== hoveredIssue?.frame && clockIssues(frame).length) {
         const scrollTop = canvasHostRef.current?.parentElement?.scrollTop ?? 0;

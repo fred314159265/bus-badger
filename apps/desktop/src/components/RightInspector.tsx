@@ -134,7 +134,7 @@ function getInlineOptionSummary(a: AnalyzerInstance): string {
     return bitrate >= 1_000_000 ? `${bitrate / 1_000_000} Mbps` : `${Math.round(bitrate / 1_000)} kbps`;
   }
   if (a.decoderId === "onewire") {
-    return a.options.speed === "overdrive" ? "Overdrive" : "Standard";
+    return (a.options.speed === "overdrive" ? "Overdrive" : a.options.speed === "standard" ? "Standard" : "Auto") + (a.options.detail === "bits" ? " · Bits" : "");
   }
   if (a.decoderId === "i2s") {
     const fmt = String(a.options.format ?? "i2s");
@@ -144,7 +144,7 @@ function getInlineOptionSummary(a: AnalyzerInstance): string {
     return ws > 0 ? `${label} ${ws}b` : label;
   }
   if (a.decoderId === "swd") {
-    return `TA ${Number(a.options.turnaround ?? 1)}c`;
+    return `TA ${Number(a.options.turnaround ?? 1)}c` + (a.options.detail === "bits" ? " · Bits" : "");
   }
   return a.kind === "js_hla" ? "JS HLA" : "JS Proto";
 }
@@ -737,6 +737,10 @@ export function RightInspector({
                                 {["i2c", "spi"].includes(a.decoderId) && <small style={{gridColumn:"1 / -1"}}>
                                   {isTauriRuntime() ? "Timing limits use a ±1 sample margin. Zero disables a limit." :
                                     "Browser preview · use desktop for timing checks, filtering and PEC."}
+                                </small>}
+                                {["swd","onewire"].includes(a.decoderId) && <small style={{gridColumn:"1 / -1"}}>
+                                  {!isTauriRuntime() ? "Use the desktop app to decode this bus." :
+                                    "Select a phase or word to inspect bits. Choose Wire bits to plot up to 512 words or phases."}
                                 </small>}
                                 {schema.options.map((opt) => {
                                   if (opt.id === "trace_start_sample" && a.options.detail !== "bits") return null;

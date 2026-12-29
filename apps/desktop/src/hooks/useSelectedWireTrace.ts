@@ -10,17 +10,28 @@ export function useSelectedWireTrace(tab: CaptureTab | null, selectedId: string 
   const selection = useMemo(() => {
     if (!session || !selectedId || !isTauriRuntime()) return null;
     for (const analyzer of analyzers ?? []) {
-      if (analyzer.kind !== "native" || !["can", "uart", "i2c", "spi"].includes(analyzer.decoderId) || !analyzer.enabled) continue;
+      if (analyzer.kind !== "native" || !["can", "uart", "i2c", "spi", "onewire", "swd"].includes(analyzer.decoderId) || !analyzer.enabled) continue;
       const index = analyzer.frames.findIndex((frame) => frame.id === selectedId);
       const frame = analyzer.frames[index];
       if (!frame || frame.fields.can_trace || frame.fields.uart_trace || frame.fields.clock_trace) continue;
       const uart = analyzer.decoderId === "uart";
       if (uart && ["unknown_option", "break"].includes(frame.frameType)) continue;
       if (uart && analyzer.channels[frame.row === 1 ? "tx" : "rx"] === undefined) continue;
-      const clock = ["i2c","spi"].includes(analyzer.decoderId) ? analyzer.decoderId : undefined;
-      if (clock && !["address", "data", "transfer", "incomplete_byte", "incomplete_word", "partial_capture"].includes(frame.frameType)) continue;
+      const clock = ["i2c","spi","onewire","swd"].includes(analyzer.decoderId) ? analyzer.decoderId : undefined;
+      if (clock && !["request", "ack", "rom_command", "address", "data", "transfer", "incomplete_byte", "incomplete_word", "partial_capture"].includes(frame.frameType)) continue;
       let anchor = frame.startSample;
-      if (clock === "i2c") {
+      let requestFields: Record<string, unknown> | undefined;
+      if (clock === "swd") {
+        // A SELECT or DLCR write may have changed framing since capture start.
+        let i = index;
+        while (i > 0 && analyzer.frames[i].frameType !== "request" && index - i < 3) i--;
+        const request = analyzer.frames[i];
+        if (request.frameType !== "request") continue;
+        anchor = request.startSample;
+        requestFields = request.fields;
+      } else if (clock === "onewire") {
+        if (frame.fields.bits === 0) continue;
+      } else if (clock === "i2c") {
         for (let i = index - 1; i >= 0; i--) {
           if (analyzer.frames[i].frameType === "start") {
             anchor = analyzer.frames[i].startSample;
@@ -28,7 +39,7 @@ export function useSelectedWireTrace(tab: CaptureTab | null, selectedId: string 
           }
         }
       }
-      return { analyzer, index, frame, uart, clock, anchor };
+      return { analyzer, index, frame, uart, clock, anchor, requestFields };
     }
     return null;
   }, [session, analyzers, selectedId]);
@@ -39,7 +50,21 @@ export function useSelectedWireTrace(tab: CaptureTab | null, selectedId: string 
   const clock = selection?.clock;
   const anchor = selection?.anchor;
   const channels = selection?.analyzer.channels;
-  const options = selection?.analyzer.options;
+  const base = selection?.analyzer.options;
+  const requestFields = selection?.requestFields;
+  const options = useMemo(() => {
+    if (!base) return;
+    if (clock === "swd" && requestFields) {
+      const overrun = requestFields.overrun_detection;
+      return {
+        ...base,
+        turnaround: requestFields.turnaround_cycles ?? base.turnaround,
+        overrun_detection: typeof overrun === "boolean" ? (overrun ? "on" : "off") : base.overrun_detection,
+      };
+    }
+    if (clock === "onewire") return { ...base, speed: frame?.fields.speed ?? base.speed };
+    return base;
+  }, [base, clock, requestFields, frame]);
   const target = useMemo(
     () => session && frame && channels && options ? { session, revision, frame, channels, options, uart, clock, anchor } : null,
     [session, revision, frame, channels, options, uart, clock, anchor]

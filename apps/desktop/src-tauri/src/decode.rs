@@ -649,7 +649,7 @@ pub(crate) fn inspect_clock_frame_core(
     (anchor, start, end): (u64, u64, u64),
 ) -> Result<Option<Value>, String> {
     use bus_badger_decoders::{FnSink, SinkControl};
-    if !matches!(decoder, "i2c" | "spi") || anchor > start || start >= end || end > store.sample_count() {
+    if !matches!(decoder, "i2c" | "spi" | "onewire" | "swd") || anchor > start || start >= end || end > store.sample_count() {
         return Err("Invalid clocked frame range or protocol".into());
     }
     options.insert("detail".into(), Value::from("bits"));
@@ -665,6 +665,14 @@ pub(crate) fn inspect_clock_frame_core(
         let pad = (u128::from(ns) * u128::from(store.sample_rate()))
             .div_ceil(1_000_000_000).min(u128::from(store.sample_count())) as u64;
         (anchor.saturating_sub(pad), end.saturating_add(1).saturating_add(pad).min(store.sample_count()))
+    } else if decoder == "swd" {
+        // Replay only the selected transaction with its effective settings.
+        // SWD spans end ON the final sampled clock. Data also needs parity.
+        options.insert("strict_start".into(), Value::from(false));
+        (anchor, store.sample_count())
+    } else if decoder == "onewire" {
+        // Include the last rising edge, even for a zero held past the sample.
+        (start, end.saturating_add(1).min(store.sample_count()))
     } else {
         // Include adjacent one-sample clock pulses, even at the first
         // trailing edge or final leading edge. Keep CS to clip partial words.

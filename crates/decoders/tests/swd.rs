@@ -514,7 +514,7 @@ fn wait_fault_no_reply_and_invalid_acks() {
         [
             // Without a data phase the transaction ends with the last ACK bit.
             (rise(waited), fall(waited + 11), "R AP 0xC: WAIT", FrameSeverity::Warning),
-            (rise(retried), fall(retried + 44), "R AP 0xC = 0x11112222", FrameSeverity::Normal),
+            (rise(retried), fall(retried + 44), "R AP 0xC · wire 0x11112222", FrameSeverity::Normal),
             (rise(faulted), fall(faulted + 11), "W AP 0x4: FAULT", FrameSeverity::Error),
             (rise(silent), fall(silent + 11), "R DP 0x0 DPIDR: no reply", FrameSeverity::Warning),
             (rise(garbled), fall(garbled + 11), "R DP 0x4 CTRL/STAT: invalid ACK", FrameSeverity::Error),
@@ -598,7 +598,7 @@ fn the_turnaround_after_a_read_is_not_taken_for_a_start_bit() {
     wave.idle(2);
     let frames = decode(&wave.build(), &[]);
     let transactions = of_type(&frames, "transaction");
-    assert_eq!(labels(&transactions), ["R DP 0x0 DPIDR = 0x2BA01477", "R AP 0xC = 0x00000001"]);
+    assert_eq!(labels(&transactions), ["R DP 0x0 DPIDR = 0x2BA01477", "R AP 0xC · wire 0x00000001"]);
     assert_eq!(transactions[1].start_sample, rise(second));
 }
 
@@ -654,7 +654,7 @@ fn select_chooses_the_dp_register_and_names_the_access_port_register() {
     assert_eq!(requests[15].fields["register"], Value::Null);
 
     let transactions = of_type(&frames, "transaction");
-    assert_eq!(transactions[4].label, "R AP1 0xFC = 0x00000001");
+    assert_eq!(transactions[4].label, "R AP1 0xFC · wire 0x00000001");
     assert_eq!(transactions[4].fields["apsel"], json!(1));
     assert_eq!(transactions[4].fields["ap_address"], json!(0xFC));
     assert_eq!(transactions[3].fields["register"], json!("DLCR"));
@@ -697,7 +697,7 @@ fn overrun_detection_is_followed_from_ctrl_stat() {
             (rise(faulted_write), rise(faulted_write + 45), "W AP 0x4: FAULT", FrameSeverity::Error),
             (rise(off), rise(off + 45), "W DP 0x4 CTRL/STAT = 0x50000000", FrameSeverity::Normal),
             (rise(waited_plain), fall(waited_plain + 11), "R AP 0xC: WAIT", FrameSeverity::Warning),
-            (rise(last), fall(last + 44), "R AP 0xC = 0xCAFEF00D", FrameSeverity::Normal),
+            (rise(last), fall(last + 44), "R AP 0xC · wire 0xCAFEF00D", FrameSeverity::Normal),
         ]
     );
     assert_eq!(transactions[1].fields["ignored_value"], json!(0xFFFF_FFFFu32));
@@ -740,7 +740,7 @@ fn overrun_detection_is_followed_from_ctrl_stat() {
     let frames = decode(&plain.build(), &[("overrun_detection", json!("off"))]);
     assert_eq!(
         labels(&of_type(&frames, "transaction")),
-        ["W DP 0x4 CTRL/STAT = 0x50000001", "R AP 0xC: WAIT", "R AP 0xC = 0x00000007"]
+        ["W DP 0x4 CTRL/STAT = 0x50000001", "R AP 0xC: WAIT", "R AP 0xC · wire 0x00000007"]
     );
 
     // `on` expects it without having seen the write to CTRL/STAT.
@@ -753,7 +753,7 @@ fn overrun_detection_is_followed_from_ctrl_stat() {
     forced.idle(2);
     let frames = decode(&forced.build(), &[("overrun_detection", json!("on"))]);
     let transactions = of_type(&frames, "transaction");
-    assert_eq!(labels(&transactions), ["W AP 0x4: WAIT", "R AP 0xC = 0x00000007"]);
+    assert_eq!(labels(&transactions), ["W AP 0x4: WAIT", "R AP 0xC · wire 0x00000007"]);
     assert_eq!(transactions[0].fields["ignored_value"], json!(0xDEAD_BEEFu32));
 }
 
@@ -773,7 +773,7 @@ fn a_write_the_target_rejects_changes_nothing() {
     let transactions = of_type(&frames, "transaction");
     assert_eq!(
         labels(&transactions),
-        ["W DP 0x4 CTRL/STAT = 0x50000001 (PARITY ERR)", "R AP 0xC: WAIT", "R AP 0xC = 0x00000009"]
+        ["W DP 0x4 CTRL/STAT = 0x50000001 (PARITY ERR)", "R AP 0xC: WAIT", "R AP 0xC · wire 0x00000009"]
     );
     assert_eq!(transactions[2].start_sample, rise(last));
 
@@ -818,7 +818,7 @@ fn turnaround_length_from_the_option_and_from_dlcr() {
                 (rise(read), fall(read + 43 + n), "R DP 0x0 DPIDR = 0x2BA01477"),
                 (rise(write), rise(write + 43 + 2 * n), "W AP 0x4 = 0x20000000"),
                 (rise(refused), fall(refused + 10 + n), "R AP 0xC: WAIT"),
-                (rise(last), fall(last + 43 + n), "R AP 0xC = 0x0BADCAFE"),
+                (rise(last), fall(last + 43 + n), "R AP 0xC · wire 0x0BADCAFE"),
             ],
             "turnaround {turnaround}"
         );
@@ -1026,10 +1026,378 @@ fn options_and_channels_are_validated_and_declared() {
             ("turnaround", &json!(1), [json!(1), json!(2), json!(3), json!(4)].as_slice()),
             ("overrun_detection", &json!("auto"), [json!("auto"), json!("on"), json!("off")].as_slice()),
             ("strict_start", &json!(false), [json!(false), json!(true)].as_slice()),
+            ("no_reply_data", &json!(false), [json!(false), json!(true)].as_slice()),
+            ("target_sample", &json!("falling"), [json!("falling"), json!("before_rise")].as_slice()),
+            ("detail", &json!("summary"), [json!("summary"), json!("bits")].as_slice()),
+            ("trace_start_sample", &json!(0), [].as_slice()),
         ]
     );
 
     // A misspelt option is reported, not silently ignored.
     let frames = registry.decode("swd", &store, &request(&[("turn_around", json!(2))])).unwrap();
     assert_eq!(types(&frames), ["unknown_option"]);
+}
+
+#[test]
+fn inspection_posted_reads_survive_wait_then_drain_once() {
+    let mut wave = Wave::new();
+    wave.write(false, 8, 0x020000f0);
+    let first = wave.read(true, 12, 0xdeadbeef);
+    wave.refused(true, true, 0, WAIT);
+    let second = wave.read(true, 0, 0x12345678);
+    wave.read(false, 12, 0xabcdef);
+    wave.read(false, 12, 0);
+    let frames = decode(&wave.build(), &[("detail", json!("bits"))]);
+    let tx = of_type(&frames, "transaction");
+    assert_eq!(tx[1].fields["read_source"], "unknown");
+    assert_eq!(tx[2].fields["issues"][0]["code"], "wait");
+    assert_eq!(tx[3].fields["read_source"]["sample"], rise(first));
+    assert_eq!(tx[3].fields["read_source"]["apsel"], 2);
+    assert_eq!(tx[3].fields["read_source"]["ap_address"], 252);
+    assert_eq!(tx[4].fields["read_source"]["sample"], rise(second));
+    assert_eq!(tx[5].fields["read_source"], "unknown");
+    assert_eq!(tx[3].fields["turnaround_cycles"], 1);
+    assert_eq!(
+        of_type(&frames, "request")[1].fields["clock_trace"]["bits"][5]["sample"],
+        rise(first + 5)
+    );
+    assert_eq!(
+        of_type(&frames, "ack")[1].fields["clock_trace"]["bits"][0]["sample"],
+        fall(first + 9)
+    );
+    assert_eq!(
+        of_type(&frames, "data")[1].fields["parity_sample"],
+        fall(first + 44)
+    );
+}
+
+#[test]
+fn inspection_bad_request_never_changes_select_and_terminal_reset_is_visible() {
+    let mut wave = Wave::new();
+    let mut bits = request_bits(false, false, 8);
+    bits[5] ^= 1;
+    let first = wave.host(&bits);
+    wave.ack(OK);
+    wave.write_data(1, 1);
+    wave.read(false, 4, 0);
+    wave.idle(2);
+    wave.ones(50);
+    let frames = decode(&wave.build(), &[]);
+    let tx = of_type(&frames, "transaction");
+    assert_eq!(tx[1].fields["register"], "CTRL/STAT");
+    assert_eq!(tx[0].fields["issues"][0]["sample"], rise(first + 5));
+    assert_eq!(of_type(&frames, "line_reset")[0].fields["clocks"], 50);
+}
+
+#[test]
+fn line_reset_can_interrupt_an_ack_or_data_and_resynchronise() {
+    for data in [false, true] {
+        let mut w = Wave::new();
+        w.request(false, !data, 4);
+        if data {
+            w.ack(OK);
+            w.back_to_host();
+            w.host(&[0, 1, 0, 1, 0, 1, 0, 1, 0, 0]);
+        }
+        w.ones(50);
+        w.idle(2);
+        let start = w.read(false, 0, 0x2ba01477);
+        let f = decode(&w.build(), &[]);
+        let tx = of_type(&f, "transaction");
+        assert_eq!(tx.len(), 1);
+        assert_eq!(tx[0].start_sample, rise(start));
+        assert_eq!(tx[0].fields["register"], "DPIDR");
+        assert_eq!(tx[0].fields["value"], 0x2ba01477);
+        assert_eq!(of_type(&f, "line_reset").len(), 1);
+        assert!(f.iter().any(|a| a.fields.contains_key("partial_bits")));
+    }
+}
+
+#[test]
+fn corrupt_targetsel_does_not_claim_the_next_request_or_reset_select() {
+    let mut w = Wave::new();
+    w.write(false, 8, 0x020000f0);
+    let mut bits = request_bits(false, false, 12);
+    bits[5] ^= 1;
+    w.host(&bits);
+    w.no_ack();
+    w.back_to_host();
+    w.read(true, 12, 42);
+    let frames = decode(&w.build(), &[]);
+    let tx = of_type(&frames, "transaction");
+    assert_eq!(tx[1].fields["ack"], "NO_REPLY");
+    assert!(!tx[1].fields.contains_key("value"));
+    assert_eq!(tx[2].fields["apsel"], 2);
+}
+
+#[test]
+fn link_reset_restores_turnaround_but_keeps_overrun_detection() {
+    let mut w = Wave::new();
+    w.write(false, 4, 1);
+    w.write(false, 8, 1);
+    w.write(false, 4, 0x200);
+    w.idle(1);
+    w.ones(50);
+    w.idle(2);
+    w.read(false, 0, 0x2ba01477);
+    w.request(true, false, 4);
+    w.ack(FAULT);
+    w.write_data(0xa5, 0);
+    w.read(false, 0, 0x2ba01477);
+    let f = decode(&w.build(), &[]);
+    let tx = of_type(&f, "transaction");
+    assert_eq!(tx[3].fields["turnaround_cycles"], 1);
+    assert_eq!(tx[4].fields["ignored_value"], 0xa5);
+    assert_eq!(tx[5].fields["value"], 0x2ba01477);
+}
+
+#[test]
+fn resend_recovers_a_bad_response_without_consuming_the_next_read() {
+    let mut w = Wave::new();
+    let first = w.read(true, 12, 0);
+    let second = w.request(true, true, 4);
+    w.ack(OK);
+    w.read_data(0x1234, data_parity(0x1234) ^ 1);
+    w.read(false, 8, 0x1234);
+    w.read(false, 12, 0x5678);
+    w.read(true, 0, 0);
+    w.write(false, 8, 0);
+    w.read(false, 12, 123);
+    let f = decode(&w.build(), &[]);
+    let tx = of_type(&f, "transaction");
+    assert_eq!(tx[1].fields["read_source"]["sample"], rise(first));
+    assert_eq!(tx[2].fields["read_source"]["sample"], rise(first));
+    assert_eq!(tx[3].fields["read_source"]["sample"], rise(second));
+    assert_eq!(tx[6].fields["read_source"], "unknown");
+}
+
+#[test]
+fn late_target_sample_is_explicit_and_keeps_wire_coordinates() {
+    let mut w = Wave::new();
+    let first = w.read(false, 0, 0x2ba01477);
+    let mut store = w.build();
+    let ack = fall(first + 9);
+    store.fill_range(1, ack, ack + 1, false).unwrap();
+    let normal = decode(&store, &[]);
+    assert_eq!(of_type(&normal, "ack")[0].fields["ack"], "INVALID");
+    let late = decode(
+        &store,
+        &[
+            ("target_sample", json!("before_rise")),
+            ("detail", json!("bits")),
+        ],
+    );
+    assert_eq!(of_type(&late, "transaction")[0].fields["value"], 0x2ba01477);
+    let ack_phase = of_type(&late, "ack")[0];
+    assert_eq!(
+        ack_phase.fields["clock_trace"]["bits"][0]["sample"],
+        ack + HALF - 1
+    );
+    assert_eq!(ack_phase.fields["issues"][0]["code"], "target_changed");
+}
+
+#[test]
+fn dormant_entry_suppresses_request_patterns_until_link_reset() {
+    let mut w = Wave::new();
+    w.ones(50);
+    w.word16(0xe3bc);
+    w.ones(8);
+    for bits in [0x6209f392u32, 0x86852d95, 0xe3ddafe9, 0x19bc0ea2] {
+        w.host(&(0..32).map(|n| (bits >> n) as u8 & 1).collect::<Vec<_>>());
+    }
+    w.idle(4);
+    w.host(&[0, 1, 0, 1, 1, 0, 0, 0]);
+    w.ones(50);
+    w.idle(2);
+    w.read(false, 0, 0x0bc12477);
+    let frames = decode(&w.build(), &[]);
+    assert_eq!(of_type(&frames, "swd_to_dormant").len(), 1);
+    assert_eq!(of_type(&frames, "transaction").len(), 1);
+    assert_eq!(
+        of_type(&frames, "transaction")[0].fields["value"],
+        0x0bc12477
+    );
+}
+
+#[test]
+fn bit_pages_keep_posted_read_context_beyond_the_first_512_phases() {
+    let mut w = Wave::new();
+    let mut first = 0;
+    for i in 0..171 {
+        first = w.read(true, 12, i);
+    }
+    let drain = w.read(false, 12, 555);
+    let store = w.build();
+    let original = decode(&store, &[("detail", json!("bits"))]);
+    assert_eq!(
+        original
+            .iter()
+            .filter(|f| f.fields.contains_key("clock_trace"))
+            .count(),
+        512
+    );
+    let moved = decode(
+        &store,
+        &[
+            ("detail", json!("bits")),
+            ("trace_start_sample", json!(rise(drain))),
+        ],
+    );
+    let data = of_type(&moved, "data")[171];
+    assert_eq!(data.fields["read_source"]["sample"], rise(first));
+    assert_eq!(
+        data.fields["clock_trace"]["bits"][0]["sample"],
+        fall(drain + 12)
+    );
+}
+
+#[test]
+fn register_interpretation_requires_trusted_data_and_uses_the_posted_source() {
+    let mut w = Wave::new();
+    w.write(false, 8, 0x010000f0);
+    w.read(true, 12, 0);
+    w.read(true, 4, 0x24770011);
+    w.read(false, 4, 0x23);
+    w.request(false, true, 4);
+    w.ack(OK);
+    w.read_data(0x23, data_parity(0x23) ^ 1);
+    let f = decode(&w.build(), &[]);
+    let tx = of_type(&f, "transaction");
+    assert_eq!(tx[0].fields["register_fields"]["APSEL"], 1);
+    assert!(!tx[1].fields.contains_key("register_fields"));
+    assert_eq!(tx[2].fields["register_fields"]["CLASS"], 8);
+    assert_eq!(tx[3].fields["register_fields"]["STICKYERR"], true);
+    assert!(!tx[4].fields.contains_key("register_fields"));
+}
+
+#[test]
+fn pipelined_probe_can_clock_write_data_despite_no_reply() {
+    let mut w = Wave::new();
+    w.request(false, false, 0);
+    w.no_ack();
+    // The queued payload itself contains a request-shaped byte.
+    w.write_data(0xa500, 0);
+    w.idle(2);
+    w.read(false, 0, 0x2ba01477);
+    let f = decode(&w.build(), &[("no_reply_data", json!(true))]);
+    let tx = of_type(&f, "transaction");
+    assert_eq!(tx.len(), 2);
+    assert_eq!(tx[0].fields["ignored_value"], 0xa500);
+    assert_eq!(tx[0].fields["issues"][0]["code"], "no_reply");
+    assert_eq!(tx[1].fields["value"], 0x2ba01477);
+}
+
+#[test]
+fn dense_sampling_note_is_not_repeated_on_every_phase() {
+    let mut wave = Wave::new();
+    for _ in 0..5 {
+        wave.read(false, 0, 0x2ba01477);
+    }
+    // One sample per half-cycle. Keep the positions on every phase.
+    let mut store = CaptureStore::with_default_channels(1_000_000, 2).unwrap();
+    let samples = wave.halves.iter().enumerate()
+        .map(|(i, bit)| bit << 1 | (i as u8 & 1)).collect::<Vec<_>>();
+    store.push_interleaved_bytes(&samples, 1);
+    let frames = decode(&store, &[]);
+    let phases: Vec<_> = frames.iter().filter(|f| f.row == 0).collect();
+    assert_eq!(phases.len(), 15);
+    assert!(phases.iter().all(|f| f.fields.contains_key("narrow_clock_sample")));
+    assert_eq!(phases.iter().filter(|f| f.fields.get("issues").is_some_and(|v|
+        v.as_array().unwrap().iter().any(|i| i["code"] == "narrow_clock"))).count(), 1);
+}
+
+#[test]
+fn reset_after_no_reply_keeps_the_ack_and_optional_ignored_data() {
+    for (turnaround, ignored, clocks) in [(1, false, 50), (1, true, 50), (4, true, 80)] {
+        let mut w = Wave::new();
+        w.turnaround = turnaround;
+        w.request(false, true, 0);
+        w.no_ack();
+        if ignored {
+            w.read_data(u32::MAX, 1);
+        } else {
+            w.back_to_host();
+        }
+        let reset = w.ones(clocks);
+        w.idle(2);
+        w.turnaround = 1;
+        w.read(false, 0, 0x2ba01477);
+        let f = decode(
+            &w.build(),
+            &[
+                ("turnaround", json!(turnaround)),
+                ("no_reply_data", json!(ignored)),
+                ("detail", json!("bits")),
+            ],
+        );
+        let tx = of_type(&f, "transaction");
+        assert_eq!(tx.len(), 2, "turnaround={turnaround}, data={ignored}");
+        assert_eq!(tx[0].fields["ack"], "NO_REPLY");
+        assert_eq!(tx[0].fields.contains_key("ignored_value"), ignored);
+        assert_eq!(tx[1].fields["value"], 0x2ba01477);
+        let resets = of_type(&f, "line_reset");
+        assert_eq!(resets.len(), 1);
+        assert_eq!(resets[0].start_sample, rise(reset));
+        assert_eq!(resets[0].fields["clocks"], clocks);
+        assert!(f.iter().all(|a| !a.fields.contains_key("partial_phase")));
+    }
+}
+
+#[test]
+fn reset_after_control_write_preserves_overrun_and_read_parity_at_eof() {
+    let mut w = Wave::new();
+    w.write(false, 4, 0x50000001);
+    let reset1 = w.ones(50);
+    w.idle(2);
+    w.request(true, false, 4);
+    w.ack(FAULT);
+    w.write_data(0xa5, 0);
+    let read = w.read(false, 0, 0x0bb11477);
+    let reset2 = w.ones(50);
+    let f = decode(&w.build(), &[]);
+    let tx = of_type(&f, "transaction");
+    assert_eq!(tx.len(), 3);
+    assert_eq!(tx[0].fields["value"], 0x50000001);
+    assert_eq!(tx[1].fields["ignored_value"], 0xa5);
+    assert_eq!(tx[2].fields["value"], 0x0bb11477);
+    assert_eq!(tx[2].end_sample, fall(read + 44));
+    let resets = of_type(&f, "line_reset");
+    assert_eq!(
+        resets.iter().map(|f| f.start_sample).collect::<Vec<_>>(),
+        [rise(reset1), rise(reset2)]
+    );
+}
+
+#[test]
+fn forced_no_reply_data_exposes_ambiguous_high_run_without_inventing_a_second_transfer() {
+    // All high for exactly 50 clocks. This can also be a reset interrupting
+    // the ACK. With a pipelined probe the configured read uses 38..44 clocks.
+    for turnaround in [1, 4] {
+        let mut w = Wave::new();
+        w.turnaround = turnaround;
+        w.request(false, true, 0);
+        w.no_ack();
+        w.read_data(u32::MAX, 1);
+        w.ones(50 - (36 + 2 * turnaround));
+        w.idle(2);
+        w.read(false, 0, 0x2ba01477);
+        let f = decode(
+            &w.build(),
+            &[
+                ("turnaround", json!(turnaround)),
+                ("no_reply_data", json!(true)),
+            ],
+        );
+        let tx = of_type(&f, "transaction");
+        assert_eq!(tx.len(), 2);
+        assert_eq!(tx[0].fields["ack"], "NO_REPLY");
+        assert_eq!(tx[0].fields["ignored_value"], u32::MAX);
+        assert!(tx[0].fields["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "ambiguous_reset" && i["clocks"] == 50));
+        assert_eq!(tx[1].fields["value"], 0x2ba01477);
+        assert!(of_type(&f, "line_reset").is_empty());
+    }
 }

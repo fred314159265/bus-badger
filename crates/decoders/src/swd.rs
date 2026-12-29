@@ -22,6 +22,7 @@
 //! (whether a WAIT or FAULT response still has a data phase) and `DLCR.TURNROUND` (the
 //! length of the turnaround).
 
+use crate::clocked::{issue, trace_options, TraceBudget};
 use crate::registry::{
     ChannelDecl, DecodeRequest, DecoderError, DecoderMeta, OptionDecl, ProtocolDecoder, Result,
 };
@@ -70,12 +71,37 @@ pub fn swd_dp_register_name(read: bool, address: u8, dp_bank: u8) -> Option<&'st
     }
 }
 
+/// Only interpret registers identified by the observed ADIv5 access.
+/// AP address 0xfc is the ID register. Other AP offsets depend on AP type.
+fn register_fields(register: Option<&str>, value: u32, read: bool) -> Option<serde_json::Value> {
+    let bit = |n: u32| value & (1 << n) != 0;
+    Some(match register? {
+        "SELECT" => json!({"APSEL":value>>24,"APBANKSEL":value>>4&15,"DPBANKSEL":value&15}),
+        "DLCR" => json!({"TURNROUND":((value>>8)&3)+1}),
+        "DPIDR" => {
+            json!({"REVISION":value>>28,"PARTNO":value>>20&255,"VERSION":value>>12&15,"DESIGNER":value>>1&0x7ff})
+        }
+        "ABORT" => {
+            json!({"DAPABORT":bit(0),"STKCMPCLR":bit(1),"STKERRCLR":bit(2),"WDERRCLR":bit(3),"ORUNERRCLR":bit(4)})
+        }
+        "CTRL/STAT" if read => {
+            json!({"ORUNDETECT":bit(0),"STICKYORUN":bit(1),"STICKYCMP":bit(4),"STICKYERR":bit(5),"WDATAERR":bit(7),"CDBGPWRUPACK":bit(29),"CSYSPWRUPACK":bit(31)})
+        }
+        "CTRL/STAT" => json!({"ORUNDETECT":bit(0),"CDBGPWRUPREQ":bit(28),"CSYSPWRUPREQ":bit(30)}),
+        "IDR" => {
+            json!({"REVISION":value>>28,"DESIGNER":value>>17&0x7ff,"CLASS":value>>13&15,"VARIANT":value>>4&15,"TYPE":value&15})
+        }
+        _ => return None,
+    })
+}
+
 impl ProtocolDecoder for SwdDecoder {
     fn frame_types(&self) -> &'static [&'static str] {
         &[
             "line_reset",
             "jtag_to_swd",
             "swd_to_jtag",
+            "swd_to_dormant",
             "request",
             "ack",
             "data",
@@ -104,7 +130,7 @@ impl ProtocolDecoder for SwdDecoder {
                     description: "Serial wire data (bidirectional)".into(),
                 },
             ],
-            options: vec![
+            options: trace_options(vec![
                 OptionDecl {
                     id: "turnaround".into(),
                     name: "Turnaround".into(),
@@ -126,7 +152,17 @@ impl ProtocolDecoder for SwdDecoder {
                     default: json!(false),
                     choices: vec![json!(false), json!(true)],
                 },
-            ],
+                OptionDecl {
+                    id:"no_reply_data".into(), name:"Data after no reply".into(),
+                    description:"Enable for probes that clock 32 data bits and parity even after an all-high ACK. These bits are marked ignored.".into(),
+                    default:json!(false),choices:vec![json!(false),json!(true)],
+                },
+                OptionDecl {
+                    id:"target_sample".into(), name:"Target sample".into(),
+                    description:"Sample ACK and read data on falling SWCLK or one sample before the following rise. A change between them is reported.".into(),
+                    default:json!("falling"),choices:vec![json!("falling"),json!("before_rise")],
+                },
+            ]),
         }
     }
 
@@ -142,12 +178,20 @@ impl ProtocolDecoder for SwdDecoder {
         control: DecodeControl<'_>,
     ) -> Result<DecodeSummary> {
         let cfg = SwdConfig::parse(request)?;
-        stream::run(&self.meta(), capture, request, sink, control, |start, end, out| {
-            let mut clk = EdgeCursor::new(capture, cfg.clk_ch, start, end)?;
-            let result = swd_transactions(capture, &cfg, &mut clk, out);
-            out.note_edge_buffer(clk.peak_buffered_edges());
-            result
-        })
+        let trace = TraceBudget::new(request)?;
+        stream::run(
+            &self.meta(),
+            capture,
+            request,
+            sink,
+            control,
+            |start, end, out| {
+                let mut clk = EdgeCursor::new(capture, cfg.clk_ch, start, end)?;
+                let result = swd_transactions(capture, &cfg, trace, &mut clk, out);
+                out.note_edge_buffer(clk.peak_buffered_edges());
+                result
+            },
+        )
     }
 }
 
@@ -165,6 +209,8 @@ struct SwdConfig {
     turnaround: u32,
     overrun: OverrunMode,
     strict_start: bool,
+    late: bool,
+    no_reply_data: bool,
 }
 
 impl SwdConfig {
@@ -194,6 +240,17 @@ impl SwdConfig {
             dio_ch,
             turnaround: turnaround as u32,
             overrun,
+            no_reply_data: request.option_bool("no_reply_data", false)?,
+            late: match request.option_str("target_sample", "falling")? {
+                "falling" => false,
+                "before_rise" => true,
+                _ => {
+                    return Err(DecoderError::InvalidOption(
+                        "target_sample".into(),
+                        "expected falling or before_rise".into(),
+                    ))
+                }
+            },
             strict_start: request.option_bool("strict_start", false)?,
         })
     }
@@ -304,7 +361,7 @@ struct Transaction {
 impl Transaction {
     /// A write to TARGETSEL: no target drives the ACK, and the data phase follows anyway.
     fn is_targetsel(&self) -> bool {
-        !self.ap && !self.read && self.address == 0xC
+        self.request_parity_ok && !self.ap && !self.read && self.address == 0xC
     }
 }
 
@@ -319,8 +376,32 @@ enum Phase {
     Parity,
 }
 
+#[derive(Clone, Copy)]
+struct WireEdge {
+    rising: bool,
+    dio: u8,
+    sample: u64,
+    changed: bool,
+    narrow: Option<u64>,
+    target_changed: bool,
+}
+
 struct Swd<'c> {
+    // While in a transaction defer a potential line reset. Commit only
+    // once a low clock rules out reset. At most 49 cycles are stored.
+    deferred: Vec<WireEdge>,
+    // A phase is at most 32 clocks plus parity.
+    narrow: std::collections::VecDeque<(u64, u8)>,
+    clean_phases: u8,
+    target_changed: Option<u64>,
+    resend: Option<serde_json::Value>,
+    last_high: u64,
     cfg: &'c SwdConfig,
+    trace: TraceBudget,
+    samples: [u64; 32],
+    posted: Option<serde_json::Value>,
+    // The most recent unresolved data transition on each sampling edge.
+    coincident: [Option<u64>; 2],
     phase: Phase,
     /// Whether the current phase is sampled on rising clock edges (host bits) or falling
     /// ones (target bits).
@@ -349,10 +430,24 @@ struct Swd<'c> {
 }
 
 impl<'c> Swd<'c> {
-    fn new(cfg: &'c SwdConfig) -> Self {
+    fn new(cfg: &'c SwdConfig, trace: TraceBudget) -> Self {
         Self {
             cfg,
-            phase: if cfg.strict_start { Phase::WaitingForReset } else { Phase::Idle },
+            deferred: Vec::new(),
+            narrow: Default::default(),
+            clean_phases: 3,
+            target_changed: None,
+            resend: None,
+            last_high: 0,
+            trace,
+            posted: None,
+            samples: [0; 32],
+            coincident: [None; 2],
+            phase: if cfg.strict_start {
+                Phase::WaitingForReset
+            } else {
+                Phase::Idle
+            },
             sample_rising: true,
             skip: 0,
             window: BitWindow::new(),
@@ -379,7 +474,6 @@ impl<'c> Swd<'c> {
         self.phase = phase;
         self.sample_rising = sample_rising;
         self.skip = skip;
-        self.high_run = 0;
         self.acc = 0;
         self.acc_bits = 0;
     }
@@ -390,7 +484,13 @@ impl<'c> Swd<'c> {
     }
 
     /// One clock edge.
-    fn edge(&mut self, rising: bool, dio: u8, sample: u64, out: &mut Emitter<'_, '_>) -> Flow {
+    fn edge(&mut self, edge: WireEdge, out: &mut Emitter<'_, '_>) -> Flow {
+        let WireEdge {
+            rising,
+            dio,
+            sample,
+            ..
+        } = edge;
         // A line reset can come at any time, so SWDIO is watched on every rising edge.
         if rising {
             if dio == 1 {
@@ -398,12 +498,93 @@ impl<'c> Swd<'c> {
                     self.high_run_start = sample;
                 }
                 self.high_run += 1;
+                self.last_high = sample;
             } else {
-                if self.high_run >= SWD_LINE_RESET_MIN_CLOCKS {
-                    self.line_reset(sample, out)?;
-                }
-                self.high_run = 0;
+                self.resolve_high_run(sample, out)?;
             }
+        }
+        if self.high_run >= SWD_LINE_RESET_MIN_CLOCKS {
+            return Ok(());
+        }
+        if self.high_run > 0 && (self.tx.is_some() || self.skip > 0) {
+            self.deferred.push(edge);
+            return Ok(());
+        }
+        self.commit_edge(edge, out)
+    }
+
+    fn resolve_high_run(&mut self, sample: u64, out: &mut Emitter<'_, '_>) -> Flow {
+        let long_run = self.high_run >= SWD_LINE_RESET_MIN_CLOCKS;
+        // An undriven read uses two turnarounds, ACK, data and parity. If
+        // fewer than 50 highs remain, a reset interrupting the ACK would
+        // look identical. Honour an explicit probe setting and flag the
+        // ambiguity rather than silently dropping the entire read.
+        let read_clocks = 2 * u64::from(self.turnaround) + 3 + 32 + 1;
+        let ambiguous = long_run
+            && self.cfg.no_reply_data
+            && self.phase == Phase::Ack
+            && self.acc_bits == 0
+            && self.skip + 1 == self.turnaround
+            && self.tx.as_ref().is_some_and(|tx| tx.read)
+            && self.high_run < SWD_LINE_RESET_MIN_CLOCKS + read_clocks
+            && self.deferred.iter().all(|edge| edge.dio == 1);
+        if ambiguous {
+            issue(
+                &mut self.pending[0],
+                "capture",
+                "ambiguous_reset",
+                self.high_run_start,
+                "High run could also indicate a line reset. Showing the configured no-reply data phase",
+            )["clocks"] = json!(self.high_run);
+        }
+        if !self.deferred.is_empty() {
+            let mut edges = std::mem::take(&mut self.deferred);
+            for edge in edges.drain(..) {
+                // A high ACK, data suffix, parity or turnaround can run
+                // straight into reset. Finish only the transfer already in
+                // progress, reserving at least 50 rising edges for reset.
+                // Even at four turnaround clocks the longest transfer tail
+                // fits in the first 49 buffered cycles.
+                if long_run && edge.rising {
+                    if (!ambiguous && self.high_run == SWD_LINE_RESET_MIN_CLOCKS)
+                        || (self.tx.is_none() && self.skip == 0)
+                    {
+                        self.high_run_start = edge.sample;
+                        break;
+                    }
+                    self.high_run -= 1;
+                }
+                self.commit_edge(edge, out)?;
+            }
+            self.deferred = edges;
+        }
+        if long_run && !ambiguous {
+            self.line_reset(sample, out)?;
+        }
+        self.high_run = 0;
+        Ok(())
+    }
+
+    fn commit_edge(&mut self, edge: WireEdge, out: &mut Emitter<'_, '_>) -> Flow {
+        let WireEdge {
+            rising,
+            dio,
+            sample,
+            changed,
+            narrow,
+            target_changed,
+        } = edge;
+        if target_changed {
+            self.target_changed = Some(sample);
+        }
+        if changed {
+            self.coincident[rising as usize] = Some(sample);
+        }
+        if let Some(start) = narrow {
+            if self.narrow.len() == 66 {
+                self.narrow.pop_front();
+            }
+            self.narrow.push_back((start, u8::from(!rising)));
         }
         if rising != self.sample_rising {
             return Ok(());
@@ -419,6 +600,7 @@ impl<'c> Swd<'c> {
                 if self.acc_bits == 0 {
                     self.acc_start = sample;
                 }
+                self.samples[self.acc_bits as usize] = sample;
                 self.acc |= u64::from(dio) << self.acc_bits;
                 self.acc_bits += 1;
                 self.acc_end = sample;
@@ -427,7 +609,6 @@ impl<'c> Swd<'c> {
                     Phase::Data if self.acc_bits == 32 => {
                         // The parity bit follows on the next edge of the same kind.
                         self.phase = Phase::Parity;
-                        self.high_run = 0;
                         Ok(())
                     }
                     _ => Ok(()),
@@ -437,9 +618,51 @@ impl<'c> Swd<'c> {
         }
     }
 
+    fn interrupted(&mut self, code: &str, sample: u64) {
+        if let Some(frame) = self.pending.last_mut() {
+            let what = if code == "range_end" {
+                "Range ends"
+            } else {
+                "Line reset"
+            };
+            let phase = match self.phase {
+                _ if self.skip > 0 => "turnaround",
+                Phase::Ack => "ACK",
+                Phase::Parity => "parity",
+                _ => "data",
+            };
+            issue(
+                frame,
+                "capture",
+                code,
+                sample,
+                format!("{what} during {phase} after {} bits", self.acc_bits),
+            );
+            frame
+                .fields
+                .insert("partial_bits".into(), json!(self.acc_bits));
+            frame.fields.insert("partial_value".into(), json!(self.acc));
+            frame.fields.insert("partial_phase".into(), json!(phase));
+        }
+    }
+
+    fn reset_context(&mut self) {
+        self.select = None;
+        self.resend = None;
+        self.posted = None;
+        self.turnaround = 1;
+        self.overrun = self.cfg.overrun == OverrunMode::On;
+    }
+
     fn line_reset(&mut self, sample: u64, out: &mut Emitter<'_, '_>) -> Flow {
         // A line reset in the middle of a transaction ends it.
+        self.interrupted("line_reset", self.high_run_start);
         self.flush_pending(out)?;
+        // ADIv5 B4.3.3 resets DLCR, not CTRL/STAT.ORUNDETECT.
+        self.posted = None;
+        self.resend = None;
+        self.clean_phases = 3;
+        self.turnaround = 1;
         out.emit(
             DecodedFrame::new(
                 self.high_run_start,
@@ -460,9 +683,11 @@ impl<'c> Swd<'c> {
             let sequence = match word {
                 SWD_JTAG_TO_SWD_SEQUENCE => Some(("jtag_to_swd", "JTAG-to-SWD")),
                 SWD_SWD_TO_JTAG_SEQUENCE => Some(("swd_to_jtag", "SWD-to-JTAG")),
+                0xe3bc => Some(("swd_to_dormant", "SWD-to-Dormant")),
                 _ => None,
             };
             if let Some((frame_type, name)) = sequence {
+                self.reset_context();
                 out.emit(
                     DecodedFrame::new(
                         self.window.sample(15),
@@ -473,6 +698,12 @@ impl<'c> Swd<'c> {
                     .with_field("value", json!(word)),
                 )?;
                 self.enter_idle(0);
+                self.high_run = 0;
+                // The selection alert is not a series of SWD transfers.
+                // Resume at line reset following activation.
+                if word == 0xe3bc {
+                    self.phase = Phase::WaitingForReset;
+                }
                 return Ok(());
             }
         }
@@ -517,7 +748,11 @@ impl<'c> Swd<'c> {
             start,
             sample,
             "request",
-            if parity_ok { title.clone() } else { format!("{title} (PARITY ERR)") },
+            if parity_ok {
+                title.clone()
+            } else {
+                format!("{title} (PARITY ERR)")
+            },
         )
         .with_field("port", json!(if ap { "AP" } else { "DP" }))
         .with_field("direction", json!(if read { "read" } else { "write" }))
@@ -532,8 +767,25 @@ impl<'c> Swd<'c> {
                 .with_field("ap_address", json!(full));
         }
         if !parity_ok {
-            frame = frame.with_severity(FrameSeverity::Error);
+            issue(
+                &mut frame,
+                "integrity",
+                "request_parity",
+                self.window.sample(2),
+                "Request parity mismatch",
+            );
         }
+        frame
+            .fields
+            .insert("turnaround_cycles".into(), json!(self.turnaround));
+        frame
+            .fields
+            .insert("overrun_detection".into(), json!(self.overrun));
+        self.samples[..8]
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, v)| *v = self.window.sample(7 - i));
+        self.inspect_phase(&mut frame, byte.into(), 8, true);
         self.pending.push(frame);
         self.tx = Some(Transaction {
             start,
@@ -549,14 +801,96 @@ impl<'c> Swd<'c> {
         });
         // The line changes hands: the first ACK bit is in the middle of the clock cycle
         // after the turnaround.
+        self.high_run = 0; // Park belongs to the request.
         self.enter(Phase::Ack, false, self.turnaround);
         Ok(())
+    }
+
+    fn inspect_phase(&mut self, frame: &mut DecodedFrame, value: u32, count: usize, rising: bool) {
+        if !rising {
+            frame.fields.insert(
+                "target_sample".into(),
+                json!(if self.cfg.late {
+                    "before_rise"
+                } else {
+                    "falling"
+                }),
+            );
+            if let Some(sample) = self.target_changed.filter(|s| *s >= frame.start_sample) {
+                issue(frame,"capture","target_changed",sample,"SWDIO differs between falling SWCLK and the sample before the next rise. Check target timing");
+            }
+        }
+        if let Some(sample) = self.coincident[rising as usize].filter(|s| *s >= frame.start_sample)
+        {
+            issue(
+                frame,
+                "capture",
+                "coincident_data",
+                sample,
+                "SWDIO changes at the sampling edge. Verify with a higher sample rate",
+            );
+        }
+        // Keep every affected phase searchable. Repeat the explanatory
+        // note only after a clean transaction or a new link reset.
+        while self
+            .narrow
+            .front()
+            .is_some_and(|p| p.0 < frame.start_sample)
+        {
+            self.narrow.pop_front();
+        }
+        if let Some(&(sample, _)) = self.narrow.front().filter(|p| p.0 <= frame.end_sample) {
+            frame
+                .fields
+                .insert("narrow_clock_sample".into(), json!(sample));
+            if self.clean_phases >= 3 {
+                issue(
+                    frame,
+                    "capture",
+                    "narrow_clock",
+                    sample,
+                    "One-sample SWCLK pulses. Verify timing with a higher sample rate",
+                );
+            }
+            self.clean_phases = 0;
+        } else {
+            self.clean_phases = self.clean_phases.saturating_add(1);
+        }
+        let mut bits = Vec::new();
+        if self.trace.tracing(frame.start_sample) {
+            for (i, sample) in self.samples[..count].iter().enumerate() {
+                let name = match count {
+                    8 => [
+                        "Start", "APnDP", "RnW", "A2", "A3", "Parity", "Stop", "Park",
+                    ][i]
+                        .to_string(),
+                    3 => format!("ACK{i}"),
+                    _ => format!("D{i}"),
+                };
+                bits.push(json!({"name":name,"sample":sample,"value":(value>>i)&1}));
+            }
+        }
+        self.trace.attach_bits(frame, bits);
+        if let Some(trace) = frame.fields.get_mut("clock_trace") {
+            let pulses = self
+                .narrow
+                .iter()
+                .take_while(|p| p.0 <= frame.end_sample)
+                .map(|(sample, level)| json!({"sample":sample,"level":level}))
+                .collect::<Vec<_>>();
+            if !pulses.is_empty() {
+                trace["pulses"] = pulses.into();
+            }
+        }
     }
 
     fn ack_done(&mut self, sample: u64, out: &mut Emitter<'_, '_>) -> Flow {
         let bits = self.acc as u8;
         let ack = Ack::from_bits(bits);
-        let tx = self.tx.as_mut().expect("the ACK phase belongs to a transaction");
+        let tx = self
+            .tx
+            .as_mut()
+            .expect("the ACK phase belongs to a transaction");
         tx.ack = Some(ack);
         let targetsel = tx.is_targetsel();
         let read = tx.read;
@@ -565,9 +899,10 @@ impl<'c> Swd<'c> {
             Ack::Ok => ("OK".to_string(), FrameSeverity::Normal),
             Ack::Wait => ("WAIT".to_string(), FrameSeverity::Warning),
             Ack::Fault => ("FAULT".to_string(), FrameSeverity::Error),
-            Ack::NoReply if targetsel => {
-                ("ACK not driven (TARGETSEL)".to_string(), FrameSeverity::Normal)
-            }
+            Ack::NoReply if targetsel => (
+                "ACK not driven (TARGETSEL)".to_string(),
+                FrameSeverity::Normal,
+            ),
             Ack::NoReply => ("No reply".to_string(), FrameSeverity::Warning),
             Ack::Invalid => (
                 format!(
@@ -579,19 +914,44 @@ impl<'c> Swd<'c> {
                 FrameSeverity::Error,
             ),
         };
-        self.pending.push(
-            DecodedFrame::new(self.acc_start, sample, "ack", label)
-                .with_severity(severity)
-                .with_field("ack", json!(ack.id()))
-                .with_field("value", json!(bits)),
-        );
+        let mut frame = DecodedFrame::new(self.acc_start, sample, "ack", label)
+            .with_severity(severity)
+            .with_field("ack", json!(ack.id()))
+            .with_field("value", json!(bits));
+        let diagnostic = match ack {
+            Ack::Wait => Some((
+                "bus",
+                "wait",
+                "Target requested a retry. No transfer completed",
+            )),
+            Ack::Fault => Some((
+                "integrity",
+                "fault",
+                "Target returned FAULT. Check CTRL/STAT sticky flags",
+            )),
+            Ack::Invalid => Some((
+                "integrity",
+                "invalid_ack",
+                "Invalid ACK encoding. Check turnaround and synchronization",
+            )),
+            Ack::NoReply if !targetsel => {
+                Some(("bus", "no_reply", "All ACK bits high. No response observed"))
+            }
+            _ => None,
+        };
+        if let Some((kind, code, message)) = diagnostic {
+            issue(&mut frame, kind, code, self.acc_start, message);
+        }
+        self.inspect_phase(&mut frame, bits.into(), 3, false);
+        self.pending.push(frame);
 
         let data_follows = match ack {
             Ack::Ok => true,
             // With overrun detection the data phase is kept for every response.
             Ack::Wait | Ack::Fault => self.overrun,
             // Nothing acknowledges TARGETSEL; the host sends the data regardless.
-            Ack::NoReply | Ack::Invalid => targetsel,
+            Ack::NoReply => targetsel || self.cfg.no_reply_data,
+            Ack::Invalid => targetsel,
         };
         if data_follows {
             if read {
@@ -617,13 +977,18 @@ impl<'c> Swd<'c> {
     fn data_done(&mut self, parity: u8, sample: u64, out: &mut Emitter<'_, '_>) -> Flow {
         let value = self.acc as u32;
         let parity_ok = parity == swd_data_parity(value);
-        let tx = self.tx.as_mut().expect("the data phase belongs to a transaction");
+        let tx = self
+            .tx
+            .as_mut()
+            .expect("the data phase belongs to a transaction");
         // After WAIT or FAULT the data phase is only there to keep the framing: nothing
         // drives a read, and the target discards a write.
-        let ignored = matches!(tx.ack, Some(Ack::Wait | Ack::Fault));
+        let ignored = matches!(tx.ack, Some(Ack::Wait | Ack::Fault))
+            || (tx.ack == Some(Ack::NoReply) && !tx.is_targetsel());
         tx.data = Some((value, parity_ok, ignored));
         let read = tx.read;
-        let accepted = !ignored && parity_ok && !tx.ap && !read;
+        let accepted =
+            tx.request_parity_ok && tx.ack == Some(Ack::Ok) && parity_ok && !tx.ap && !read;
         let address = tx.address;
 
         let label = if ignored {
@@ -640,8 +1005,16 @@ impl<'c> Swd<'c> {
             .with_field("parity_ok", json!(parity_ok))
             .with_field("ignored", json!(ignored));
         if !ignored && !parity_ok {
-            frame = frame.with_severity(FrameSeverity::Error);
+            issue(
+                &mut frame,
+                "integrity",
+                "data_parity",
+                sample,
+                "Data parity mismatch",
+            );
         }
+        frame.fields.insert("parity_sample".into(), json!(sample));
+        self.inspect_phase(&mut frame, value, 32, !read);
         self.pending.push(frame);
 
         // Writes that change how the wire is read from here on.
@@ -672,7 +1045,9 @@ impl<'c> Swd<'c> {
         let data = tx.data;
         let transferred = data.filter(|(_, _, ignored)| !ignored);
 
+        let posted_read = tx.read && (tx.ap || tx.register == Some("RDBUFF"));
         let mut label = match (ack, transferred) {
+            (_, Some((value, _, _))) if posted_read => format!("{} · wire 0x{value:08X}", tx.title),
             (_, Some((value, _, _))) => format!("{} = 0x{value:08X}", tx.title),
             (Ack::Wait, None) => format!("{}: WAIT", tx.title),
             (Ack::Fault, None) => format!("{}: FAULT", tx.title),
@@ -720,6 +1095,77 @@ impl<'c> Swd<'c> {
             }
             None => {}
         }
+        // An AP read initiates a new access while returning the preceding
+        // result. Only associate values with requests seen in this range.
+        // A read parity failure affects the returned bits, not whether
+        // the target accepted the request. RESEND repeats that same result.
+        if (posted_read || tx.register == Some("RESEND")) && transferred.is_some() {
+            let source = if !tx.request_parity_ok {
+                None
+            } else if posted_read {
+                self.posted.take()
+            } else {
+                self.resend.clone()
+            };
+            self.resend = source.clone();
+            let source = source.unwrap_or(json!("unknown"));
+            if let Some(data) = self.pending.last_mut() {
+                data.fields.insert("read_source".into(), source.clone());
+            }
+            frame.fields.insert("read_source".into(), source);
+        }
+        if !tx.request_parity_ok || !matches!(ack, Ack::Ok | Ack::Wait) {
+            self.posted = None;
+            self.resend = None;
+        } else if ack == Ack::Ok {
+            if posted_read {
+                if tx.ap {
+                    let mut origin = json!({"sample":tx.start,"address":tx.address});
+                    if let Some((apsel, address)) = tx.ap_select {
+                        origin["apsel"] = json!(apsel);
+                        origin["ap_address"] = json!(address);
+                    }
+                    self.posted = Some(origin);
+                }
+            } else if !tx.read {
+                self.posted = None;
+            }
+        }
+        if let Some((value, true, false)) = data.filter(|_| tx.request_parity_ok && ack == Ack::Ok)
+        {
+            let idr = frame
+                .fields
+                .get("read_source")
+                .is_some_and(|s| s["ap_address"] == 0xfc);
+            let register = if idr { Some("IDR") } else { tx.register };
+            if let Some(fields) = register_fields(register, value, tx.read) {
+                frame.fields.insert("register_fields".into(), fields);
+                if idr {
+                    frame.fields.insert("result_register".into(), json!("IDR"));
+                }
+            }
+        }
+        if targetsel && !data_parity_bad && transferred.is_some() {
+            self.reset_context();
+        }
+        let request = &self.pending[0];
+        frame.fields.insert(
+            "turnaround_cycles".into(),
+            request.fields["turnaround_cycles"].clone(),
+        );
+        frame
+            .fields
+            .insert("ack_sample".into(), json!(self.pending[1].start_sample));
+        let mut issues = Vec::new();
+        for phase in &self.pending {
+            if let Some(list) = phase.fields.get("issues").and_then(|v| v.as_array()) {
+                issues.extend_from_slice(list);
+                frame.severity = crate::clocked::strongest(frame.severity, phase.severity);
+            }
+        }
+        if !issues.is_empty() {
+            frame.fields.insert("issues".into(), json!(issues));
+        }
         self.pending.push(frame);
         self.flush_pending(out)?;
         self.enter_idle(skip);
@@ -730,7 +1176,8 @@ impl<'c> Swd<'c> {
     fn flush_pending(&mut self, out: &mut Emitter<'_, '_>) -> Flow {
         self.tx = None;
         // Frames are ordered by start sample, then row.
-        self.pending.sort_by_key(|frame| (frame.start_sample, frame.row));
+        self.pending
+            .sort_by_key(|frame| (frame.start_sample, frame.row));
         for frame in self.pending.drain(..) {
             out.emit(frame)?;
         }
@@ -741,10 +1188,11 @@ impl<'c> Swd<'c> {
 fn swd_transactions(
     capture: &CaptureStore,
     cfg: &SwdConfig,
+    trace: TraceBudget,
     clk: &mut EdgeCursor<'_>,
     out: &mut Emitter<'_, '_>,
 ) -> Flow {
-    let mut swd = Swd::new(cfg);
+    let mut swd = Swd::new(cfg, trace);
     // A range that starts with SWCLK high starts inside a clock cycle whose rising edge is
     // not in it. The host only changes SWDIO while SWCLK is low, so the level at the start
     // of the range is the bit that edge carried, and it is counted as one. Without this a
@@ -753,14 +1201,52 @@ fn swd_transactions(
     let starts_on_edge = clk.peek()?.is_some_and(|edge| edge.sample == start);
     if !starts_on_edge && start < clk.end() && capture.sample_at(cfg.clk_ch, start)? == 1 {
         let dio = capture.sample_at(cfg.dio_ch, start)?;
-        swd.edge(true, dio, start, out)?;
+        swd.edge(
+            WireEdge {
+                rising: true,
+                dio,
+                sample: start,
+                changed: false,
+                narrow: None,
+                target_changed: false,
+            },
+            out,
+        )?;
     }
+    let mut last = None;
     while let Some(edge) = clk.next_edge()? {
         out.checkpoint(edge.sample)?;
-        let dio = capture.sample_at(cfg.dio_ch, edge.sample)?;
-        swd.edge(edge.level == 1, dio, edge.sample, out)?;
+        let rising = edge.level == 1;
+        let mut sample = edge.sample;
+        let mut dio = capture.sample_at(cfg.dio_ch, sample)?;
+        let mut target_changed = false;
+        if !rising {
+            if let Some(next) = clk.peek()? {
+                let late = next.sample - 1;
+                let late_dio = capture.sample_at(cfg.dio_ch, late)?;
+                target_changed = dio != late_dio;
+                if cfg.late {
+                    sample = late;
+                    dio = late_dio;
+                }
+            }
+        }
+        let changed = sample > start && capture.sample_at(cfg.dio_ch, sample - 1)? != dio;
+        swd.edge(
+            WireEdge {
+                rising,
+                dio,
+                sample,
+                changed,
+                target_changed,
+                narrow: last.filter(|prev| *prev + 1 == edge.sample),
+            },
+            out,
+        )?;
+        last = Some(edge.sample);
     }
-    // The range ended inside a transaction: report the part that was decoded.
+    swd.resolve_high_run(swd.last_high.saturating_add(1), out)?;
+    swd.interrupted("range_end", clk.end().saturating_sub(1));
     swd.flush_pending(out)
 }
 

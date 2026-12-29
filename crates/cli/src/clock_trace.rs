@@ -53,6 +53,35 @@ pub fn describe(frame: &DecodedFrame) -> String {
             metrics.push(format!("{name} {n} samples"));
         }
     }
+    for (key, name) in [
+        ("reset_us", "reset µs"),
+        ("presence_wait_us", "presence delay µs"),
+        ("presence_us", "presence µs"),
+        ("turnaround_cycles", "turnaround clocks"),
+        ("parity_sample", "parity @"),
+        ("crc_ok", "ROM CRC valid"),
+        ("family_hint", "family"),
+        ("rom_role", "ROM operation"),
+    ] {
+        if let Some(value) = fields.get(key).filter(|v| !v.is_null()) {
+            metrics.push(format!("{name} {value}"));
+        }
+    }
+    if let Some(register) = fields.get("result_register").and_then(Value::as_str) {
+        metrics.push(format!("result {register}"));
+    }
+    if let Some(values) = fields.get("register_fields").and_then(Value::as_object) {
+        for (name, value) in values {
+            metrics.push(format!("{name}={value}"));
+        }
+    }
+    if let Some(src) = fields.get("read_source") {
+        if let Some(sample) = src.get("sample") {
+            metrics.push(format!("posted read from @{sample}"));
+        } else {
+            metrics.push("posted read source unknown".into());
+        }
+    }
     if !metrics.is_empty() {
         let _ = writeln!(text, "    {}", metrics.join("  "));
     }
@@ -67,6 +96,17 @@ pub fn describe(frame: &DecodedFrame) -> String {
             for (key, name) in [("sda", "SDA"), ("mosi", "MOSI"), ("miso", "MISO")] {
                 if let Some(level) = bit.get(key) {
                     let _ = write!(text, " {name}={level}");
+                }
+            }
+            if let Some(value) = bit.get("value") {
+                let line = if bit.get("fall").is_some() {
+                    "DQ"
+                } else {
+                    "SWDIO"
+                };
+                let _ = write!(text, " {line}={value}");
+                if let Some(low) = bit.get("low_samples") {
+                    let _ = write!(text, " low {low} samples");
                 }
             }
             text.push('\n');

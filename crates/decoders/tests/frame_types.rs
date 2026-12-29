@@ -191,6 +191,15 @@ fn decoders_emit_exactly_the_frame_types_they_declare() {
         }
     }
 
+    // SWD-to-Dormant, sent least significant bit first.
+    let mut mode = CaptureStore::with_default_channels(1_000_000, 2).unwrap();
+    for i in 0..16 {
+        let bit = ((0xe3bcu16 >> i) as u8 & 1) << 1;
+        mode.push_interleaved_bytes(&[bit,bit,bit|1,bit|1],1);
+    }
+    let swd = DecodeRequest::new().with_channel("swclk",0).with_channel("swdio",1);
+    observed.decode("swd", &mode, &swd, "dormant entry");
+
     // A filtered pulse on an otherwise idle bus has no byte to attach to.
     let mut idle = CaptureStore::with_default_channels(1_000_000, 2).unwrap();
     idle.push_interleaved_bytes(&[3, 3, 1, 3, 3], 1);

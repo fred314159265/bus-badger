@@ -2295,12 +2295,24 @@ struct AddressStats {
 }
 
 fn bus_summary<'a>(id: &str, frames: impl Iterator<Item = &'a DecodedFrame>) -> Option<Value> {
-    if !matches!(id, "i2c" | "spi") { return None; }
+    if !matches!(id, "i2c" | "spi" | "swd" | "onewire") { return None; }
     let mut issues = BTreeMap::<&str, usize>::new();
     let mut short_pulses = 0u64;
     let mut addresses = BTreeMap::<&str, AddressStats>::new();
     let mut current = None;
+    let mut responses = BTreeMap::<&str, usize>::new();
+    let mut rom_checks = 0usize;
+    let mut narrow_phases = 0usize;
     for frame in frames {
+        // SWD summaries mirror the phase diagnostics. Count each event once.
+        if id == "swd" && frame.frame_type == "transaction" { continue; }
+        if id == "swd" && frame.fields.contains_key("narrow_clock_sample") { narrow_phases += 1; }
+        if id == "swd" && frame.frame_type == "ack" {
+            if let Some(ack) = frame.fields.get("ack").and_then(Value::as_str) {
+                *responses.entry(ack).or_default() += 1;
+            }
+        }
+        if id == "onewire" && frame.fields.contains_key("crc_ok") { rom_checks += 1; }
         for issue in frame.fields.get("issues").and_then(Value::as_array).into_iter().flatten() {
             if let Some(code) = issue["code"].as_str() {
                 // One SPI decode window has at most one clipped boundary at
@@ -2337,6 +2349,9 @@ fn bus_summary<'a>(id: &str, frames: impl Iterator<Item = &'a DecodedFrame>) -> 
     }
     let mut summary = json!({"issues":issues});
     if short_pulses > 0 { summary["single_sample_clock_pulses"] = json!(short_pulses); }
+    if narrow_phases > 0 { summary["narrow_clock_phases"] = json!(narrow_phases); }
+    if id == "swd" { summary["acks"] = json!(responses); }
+    if id == "onewire" { summary["rom_crc_checks"] = json!(rom_checks); }
     if id == "i2c" { summary["addresses"] = json!(addresses); }
     Some(summary)
 }
@@ -2691,4 +2706,18 @@ fn i2c_bus_codes_are_not_target_addresses() {
     let summary = bus_summary("i2c", frames.iter()).unwrap();
     assert_eq!(summary["addresses"].as_object().unwrap().len(), 1);
     assert_eq!(summary["addresses"]["0x00"]["write"], 1);
+}
+
+#[test]
+fn swd_and_rom_summaries_count_wire_events_once() {
+    let ack = DecodedFrame::new(8, 10, "ack", "WAIT")
+        .with_field("ack", "WAIT").with_field("issues", json!([{"code":"wait"}]));
+    let transaction = DecodedFrame::new(0, 10, "transaction", "AP: WAIT")
+        .with_field("issues", json!([{"code":"wait"}]));
+    assert_eq!(bus_summary("swd", [&transaction, &ack].into_iter()).unwrap(),
+        json!({"acks":{"WAIT":1},"issues":{"wait":1}}));
+    let rom = DecodedFrame::new(10, 20, "data", "CRC ERR")
+        .with_field("crc_ok", false).with_field("issues", json!([{"code":"rom_crc"}]));
+    assert_eq!(bus_summary("onewire", [&rom].into_iter()).unwrap(),
+        json!({"rom_crc_checks":1,"issues":{"rom_crc":1}}));
 }

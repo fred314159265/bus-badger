@@ -217,3 +217,30 @@ it("navigates each short clock pulse and explains both clipped ends once", async
   fireEvent.click(view.getByRole("button", {name: /high @535/i}));
   expect(jump.mock.calls.map(([sample]) => sample)).toEqual([545, 531, 535]);
 });
+
+it("inspects the final SWD edge and jumps back to the originating AP read", async () => {
+  const { ClockFrameInspector } = await import("../components/ClockFrameInspector");
+  const frame = { ...makeFrame("s", 1), protocol:"SWD", startSample:100, endSample:410, fields:{
+    read_source:{apsel:2, ap_address:252, sample:35}, parity_sample:420, parity:1,
+    clock_trace:{bits:[{sample:410,name:"D31",value:1}]},
+  }};
+  const jump = vi.fn();
+  const view = render(<ClockFrameInspector frame={frame} frames={[frame]} sampleRate={1e6} onJumpToSample={jump}/>);
+  fireEvent.click(view.getByText("D31"));
+  fireEvent.click(view.getByText(/Posted read from AP2 0xFC/));
+  fireEvent.click(view.getByText(/Parity bit 1/));
+  expect(jump.mock.calls.map(call => call[0])).toEqual([410,35,420]);
+  view.unmount();
+});
+
+it("keeps 1-Wire CRC errors in every radix and shows the measured low time", async () => {
+  const { ClockFrameInspector } = await import("../components/ClockFrameInspector");
+  const frame = { ...makeFrame("ow", 1), protocol:"ONEWIRE", frameType:"data", startSample:10, endSample:26,
+    fields:{rom:"28-01-02-03-04-05-06-9F", value:159, crc_received:159, crc_expected:158, crc_ok:false,
+      clock_trace:{bits:[{sample:25,name:"D0",value:1,low_samples:6}]}} };
+  expect(formatFrameByRadix(frame, "dec")).toBe("CRC ERR 159");
+  const view=render(<ClockFrameInspector frame={frame} frames={[frame]} sampleRate={1e6} onJumpToSample={vi.fn()}/>);
+  expect(view.getByText(/0x9F · expected 0x9E/)).toBeTruthy();
+  expect(view.getByText(/1 · low 6/)).toBeTruthy();
+  view.unmount();
+});

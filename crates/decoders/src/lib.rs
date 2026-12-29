@@ -2157,7 +2157,10 @@ mod tests {
         assert_eq!(frames.len(), 7);
         assert_eq!(frames[0].frame_type, "reset");
         assert_eq!(frames[0].fields["presence"], json!(true));
-        assert_eq!(frames[0].severity, FrameSeverity::Info);
+        // This fixture gives 30 + 100 + 300 = 430 µs from reset release
+        // to the command. Preserve the bytes but report the short recovery.
+        assert_eq!(frames[0].severity, FrameSeverity::Warning);
+        assert_eq!(frames[0].fields["issues"][0]["code"], "reset_recovery");
 
         assert_eq!(frames[1].frame_type, "rom_command");
         assert_eq!(frames[1].fields["value"], json!(0xCC));
