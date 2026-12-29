@@ -1336,3 +1336,81 @@ fn cli_can_frames_beyond_the_trace_budget_can_be_targeted_with_the_printed_windo
     assert!(frame["fields"]["can_trace"]["fields"].is_array(), "{frame}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn uart_wire_detail_has_sample_positions_and_parity_diagnostics() {
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../decoders/tests/fixtures/uart/hello_world_7o1_115200.sr");
+    let args = ["decode", file.to_str().unwrap(), "-d", "uart", "-c", "rx=0",
+        "--option", "data_bits=7", "--option", "parity=even", "--option", "detail=bits",
+        "--option", "auto_baud=true"];
+    let out = run_cli(&args);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    for part in ["115200 baud (auto", "% fit", "Start", "Parity mismatch (expected", "Stop", " @ "] {
+        assert!(out.stdout.contains(part), "{part}");
+    }
+}
+
+#[test]
+fn uart_text_reports_filtered_auto_baud_duplex_and_incomplete_words() {
+    let dir = std::env::temp_dir().join(format!("bus_badger_cli_uart_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("uart.sr");
+    let mut store = bus_badger_core::CaptureStore::with_default_channels(1_000_000, 2).unwrap();
+    for ch in 0..2 {
+        store.fill_range(ch, 0, 4200, true).unwrap();
+        for start in (100..4100).step_by(40) {
+            store.fill_range(ch, start, start + 20, false).unwrap();
+        }
+    }
+    bus_badger_core::save_sr(&store, &path).unwrap();
+    let base = ["decode", path.to_str().unwrap(), "-d", "uart", "-c", "rx=0", "-c", "tx=1"];
+    let result = run_cli(&[&base[..], &["--option", "auto_baud=true", "--frame-type", "framing_error"]].concat());
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(result.stdout.contains("0 frame(s)"));
+    assert!(result.stdout.contains("50000 baud (auto") && result.stdout.contains("ambiguous rate"), "{}", result.stdout);
+    let result = run_cli(&[&base[..], &["--option", "baud=50000", "--option", "detail=bits", "--end-sample", "410"]].concat());
+    for label in ["RX 'U'", "TX 'U'", "missing D4"] {
+        assert!(result.stdout.contains(label), "{}", result.stdout);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn uart_trace_budget_hint_replays_the_omitted_word() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../decoders/tests/fixtures/uart/uart_count_19200_9n1.sr");
+    let mut args = vec!["decode", path.to_str().unwrap(), "-d", "uart", "-c", "rx=0",
+        "--option", "detail=bits", "--option", "data_bits=9", "--limit", "600"];
+    let all = run_cli(&[&args[..], &["--option", "auto_baud=true"]].concat());
+    assert_eq!(all.code, Some(0), "{}", all.stderr);
+    let hint = all.stdout.lines().last().unwrap();
+    assert!(hint.contains("UART bit detail limited to 512 frames"), "{hint}");
+    args.extend(hint[hint.find("--start-sample").unwrap()..].split_whitespace());
+    args.push("--json");
+    let result = run_cli_json(&args);
+    assert_eq!(result["total_frames"], 1);
+    assert_eq!(result["frames"][0]["fields"]["uart_trace"]["bits"][9]["name"], "D8");
+}
+
+#[test]
+fn uart_retry_hint_ignores_script_fields_without_a_baud() {
+    let (dir, sr) = demo_capture("uart_hint_script");
+    let script = dir.join("forwarder.js");
+    std::fs::write(&script, r#"
+        const meta = { id: "forwarder", kind: "hla", input_decoder: "uart" };
+        function decode(ctx) {
+            for (const f of ctx.frames) {
+                ctx.emit({ start: f.start_sample, end: f.end_sample, type: "partial",
+                    label: "forwarded", fields: { uart_trace_omitted: true } });
+            }
+        }
+    "#).unwrap();
+    let result = run_cli(&[
+        "decode", &sr, "--script", script.to_str().unwrap(), "--input-channel", "rx=0",
+    ]);
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(result.stdout.contains("forwarded"), "{}", result.stdout);
+    assert!(!result.stdout.contains("UART bit detail limited"));
+}

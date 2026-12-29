@@ -1,3 +1,5 @@
+import { uartSettings } from "../utils/uartTrace";
+import { UartFrameInspector } from "./UartFrameInspector";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -353,40 +355,38 @@ export function BottomWorkbench({
     [filteredFrames, virtualStart, virtualEnd]
   );
 
-  // UART Terminal bytes
+  // Keep each terminal stream independent, including when both lines overlap.
+  const streams = useMemo(() => tab.analyzers
+    .filter(a => a.enabled && a.decoderId === "uart")
+    .flatMap(a => (a.channels.tx === undefined ? ["rx"] : ["rx", "tx"]).map((line, row) =>
+      ({ a, row, line, id: a.id + "-" + line }))), [tab.analyzers]);
+  const [streamId, setStreamId] = useState("");
+  const stream = streams.find(s => s.id === streamId) ?? streams[0];
   const uartBytes = useMemo(() => {
-    const uartAnalyzers = tab.analyzers.filter(
-      (a) => a.enabled && a.decoderId === "uart"
-    );
     const bytes: { sample: number; value: number }[] = [];
-    for (const a of uartAnalyzers) {
-      for (const f of a.frames) {
-        if (f.frameType === "data" && typeof f.fields.value === "number") {
-          bytes.push({ sample: f.startSample, value: f.fields.value });
-        }
+    for (const f of stream?.a.frames ?? []) {
+      if (f.row === stream?.row && f.frameType === "data" && typeof f.fields.value === "number") {
+        bytes.push({ sample: f.startSample, value: f.fields.value });
       }
     }
-    return bytes.sort((a, b) => a.sample - b.sample);
-  }, [tab.analyzers]);
+    return bytes;
+  }, [stream]);
 
   const uartHeader = useMemo(() => {
-    const ua = tab.analyzers.find((a) => a.enabled && a.decoderId === "uart");
-    if (!ua) return "No active UART analyzer";
-    const rxIdx = ua.channels.rx ?? 0;
-    const chName = tab.channels.find((c) => c.index === rxIdx)?.name ?? `D${rxIdx}`;
-    const baud = ua.options.baud ?? ua.options.baud_rate ?? 115200;
-    const db = ua.options.data_bits ?? 8;
-    const par = String(ua.options.parity ?? "none")[0]?.toUpperCase() ?? "N";
-    const sb = ua.options.stop_bits ?? 1;
-    return `${chName} · ${baud} ${db}${par}${sb}`;
-  }, [tab.analyzers, tab.channels]);
+    if (!stream) return "No active UART analyzer";
+    const { a, line } = stream;
+    const idx = a.channels[line] ?? 0;
+    const chName = tab.channels.find((c) => c.index === idx)?.name ?? `D${idx}`;
+    const inverted = a.options[line === "rx" ? "invert" : "invert_tx"];
+    return `${chName} · ${uartSettings(a)}${inverted ? " · inverted" : ""}`;
+  }, [stream, tab.channels]);
 
   const formatUartAsciiByte = (value: number): string => {
     if (value === 0x0a) return "\n";
     if (value === 0x0d) return "\r";
     if (value === 0x09) return "\t";
     if (value >= 0x20 && value <= 0x7e) return String.fromCharCode(value);
-    return `\\x${(value & 0xff).toString(16).toUpperCase().padStart(2, "0")}`;
+    return `\\x${value.toString(16).toUpperCase().padStart(2, "0")}`;
   };
 
   // Active JS Analyzer
@@ -804,6 +804,7 @@ export function BottomWorkbench({
                             {f.frameType}
                           </td>
                           <td className="mono" style={{ fontWeight: 500 }}>
+                            {f.protocol.toUpperCase() === "UART" && f.frameType === "data" && analyzerById.get(f.analyzerId)?.channels.tx !== undefined && (f.row === 1 ? "TX " : "RX ")}
                             {formatFrameByRadix(f, analyzerRadixMap.get(f.analyzerId) ?? "hex")}
                           </td>
                           <td className="mono" style={{ color: "var(--text-muted)" }}>
@@ -839,10 +840,12 @@ export function BottomWorkbench({
 
               {selectedFrame && (
                 <aside
-                  className={`frame-detail-pane${isCanFrame(selectedFrame) ? " can-detail-pane" : ""}`}
+                  className={`frame-detail-pane${isCanFrame(selectedFrame) || selectedFrame.protocol.toUpperCase() === "UART" ? " can-detail-pane" : ""}`}
                   aria-label="Selected frame details"
                 >
-                  {isCanFrame(selectedFrame) ? (
+                  {selectedFrame.protocol.toUpperCase() === "UART" && selectedFrame.frameType !== "unknown_option" ? (
+                    <UartFrameInspector frame={selectedFrame} sampleRate={tab.recordedSampleRate} onJumpToSample={onJumpToSample} />
+                  ) : isCanFrame(selectedFrame) ? (
                     <CanFrameInspector
                       frame={selectedFrame}
                       radix={analyzerRadixMap.get(selectedFrame.analyzerId) ?? "hex"}
@@ -881,6 +884,14 @@ export function BottomWorkbench({
           <>
             <div className="workbench-tier-b">
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                {streams.length > 1 && (
+                  <select className="analyzer-config-select mono" aria-label="UART stream"
+                    value={stream?.id} onChange={e => setStreamId(e.target.value)}>
+                    {streams.map(s => <option key={s.id} value={s.id}>
+                      {s.a.name} {s.line.toUpperCase()} {tab.channels.find(c => c.index === s.a.channels[s.line])?.name ?? "D" + s.a.channels[s.line]}
+                    </option>)}
+                  </select>
+                )}
                 <span className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                   {uartHeader}
                 </span>

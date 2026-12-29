@@ -2,10 +2,10 @@
 import { renderHook, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { makeFrame, makeNative, makeTab } from "./helpers/fixtures";
-import { useSelectedCanTrace } from "../hooks/useSelectedCanTrace";
-import { inspectCanFrame } from "../backend/api";
+import { useSelectedWireTrace } from "../hooks/useSelectedWireTrace";
+import { inspectCanFrame, inspectUartFrame } from "../backend/api";
 
-vi.mock("../backend/api", () => ({ inspectCanFrame: vi.fn(), isTauriRuntime: () => true }));
+vi.mock("../backend/api", () => ({ inspectCanFrame: vi.fn(), inspectUartFrame: vi.fn(), isTauriRuntime: () => true }));
 
 it("adds detail for one selected frame without mutating the capture or keeping stale detail", async () => {
   const frames = [makeFrame("can", 513), makeFrame("can", 514)];
@@ -14,7 +14,7 @@ it("adds detail for one selected frame without mutating the capture or keeping s
   const tab = makeTab({ analyzers: [analyzer] });
   const trace = { fields: [{ name: "SOF" }] };
   vi.mocked(inspectCanFrame).mockResolvedValueOnce(trace).mockResolvedValueOnce(null);
-  const { result, rerender } = renderHook((selected: string) => useSelectedCanTrace(tab, selected), {
+  const { result, rerender } = renderHook((selected: string) => useSelectedWireTrace(tab, selected), {
     initialProps: frames[0].id,
   });
   await waitFor(() => expect(result.current?.analyzers[0].frames[0].fields.can_trace).toEqual(trace));
@@ -30,7 +30,7 @@ it("preserves on-demand detail when switching the status row", async () => {
   const trace = { fields: [{ name: "SOF" }] };
   vi.mocked(inspectCanFrame).mockClear().mockResolvedValue(trace);
   const tab = makeTab({ analyzers: [analyzer] });
-  const { result, rerender } = renderHook((capture) => useSelectedCanTrace(capture, frame.id),
+  const { result, rerender } = renderHook((capture) => useSelectedWireTrace(capture, frame.id),
     { initialProps: tab }
   );
   await waitFor(() => expect(result.current?.analyzers[0].frames[0].fields.can_trace).toBe(trace));
@@ -38,4 +38,19 @@ it("preserves on-demand detail when switching the status row", async () => {
   expect(result.current?.analyzers[0].showCanStatusRow).toBe(false);
   expect(result.current?.analyzers[0].frames[0].fields.can_trace).toBe(trace);
   expect(inspectCanFrame).toHaveBeenCalledTimes(1);
+});
+
+it("replays a TX word at the resolved rate and preserves capture-wide timing", async () => {
+  const frame = { ...makeFrame("uart", 1), row: 1, fields: { baud: 19200, gap_samples: 64, uart_trace_omitted: true } };
+  const analyzer = makeNative("uart", "uart", { frames: [frame], channels: { rx: 0, tx: 3 },
+    options: { auto_baud: true, baud: 115200, invert_tx: true } });
+  const tab = makeTab({ analyzers: [analyzer] });
+  const uart_trace = { bits: [] };
+  vi.mocked(inspectUartFrame).mockResolvedValueOnce({ uart_trace });
+  const { result } = renderHook(() => useSelectedWireTrace(tab, frame.id));
+  await waitFor(() => expect(result.current?.analyzers[0].frames[0].fields)
+    .toEqual({ uart_trace, baud: 19200, gap_samples: 64 }));
+  expect(inspectUartFrame).toHaveBeenCalledWith(tab.id, 3, expect.objectContaining({
+    baud: 19200, invert: true,
+  }), frame.startSample, frame.endSample);
 });

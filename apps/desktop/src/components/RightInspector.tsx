@@ -1,3 +1,4 @@
+import { uartSettings } from "../utils/uartTrace";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
@@ -108,11 +109,7 @@ interface RightInspectorProps {
 
 function getInlineOptionSummary(a: AnalyzerInstance): string {
   if (a.decoderId === "uart") {
-    const baud = a.options.baud ?? a.options.baud_rate ?? 115200;
-    const db = a.options.data_bits ?? 8;
-    const par = String(a.options.parity ?? "none")[0]?.toUpperCase() ?? "N";
-    const sb = a.options.stop_bits ?? 1;
-    return `${baud} ${db}${par}${sb}`;
+    return uartSettings(a) + (a.options.detail === "bits" ? " · Bits" : "");
   }
   if (a.decoderId === "spi") {
     const cpol = Number(a.options.cpol ?? 0);
@@ -672,7 +669,7 @@ export function RightInspector({
                         <div className="analyzer-config-panel">
                           <div className="analyzer-config-header">
                             <span>Channel mapping</span>
-                            {schema.swappablePair && (
+                            {schema.swappablePair && (a.decoderId !== "uart" || a.channels.tx !== undefined) && (
                               <button
                                 type="button"
                                 className="config-inline-chip"
@@ -711,6 +708,7 @@ export function RightInspector({
                                       onUpdateAnalyzerConfig(a.id, nextCh, a.options);
                                     }}
                                   >
+                                    {slot.required && currentVal === undefined && <option value="" disabled>Select channel</option>}
                                     {!slot.required && <option value="">— None —</option>}
                                     {tab.channels.map((c) => {
                                       const displayName =
@@ -736,6 +734,10 @@ export function RightInspector({
                               </div>
                               <div className="analyzer-config-grid">
                                 {schema.options.map((opt) => {
+                                  if (a.decoderId === "uart" && (
+                                    (opt.id === "baud" && a.options.auto_baud) ||
+                                    (opt.id === "invert_tx" && a.channels.tx === undefined)
+                                  )) return null;
                                   const rawVal =
                                     opt.id === "baud"
                                       ? (a.options.baud ?? a.options.baud_rate ?? opt.defaultValue)
@@ -845,6 +847,10 @@ export function RightInspector({
                                           aria-label={opt.label}
                                           onBlur={(e) => {
                                             const parsed = Number(e.target.value);
+                                            if (opt.step === 1 && !Number.isInteger(parsed)) {
+                                              e.currentTarget.value = String(numVal);
+                                              return;
+                                            }
                                             if (
                                               Number.isFinite(parsed) &&
                                               parsed >= (opt.min ?? 0) &&

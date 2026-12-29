@@ -41,6 +41,9 @@ export function useJsScripts({
   const jsFileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingJsAnalyzerIdRef = useRef<string | null>(null);
 
+  useEffect(() => () => {
+    if (jsDebounceRef.current !== null) window.clearTimeout(jsDebounceRef.current);
+  }, []);
 
   // Run one JS analyzer (and everything stacked on it) on the tab's current capture.
   // The script receives the frames of the parent chain configured in the UI — a native

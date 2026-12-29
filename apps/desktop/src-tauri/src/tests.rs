@@ -1435,3 +1435,44 @@ fn selected_can_trace_is_anchored_to_the_requested_frame() {
     assert!(inspect(1014).unwrap()["bits"]["values"].is_string());
     assert!(inspect(1015).is_none());
 }
+
+#[test]
+fn uart_inspection_uses_resolved_baud_and_recovers_omitted_detail() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/decoders/tests/fixtures/uart/trekstor_ebr30_a_uart.sr");
+    let (store, _) = load_sr_with_session(&path).unwrap();
+    let decoders = bus_badger_decoders::default_registry();
+    let cache = Mutex::new(FrameCache::default());
+    let mut options = BTreeMap::from([
+        ("auto_baud".into(), Value::from(true)),
+        ("detail".into(), Value::from("bits")),
+    ]);
+    let result = run_native_decoder_core(&store, &decoders, &cache, "uart",
+        channel_map(&[("rx", 1)]), options.clone(), None, 520).unwrap();
+    assert_eq!(cache.lock().unwrap().len(), 0);
+    let frames = serde_json::to_value(&result.frames).unwrap();
+    let frame = &frames[515];
+    assert_eq!(frame["fields"]["uart_trace_omitted"], true);
+    options.insert("baud".into(), frame["fields"]["baud"].clone());
+    let detail = crate::decode::inspect_uart_frame_core(&store, &decoders, 1, options,
+        frame["start_sample"].as_u64().unwrap(), frame["end_sample"].as_u64().unwrap())
+        .unwrap().unwrap();
+    assert_eq!(detail["value"], frame["fields"]["value"]);
+    assert_eq!(detail["uart_trace"]["bits"][9]["name"], "Stop");
+}
+
+#[test]
+fn uart_inspection_preserves_stop_after_a_late_glitch() {
+    let mut store = bus_badger_core::CaptureStore::with_default_channels(1_000_000, 1).unwrap();
+    store.fill_range(0, 0, 400, true).unwrap();
+    for start in (100..280).step_by(40) {
+        store.fill_range(0, start, start + 20, false).unwrap();
+    }
+    store.fill_range(0, 294, 296, false).unwrap();
+    let fields = crate::decode::inspect_uart_frame_core(
+        &store, &bus_badger_decoders::default_registry(), 0,
+        BTreeMap::from([("baud".into(), Value::from(50_000))]), 100, 300,
+    ).unwrap().unwrap();
+    assert_eq!(fields["value"], 0x55);
+    assert_eq!(fields["uart_trace"]["bits"][9]["end_sample"], 300);
+}

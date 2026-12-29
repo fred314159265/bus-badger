@@ -408,37 +408,37 @@
   "demo_uart_on_pwm_9600_7e2": {
     "blocks": [
       "1cb3924f0b949500",
-      "d28985a9f347c922"
+      "e4c55c682d9fad12"
     ],
     "frames": 90
   },
   "demo_uart_on_pwm_9600_7e2@middle": {
     "blocks": [
-      "8a398f69ef52a213"
+      "6782495b4b4e3e67"
     ],
     "frames": 30
   },
   "demo_uart_on_pwm_9600_7e2@tail": {
     "blocks": [
-      "fe71169ee2a3ba03"
+      "0136393c8aabfb97"
     ],
     "frames": 34
   },
   "demo_uart_unknown_option": {
     "blocks": [
-      "de59d8340f14db89"
+      "0bff60a1784b02ab"
     ],
     "frames": 20
   },
   "demo_uart_unknown_option@middle": {
     "blocks": [
-      "dda631dddf34aef7"
+      "b2bc6170d33d2f79"
     ],
     "frames": 1
   },
   "demo_uart_unknown_option@tail": {
     "blocks": [
-      "fabf9160810509dd"
+      "77f5461e0c1bd8ff"
     ],
     "frames": 1
   },

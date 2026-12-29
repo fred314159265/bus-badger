@@ -64,9 +64,16 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
     id: "uart",
     label: "UART",
     channels: [
-      { id: "rx", label: "RX / Data", required: true, nameHint: /uart|(?:^|[\s_\-.])(rx|tx)(?:$|[\s_\-.0-9])|serial/i },
+      { id: "rx", label: "RX / Data", required: true, nameHint: /(?:^|[\s_\-.]|(?:us?art|serial)\d*)rxd?(?:us?art|serial)?(?:$|[\s_\-.0-9])/i },
+      { id: "tx", label: "TX (optional)", required: false, nameHint: /(?:^|[\s_\-.]|(?:us?art|serial)\d*)txd?(?:us?art|serial)?(?:$|[\s_\-.0-9])/i },
     ],
+    swappablePair: ["rx", "tx"],
     options: [
+      { id: "auto_baud", label: "Auto baud", kind: "boolean", defaultValue: false },
+      { id: "detail", label: "Detail", kind: "select", defaultValue: "summary", choices: [
+        { label: "Summary", value: "summary" },
+        { label: "Bits & timing", value: "bits" },
+      ] },
       {
         id: "baud",
         label: "Baud Rate",
@@ -109,6 +116,9 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
           { label: "None", value: "none" },
           { label: "Even", value: "even" },
           { label: "Odd", value: "odd" },
+          { label: "Mark (1)", value: "mark" },
+          { label: "Space (0)", value: "space" },
+          { label: "Ignore", value: "ignore" },
         ],
       },
       {
@@ -117,7 +127,9 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
         kind: "select",
         defaultValue: 1,
         choices: [
+          { label: "0.5", value: 0.5 },
           { label: "1", value: 1 },
+          { label: "1.5", value: 1.5 },
           { label: "2", value: 2 },
         ],
       },
@@ -133,10 +145,12 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
       },
       {
         id: "invert",
-        label: "Invert Polarity",
+        label: "Invert RX",
         kind: "boolean",
         defaultValue: false,
       },
+      { id: "invert_tx", label: "Invert TX", kind: "boolean", defaultValue: false },
+      { id: "sample_point", label: "Sample point (%)", kind: "number", min: 10, max: 90, step: 1, defaultValue: 50 },
     ],
   },
   spi: {
@@ -452,6 +466,30 @@ export function getNativeDecoderSchema(decoderId: string): NativeDecoderSchema |
   return null;
 }
 
+// A channel can carry an RX/TX token without being a UART data wire.
+const otherBusOrControl = /(?:^|[\s_.-])(?:can(?:fd)?|eth(?:ernet)?|spi|i2c|clk|clock|sck|ck|en|enable|rts|cts|dtr|dsr|reset)\d*(?:$|[\s_.#-])/i;
+const serialName = /(?:us?art|serial)\d*/i;
+
+function uartChannels(channels: ChannelConfig[]): Record<string, number> {
+  const candidates = channels.filter(c => !otherBusOrControl.test(c.name));
+  const [rxSlot, txSlot] = NATIVE_DECODER_SCHEMAS.uart.channels;
+  const named = (slot: DecoderChannelSlot) => candidates.filter(c => slot.nameHint.test(c.name));
+  const receivers = named(rxSlot);
+  const transmitters = named(txSlot);
+  const port = (c: ChannelConfig) => c.name.match(serialName)?.[0].toLowerCase();
+  const rx = receivers.find(port) ?? receivers[0];
+  if (rx) {
+    const bus = port(rx);
+    const tx = transmitters.find(c => c !== rx && port(c) === bus)
+      ?? transmitters.find(c => c !== rx && (!bus || !port(c)));
+    return tx ? { rx: rx.index, tx: tx.index } : { rx: rx.index };
+  }
+  // A lone TX uses the required data input. Never infer a second wire from activity.
+  const data = transmitters.find(port) ?? transmitters[0] ?? candidates.find(port)
+    ?? candidates.find(c => c.edgeCount > 0) ?? candidates[0];
+  return data ? { rx: data.index } : {};
+}
+
 /**
  * Pick smart default channel assignments when adding a native protocol decoder:
  * 1. Match explicit channel names (`SCL`, `SDA`, `SPI_CLK`, `UART_RX`, ...).
@@ -465,6 +503,7 @@ export function pickDefaultDecoderChannels(
 ): Record<string, number> {
   const schema = NATIVE_DECODER_SCHEMAS[decoderId];
   if (channels.length === 0) return {};
+  if (decoderId === "uart") return uartChannels(channels);
 
   const used = new Set<number>();
   const result: Record<string, number> = {};
