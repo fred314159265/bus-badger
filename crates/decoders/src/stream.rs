@@ -197,6 +197,9 @@ impl<'s, 'c> Emitter<'s, 'c> {
             return Err(Halt::Stopped);
         }
         if self.control.max_frames.is_some_and(|max| self.emitted >= max) {
+            // Buffered transactions may have been scanned well beyond the
+            // first missing word. Do not skip it when reporting a resume point.
+            self.position = self.position.min(frame.start_sample.max(self.start));
             self.stop = Some(StopReason::FrameLimit);
             return Err(Halt::Stopped);
         }
