@@ -32,13 +32,12 @@ const DECODE_CACHE_MAX_ENTRIES: usize = 8;
 /// Total decoded frames kept across cached results. The most recent result is always kept
 /// (it was just materialised anyway); older ones are dropped until the total fits.
 const DECODE_CACHE_MAX_FRAMES: usize = 2_000_000;
-/// Most frames with a `can_trace` a cached result may hold. A traced CAN FD frame takes on
+/// Most frames with a wire trace a cached result may hold. A traced CAN FD frame takes on
 /// the order of 100 KB, hundreds of times what a plain one does, so a larger result is
 /// decoded again for each page instead of being kept.
 const DECODE_CACHE_MAX_TRACED_FRAMES: usize = 32;
-/// The field in which the CAN decoder puts a frame's field spans and wire bits
-/// (`detail=fields|bits`).
-pub(crate) const CAN_TRACE_FIELD: &str = "can_trace";
+/// Large per-frame wire traces excluded from text search and bounded in the cache.
+pub(crate) const TRACE_FIELDS: [&str; 2] = ["can_trace", "uart_trace"];
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -257,6 +256,9 @@ pub struct DecodeRunResult {
     pub severity_counts: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uart_text: Option<String>,
+    /// Window-level estimate, available even on filtered or empty pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uart_auto_baud: Option<Value>,
     /// `true` when the decoder stopped before the end of the requested range, so the frames
     /// and counts cover only part of it. `truncation` says why and how far it got.
     #[serde(default)]
@@ -755,7 +757,7 @@ impl FullDecode {
     fn is_cacheable(&self) -> bool {
         self.frames
             .iter()
-            .filter(|f| f.fields.contains_key(CAN_TRACE_FIELD))
+            .filter(|f| TRACE_FIELDS.iter().any(|&k| f.fields.contains_key(k)))
             .nth(DECODE_CACHE_MAX_TRACED_FRAMES)
             .is_none()
     }
@@ -2188,7 +2190,7 @@ impl DecodeJob {
     ///
     /// When the run stops early the result says so in `truncated` / `truncation` and holds
     /// what was decoded up to that point. A result cut short by `control.max_frames` is
-    /// cached as exactly that; a cancelled one is never cached, nor is one with many CAN
+    /// cached as exactly that; a cancelled one is never cached, nor is one with many wire
     /// field traces.
     pub fn run(self, mut control: DecodeRunControl) -> Result<DecodeRunResult> {
         let cached = self
@@ -2268,12 +2270,12 @@ fn truncation_of(
     })
 }
 
-/// A frame's fields as the JSON text a query is matched against. The CAN trace is left out:
+/// A frame's fields as the JSON text a query is matched against. The wire trace is left out:
 /// it is large, and its sample numbers and bit strings would match almost any number.
 fn searchable_fields(frame: &DecodedFrame) -> String {
-    let text = if frame.fields.contains_key(CAN_TRACE_FIELD) {
+    let text = if TRACE_FIELDS.iter().any(|&k| frame.fields.contains_key(k)) {
         let fields: BTreeMap<&String, &Value> =
-            frame.fields.iter().filter(|(id, _)| *id != CAN_TRACE_FIELD).collect();
+            frame.fields.iter().filter(|(id, _)| !TRACE_FIELDS.contains(&id.as_str())).collect();
         serde_json::to_string(&fields)
     } else {
         serde_json::to_string(&frame.fields)
@@ -2302,6 +2304,21 @@ fn page_of(query: &DecodeQuery, store: &CaptureStore, decode: &FullDecode) -> De
         let sev_key = severity_label(f.severity).to_string();
         *severity_counts.entry(sev_key).or_insert(0) += 1;
     }
+
+    // Keep ambiguity visible even when a compact response drops frame fields.
+    // Read the resolved setting from the decoder, including boolean aliases.
+    let uart_auto_baud = if query.decoder_id == "uart" {
+        all_frames.iter().find(|frame| frame.frame_type != "unknown_option").and_then(|frame| {
+            let fields = &frame.fields;
+            Some(serde_json::json!({
+                "baud": fields.get("baud")?,
+                "baud_confidence": fields.get("baud_confidence")?,
+                "baud_ambiguous": fields.get("baud_ambiguous").and_then(Value::as_bool).unwrap_or(false),
+            }))
+        })
+    } else {
+        None
+    };
 
     let query_lower = query.query.as_deref().map(|q| q.to_ascii_lowercase());
     let filtered: Vec<&DecodedFrame> = all_frames
@@ -2336,8 +2353,14 @@ fn page_of(query: &DecodeQuery, store: &CaptureStore, decode: &FullDecode) -> De
 
     // Protocol-aware UART reassembled text summary (capped at 4096 chars).
     let uart_text = if query.decoder_id == "uart" {
-        let mut buf = String::new();
+        let duplex = query.channels.contains_key("tx");
+        let mut previews = [String::new(), String::new()];
         for f in &filtered {
+            if previews[0].len() >= 4096 && (!duplex || previews[1].len() >= 4096) {
+                break;
+            }
+            let buf = &mut previews[usize::from(f.row == 1)];
+            if buf.len() >= 4096 { continue; }
             if f.frame_type == "data" {
                 if let Some(v) = f.fields.get("value").and_then(Value::as_u64) {
                     if v <= 0x7F {
@@ -2350,11 +2373,15 @@ fn page_of(query: &DecodeQuery, store: &CaptureStore, decode: &FullDecode) -> De
                     }
                 }
             }
-            if buf.len() >= 4096 {
-                break;
-            }
         }
-        if buf.is_empty() { None } else { Some(buf) }
+        let [rx, tx] = previews;
+        if rx.is_empty() && tx.is_empty() {
+            None
+        } else if duplex {
+            Some(format!("RX: {rx}\nTX: {tx}"))
+        } else {
+            Some(rx)
+        }
     } else {
         None
     };
@@ -2379,6 +2406,7 @@ fn page_of(query: &DecodeQuery, store: &CaptureStore, decode: &FullDecode) -> De
         frame_type_counts,
         severity_counts,
         uart_text,
+        uart_auto_baud,
         truncated: decode.truncation.is_some(),
         truncation: decode.truncation.clone(),
         frames: page,

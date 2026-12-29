@@ -1,6 +1,6 @@
 use crate::session::{
     parse_severity, severity_label, DecodeQuery, DecodeRunControl, DecodeRunResult,
-    DecodeTruncation, SessionEngine, CAN_TRACE_FIELD, DEFAULT_CAPTURE_SLOT,
+    DecodeTruncation, SessionEngine, DEFAULT_CAPTURE_SLOT, TRACE_FIELDS,
 };
 use bus_badger_core::{DecodedFrame, SummaryBin};
 use bus_badger_driver_api::{CaptureConfig, CaptureMode};
@@ -32,7 +32,7 @@ const MAX_DECODE_LIMIT: usize = 5000;
 pub const DEFAULT_MAX_DECODE_FRAMES: usize = 1_000_000;
 /// The largest frame cap a call may ask for.
 pub const MAX_DECODE_FRAMES: usize = 5_000_000;
-/// Most bytes of CAN field traces (`can_trace`, as JSON) one page of full frames holds. A
+/// Most bytes of wire traces (as JSON) one page of full frames holds. A
 /// CAN FD frame's bit trace is over 10 KB, so a page of the usual 200 frames would be
 /// megabytes. A page always holds at least one frame.
 const MAX_PAGE_TRACE_BYTES: usize = 64 * 1024;
@@ -49,6 +49,7 @@ Recommended workflow:
 3. Inspect `get_capture_info` (includes per-channel stats and `channel_activity` first/last edge bounds) to orient quickly.
 4. Use `query_waveform_bins` (set `compact: true` for RLE-collapsed output), `inspect_edges`, `inspect_bus` (multi-channel timeline + ASCII diagram), `measure_timing` (pulse/delta/edge navigation), and `find_glitches` to investigate signals.
 5. Call `list_decoders` to inspect Tier-1 Rust decoders (`uart`, `spi`, `i2c`, `can` incl. CAN FD, `onewire`, `i2s`, `swd`, each with `emitted_frame_types`) and loaded Tier-2 JS decoders/HLAs, then run `run_decoder` (supports `start_sample`/`end_sample`, `frame_type`, `severity`, `query`, and `format: 'compact'|'summary'|'full'`). A result with `truncated: true` covers only part of the range (see its `truncation`); a decode that takes too long can be stopped with `notifications/cancelled`. Decoder settings go in `options`; its schema description and `list_decoders` give every option with its default and choices.
+   UART debugging: map rx and optionally tx. Use `auto_baud: true` on a busy range and check uart_auto_baud.baud_confidence (0 to 1, timing and framing fit). If baud_ambiguous is true, verify manually or use more varied traffic. Use `detail: 'bits'` in full results for uart_trace, expected parity, timing and gaps in samples. For uart_trace_omitted, rerun a narrower range from the frame start with its numeric baud and auto_baud off. Turnaround measures a direction change, not a matched response.
    CAN debugging: start with the default `detail: 'summary'`, find the frame (e.g. `severity: 'error'`), then decode just that frame with `options: {detail: 'fields'}` (every field's sample span and value, with the `issue` found in it) or `'bits'` (also every wire bit with its sample point, stuff-bit kind and phase), in `fields.can_trace` of `format: 'full'` frames. Set `start_sample` about 9 nominal bit times before the frame's start (the decoder needs to see the bus idle for 7) and `end_sample` to its end; only the first frames of the range are traced, later ones have `can_trace_omitted: true`. `crc` and `crc_expected` hold the received and computed CRC. `recovery: 'adaptive'` retries a failed frame with other sampling and marks a success `recovered: true` with its `original_error`; `fd_variant: 'non_iso'` is for old Bosch CAN FD controllers.
 6. For custom protocols or High-Level Analyzers (HLAs), read resource `bus-badger://docs/script-api` and use `load_script_decoder` (with `run_immediately: true` for atomic compile+test).";
 
@@ -1563,19 +1564,21 @@ fn parse_decode_query(
     })
 }
 
-/// How many of `frames`, from the first, fit in a page without exceeding
-/// [`MAX_PAGE_TRACE_BYTES`]. Frames without a CAN trace do not count towards it.
-fn frames_within_trace_limit(frames: &[DecodedFrame]) -> usize {
+/// Return the first excluded frame and the trace that exceeded the budget.
+/// A script decoder can forward either protocol's traces. Always keep one frame.
+fn trace_page_limit(frames: &[DecodedFrame]) -> Option<(usize, &'static str)> {
     let mut bytes = 0usize;
     for (i, frame) in frames.iter().enumerate() {
-        if let Some(trace) = frame.fields.get(CAN_TRACE_FIELD) {
+        for field in TRACE_FIELDS {
+            let Some(trace) = frame.fields.get(field) else { continue };
             bytes += serde_json::to_string(trace).map_or(0, |s| s.len());
             if bytes > MAX_PAGE_TRACE_BYTES {
-                return i.max(1);
+                let kept = i.max(1);
+                return (kept < frames.len()).then_some((kept, field));
             }
         }
     }
-    frames.len()
+    None
 }
 
 /// What the `options` argument accepts: one line per native decoder with each option, its
@@ -1610,20 +1613,20 @@ fn format_decode_result(mut res: DecodeRunResult, format: &str) -> Result<Value,
     match format {
         "full" => {
             let requested = res.frames.len();
-            let kept = frames_within_trace_limit(&res.frames);
-            if kept < requested {
+            let limit = trace_page_limit(&res.frames);
+            if let Some((kept, _)) = limit {
                 res.frames.truncate(kept);
                 res.returned_frames = kept;
                 res.has_more = true;
             }
             let mut v = serde_json::to_value(&res).map_err(|e| e.to_string())?;
-            if kept < requested {
+            if let Some((kept, field)) = limit {
                 let next_offset = res.offset + kept;
                 v["page_limited"] = json!({
-                    "reason": "can_trace_size",
+                    "reason": format!("{field}_size"),
                     "next_offset": next_offset,
                     "message": format!(
-                        "This page holds {kept} frame(s) instead of {requested}, because their `can_trace` is large. Continue with `offset: {next_offset}`, or decode a single frame with `start_sample`/`end_sample`."
+                        "This page holds {kept} frame(s) instead of {requested}, because their `{field}` is large. Continue with `offset: {next_offset}`, or decode a single frame with `start_sample`/`end_sample`."
                     ),
                 });
             }
@@ -1676,6 +1679,9 @@ fn format_decode_result(mut res: DecodeRunResult, format: &str) -> Result<Value,
             if let Some(ref txt) = res.uart_text {
                 out["uart_text"] = json!(txt);
             }
+            if let Some(estimate) = res.uart_auto_baud {
+                out["uart_auto_baud"] = estimate;
+            }
             if !res.logs.is_empty() {
                 out["logs"] = json!(res.logs);
             }
@@ -1698,6 +1704,9 @@ fn format_decode_result(mut res: DecodeRunResult, format: &str) -> Result<Value,
             }
             if let Some(ref txt) = res.uart_text {
                 out["uart_text"] = json!(txt);
+            }
+            if let Some(estimate) = res.uart_auto_baud {
+                out["uart_auto_baud"] = estimate;
             }
             if !res.logs.is_empty() {
                 out["logs"] = json!(res.logs);
@@ -2063,7 +2072,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_decoder",
-            "description": "Run a Tier-1 Rust decoder or Tier-2 JS decoder/HLA (including chained HLA-on-HLA) on the active capture. Supports windowed decoding (`start_sample`/`end_sample`), filtering (`frame_type`, `severity`, `query`), rollups (`frame_type_counts`, `severity_counts`), `uart_text` preview, and token-saving output formats (`compact`, `summary`, `full`). For CAN, `options: {detail: 'fields'|'bits'}` adds each frame's field spans, issues and wire bits as `fields.can_trace` to `full` results.",
+            "description": "Run a Tier-1 Rust decoder or Tier-2 JS decoder/HLA (including chained HLA-on-HLA) on the active capture. Supports windowed decoding (`start_sample`/`end_sample`), filtering (`frame_type`, `severity`, `query`), rollups (`frame_type_counts`, `severity_counts`), `uart_text` preview, and token-saving output formats (`compact`, `summary`, `full`). For UART, `options: {detail: 'bits'}` adds `fields.uart_trace` to full results. For CAN, `options: {detail: 'fields'|'bits'}` adds each frame's field spans, issues and wire bits as `fields.can_trace` to `full` results.",
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
@@ -2085,10 +2094,10 @@ fn tool_definitions() -> Value {
                             { "type": "array", "items": { "type": "string", "enum": ["normal", "info", "warning", "error"] } }
                         ]
                     },
-                    "query": { "type": "string", "description": "Case-insensitive substring search across frame type, label, and JSON fields (except `can_trace`)" },
+                    "query": { "type": "string", "description": "Case-insensitive substring search across frame type, label, and JSON fields (except `can_trace` and `uart_trace`)" },
                     "format": { "type": "string", "enum": ["full", "compact", "summary"], "default": "full", "description": "'compact' returns tabular rows [start, end, start_us, type, label, severity]; 'summary' returns counts + uart_text only" },
                     "offset": { "type": "integer", "minimum": 0, "default": 0 },
-                    "limit": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 200, "description": "Most frames to return. A `full` page of frames with a `can_trace` may hold fewer: then `has_more` is true and `page_limited.next_offset` says where to continue." },
+                    "limit": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 200, "description": "Most frames to return. A `full` page of frames with a `can_trace` or `uart_trace` may hold fewer: then `has_more` is true and `page_limited.next_offset` says where to continue." },
                     "max_frames": { "type": "integer", "minimum": 1, "maximum": 5000000, "default": 1000000, "description": "Frame cap for the decoder itself (before filtering and paging). When it is reached the result has `truncated: true` and `truncation` says how far the decoder got; decode the rest with `start_sample`." }
                 }
             }

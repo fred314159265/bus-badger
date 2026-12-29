@@ -1950,3 +1950,70 @@ async fn only_small_can_detail_results_are_cached() {
     // Asking again decodes again, with the same answer.
     assert_eq!(call_ok(&mut engine, "run_decoder", args).await, first);
 }
+
+#[tokio::test]
+async fn uart_trace_paging_search_and_auto_baud() {
+    let mut engine = SessionEngine::with_defaults();
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../decoders/tests/fixtures/uart/uart_count_19200_9n1.sr");
+    call_ok(&mut engine, "load_capture", json!({ "path": path })).await;
+    let mut args = json!({"decoder":"uart", "channels":{"rx":0}, "format":"full",
+        "options":{"auto_baud":true, "detail":"bits", "data_bits":9}});
+    let page = call_ok(&mut engine, "run_decoder", args.clone()).await;
+    assert_eq!(page["page_limited"]["reason"], "uart_trace_size");
+    assert_eq!(page["page_limited"]["next_offset"], page["returned_frames"]);
+    assert_eq!(page["frames"][0]["fields"]["baud"], 19200);
+    assert_eq!(page["frames"][0]["fields"]["uart_trace"]["bits"][9]["name"], "D8");
+    args["query"] = json!("start_sample");
+    for (format, option) in [("full", json!(true)), ("compact", json!("yes")), ("summary", json!(1)), ("summary", json!("true"))] {
+        args["options"]["auto_baud"] = option;
+        args["format"] = json!(format);
+        let empty = call_ok(&mut engine, "run_decoder", args.clone()).await;
+        assert_eq!(empty["total_frames"], 0);
+        assert_eq!(empty["uart_auto_baud"]["baud"], 19200);
+        assert_eq!(empty["uart_auto_baud"]["baud_confidence"], page["frames"][0]["fields"]["baud_confidence"]);
+        assert_eq!(empty["uart_auto_baud"]["baud_ambiguous"], false);
+    }
+}
+
+#[tokio::test]
+async fn uart_duplex_text_keeps_simultaneous_directions_separate() {
+    let dir = scratch_dir("uart_duplex");
+    let path = dir.join("uart.sr");
+    let mut store = CaptureStore::with_default_channels(1_000_000, 2).unwrap();
+    for (ch, &value) in b"AB".iter().enumerate() {
+        store.fill_range(ch, 0, 400, true).unwrap();
+        for i in 0..9 {
+            let at = 100 + i * 20;
+            store.fill_range(ch, at, at + 20, i != 0 && value & (1 << (i-1)) != 0).unwrap();
+        }
+    }
+    bus_badger_core::save_sr(&store, &path).unwrap();
+    let mut engine = SessionEngine::with_defaults();
+    call_ok(&mut engine, "load_capture", json!({ "path": path })).await;
+    for format in ["full", "compact", "summary"] {
+        let args = json!({"decoder":"uart", "channels":{"rx":0,"tx":1}, "options":{"baud":50000}, "format":format});
+        let page = call_ok(&mut engine, "run_decoder", args).await;
+        assert_eq!(page["uart_text"], "RX: A\nTX: B");
+        assert!(page.get("uart_auto_baud").is_none());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn uart_trace_paging_identifies_the_field_forwarded_by_a_script() {
+    let mut engine = SessionEngine::with_defaults();
+    call_ok(&mut engine, "capture", demo_uart_capture()).await;
+    let source = r#"
+        const meta = {id: 'forwarded'};
+        function decode(ctx) {
+            for (let i = 0; i < 20; i++) {
+                ctx.emit({start_sample:i, end_sample:i+1, frame_type:'word', label:'data',
+                    fields:{uart_trace:{bits:'01'.repeat(2000)}}});
+            }
+        }"#;
+    call_ok(&mut engine, "load_script_decoder", json!({"source":source})).await;
+    let page = call_ok(&mut engine, "run_decoder", json!({"decoder":"forwarded"})).await;
+    assert_eq!(page["page_limited"]["reason"], "uart_trace_size");
+    assert_eq!(page["page_limited"]["next_offset"], page["returned_frames"]);
+}

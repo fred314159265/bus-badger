@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod can_trace;
+mod uart_trace;
 
 #[derive(Parser)]
 #[command(
@@ -233,7 +234,9 @@ enum Commands {
 
         /// Decoder option `key=value` (repeatable, e.g. `--option baud=115200`). The
         /// `decoders` command lists every decoder's options. For CAN, `detail=fields` adds
-        /// each frame's fields, errors and CRC pair, and `detail=bits` also the wire bits
+        /// each frame's fields, errors and CRC pair, and `detail=bits` also the wire bits.
+        /// UART accepts `auto_baud=true`, optional -c tx=1, and `detail=bits` for sampling
+        /// positions and timing estimates. Bit positions are absolute sample indices.
         #[arg(long = "option")]
         options: Vec<String>,
 
@@ -946,6 +949,13 @@ async fn run(cli: Cli) -> Result<()> {
                         println!("  [log] {l}");
                     }
                 }
+                if let Some(estimate) = &res.uart_auto_baud {
+                    if !res.frames.iter().any(|f| f.fields.contains_key("baud_confidence")) {
+                        println!("{}", uart_trace::baud_description(
+                            &estimate["baud"], estimate.get("baud_confidence"), estimate.get("baud_ambiguous"),
+                        ));
+                    }
+                }
                 if res.frames.iter().any(can_trace::has_bits) {
                     println!("{}", can_trace::WIRE_LEGEND);
                 }
@@ -962,7 +972,16 @@ async fn run(cli: Cli) -> Result<()> {
                         f.frame_type,
                         f.label
                     );
-                    print!("{}", can_trace::describe(f));
+                    if res.decoder_id == "uart" {
+                        print!("{}", uart_trace::describe(f));
+                    } else {
+                        print!("{}", can_trace::describe(f));
+                    }
+                }
+                if res.decoder_id == "uart" {
+                    if let Some(hint) = uart_trace::omitted_hint(&res.frames) {
+                        println!("{hint}");
+                    }
                 }
                 if let Some(hint) =
                     can_trace::omitted_hint(&res.frames, summary.sample_rate, &can_options)
