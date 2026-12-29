@@ -1,5 +1,6 @@
 pub mod bitclock;
 pub mod can;
+mod clocked;
 pub mod i2c;
 pub mod i2s;
 pub mod onewire;
@@ -1049,7 +1050,20 @@ mod tests {
 
         // 3 us at 1 MHz: pulses shorter than three samples are ignored.
         let filtered = decode_i2c(&glitchy, &[("glitch_filter_ns", json!(3000))]);
-        assert_eq!(filtered, reference);
+        // The decoded data and timings survive filtering. Keep the evidence
+        // of both suppressed pulses in the returned frames.
+        assert_eq!(filtered[2].fields["filtered_sda"], 1);
+        assert_eq!(filtered[3].fields["filtered_scl"], 1);
+        let mut payload = filtered;
+        for frame in &mut payload[2..4] {
+            assert_eq!(frame.severity, FrameSeverity::Info);
+            assert_eq!(frame.fields["issues"][0]["kind"], "filter");
+            frame.fields.remove("filtered_scl");
+            frame.fields.remove("filtered_sda");
+            frame.fields.remove("issues");
+            frame.severity = FrameSeverity::Normal;
+        }
+        assert_eq!(payload, reference);
 
         // On a clean capture the filter changes nothing.
         assert_eq!(decode_i2c(&clean, &[("glitch_filter_ns", json!(3000))]), reference);

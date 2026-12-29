@@ -49,6 +49,7 @@ Recommended workflow:
 3. Inspect `get_capture_info` (includes per-channel stats and `channel_activity` first/last edge bounds) to orient quickly.
 4. Use `query_waveform_bins` (set `compact: true` for RLE-collapsed output), `inspect_edges`, `inspect_bus` (multi-channel timeline + ASCII diagram), `measure_timing` (pulse/delta/edge navigation), and `find_glitches` to investigate signals.
 5. Call `list_decoders` to inspect Tier-1 Rust decoders (`uart`, `spi`, `i2c`, `can` incl. CAN FD, `onewire`, `i2s`, `swd`, each with `emitted_frame_types`) and loaded Tier-2 JS decoders/HLAs, then run `run_decoder` (supports `start_sample`/`end_sample`, `frame_type`, `severity`, `query`, and `format: 'compact'|'summary'|'full'`). A result with `truncated: true` covers only part of the range (see its `truncation`); a decode that takes too long can be stopped with `notifications/cancelled`. Decoder settings go in `options`; its schema description and `list_decoders` give every option with its default and choices.
+   I2C and SPI debugging: bus_summary counts issue codes and I2C address activity in the decoded window before filters. issues.single_sample_clock counts affected words. single_sample_clock_pulses counts individual pulses. Use query for an issue code. fields.issues gives kind, sample and message. For single_sample_clock, sample and level identify the first pulse. Use detail: 'bits' for fields.clock_trace.pulses with each start sample and level. Capture and filter observations are informational. Timing warnings use configured limits with a one-sample margin. For wire bits use detail: 'bits' and format: 'full'. Set trace_start_sample in options to move the 512-word trace budget while keeping earlier context. I2C transactions: true adds grouped transfers. Only enable pec for SMBus traffic carrying PEC.
    UART debugging: map rx and optionally tx. Use `auto_baud: true` on a busy range and check uart_auto_baud.baud_confidence (0 to 1, timing and framing fit). If baud_ambiguous is true, verify manually or use more varied traffic. Use `detail: 'bits'` in full results for uart_trace, expected parity, timing and gaps in samples. For uart_trace_omitted, rerun a narrower range from the frame start with its numeric baud and auto_baud off. Turnaround measures a direction change, not a matched response.
    CAN debugging: start with the default `detail: 'summary'`, find the frame (e.g. `severity: 'error'`), then decode just that frame with `options: {detail: 'fields'}` (every field's sample span and value, with the `issue` found in it) or `'bits'` (also every wire bit with its sample point, stuff-bit kind and phase), in `fields.can_trace` of `format: 'full'` frames. Set `start_sample` about 9 nominal bit times before the frame's start (the decoder needs to see the bus idle for 7) and `end_sample` to its end; only the first frames of the range are traced, later ones have `can_trace_omitted: true`. `crc` and `crc_expected` hold the received and computed CRC. `recovery: 'adaptive'` retries a failed frame with other sampling and marks a success `recovered: true` with its `original_error`; `fd_variant: 'non_iso'` is for old Bosch CAN FD controllers.
 6. For custom protocols or High-Level Analyzers (HLAs), read resource `bus-badger://docs/script-api` and use `load_script_decoder` (with `run_immediately: true` for atomic compile+test).";
@@ -106,9 +107,9 @@ const meta = {
 };
 function decode(ctx) {
   for (const f of ctx.frames) {
-    if (f.frame_type !== "transaction") continue;
+    if (f.frame_type !== "transaction" || f.fields.continuation || f.fields.alignment_unknown) continue;
     const cmd = f.fields.mosi_words?.[0];
-    if (cmd === 0x9F) {
+    if (cmd === 0x9F && f.fields.miso_words?.length >= 4) {
       const id = f.fields.miso_words.slice(1, 4);
       ctx.log("JEDEC ID: " + id.map(b => "0x" + b.toString(16)).join(" "));
       ctx.emit({
@@ -1679,6 +1680,9 @@ fn format_decode_result(mut res: DecodeRunResult, format: &str) -> Result<Value,
             if let Some(ref txt) = res.uart_text {
                 out["uart_text"] = json!(txt);
             }
+            if let Some(summary) = res.bus_summary {
+                out["bus_summary"] = summary;
+            }
             if let Some(estimate) = res.uart_auto_baud {
                 out["uart_auto_baud"] = estimate;
             }
@@ -1704,6 +1708,9 @@ fn format_decode_result(mut res: DecodeRunResult, format: &str) -> Result<Value,
             }
             if let Some(ref txt) = res.uart_text {
                 out["uart_text"] = json!(txt);
+            }
+            if let Some(summary) = res.bus_summary {
+                out["bus_summary"] = summary;
             }
             if let Some(estimate) = res.uart_auto_baud {
                 out["uart_auto_baud"] = estimate;
@@ -2072,7 +2079,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_decoder",
-            "description": "Run a Tier-1 Rust decoder or Tier-2 JS decoder/HLA (including chained HLA-on-HLA) on the active capture. Supports windowed decoding (`start_sample`/`end_sample`), filtering (`frame_type`, `severity`, `query`), rollups (`frame_type_counts`, `severity_counts`), `uart_text` preview, and token-saving output formats (`compact`, `summary`, `full`). For UART, `options: {detail: 'bits'}` adds `fields.uart_trace` to full results. For CAN, `options: {detail: 'fields'|'bits'}` adds each frame's field spans, issues and wire bits as `fields.can_trace` to `full` results.",
+            "description": "Run a Tier-1 Rust decoder or Tier-2 JS decoder/HLA (including chained HLA-on-HLA) on the active capture. Supports windowed decoding (`start_sample`/`end_sample`), filtering (`frame_type`, `severity`, `query`), rollups (`frame_type_counts`, `severity_counts`), `uart_text` preview, and token-saving output formats (`compact`, `summary`, `full`). For I2C and SPI, bus_summary counts issues and address activity. `detail: 'bits'` adds fields.clock_trace. For UART, `options: {detail: 'bits'}` adds `fields.uart_trace` to full results. For CAN, `options: {detail: 'fields'|'bits'}` adds each frame's field spans, issues and wire bits as `fields.can_trace` to `full` results.",
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
                 "type": "object",
@@ -2094,10 +2101,10 @@ fn tool_definitions() -> Value {
                             { "type": "array", "items": { "type": "string", "enum": ["normal", "info", "warning", "error"] } }
                         ]
                     },
-                    "query": { "type": "string", "description": "Case-insensitive substring search across frame type, label, and JSON fields (except `can_trace` and `uart_trace`)" },
-                    "format": { "type": "string", "enum": ["full", "compact", "summary"], "default": "full", "description": "'compact' returns tabular rows [start, end, start_us, type, label, severity]; 'summary' returns counts + uart_text only" },
+                    "query": { "type": "string", "description": "Case-insensitive substring search across frame type, label, and JSON fields (except `can_trace`, `uart_trace` and `clock_trace`)" },
+                    "format": { "type": "string", "enum": ["full", "compact", "summary"], "default": "full", "description": "'compact' returns tabular rows [start, end, start_us, type, label, severity]; 'summary' returns counts and protocol summaries" },
                     "offset": { "type": "integer", "minimum": 0, "default": 0 },
-                    "limit": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 200, "description": "Most frames to return. A `full` page of frames with a `can_trace` or `uart_trace` may hold fewer: then `has_more` is true and `page_limited.next_offset` says where to continue." },
+                    "limit": { "type": "integer", "minimum": 0, "maximum": 5000, "default": 200, "description": "Most frames to return. A `full` page of frames with a `can_trace`, `uart_trace` or `clock_trace` may hold fewer: then `has_more` is true and `page_limited.next_offset` says where to continue." },
                     "max_frames": { "type": "integer", "minimum": 1, "maximum": 5000000, "default": 1000000, "description": "Frame cap for the decoder itself (before filtering and paging). When it is reached the result has `truncated: true` and `truncation` says how far the decoder got; decode the rest with `start_sample`." }
                 }
             }

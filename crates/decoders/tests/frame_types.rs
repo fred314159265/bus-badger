@@ -191,6 +191,13 @@ fn decoders_emit_exactly_the_frame_types_they_declare() {
         }
     }
 
+    // A filtered pulse on an otherwise idle bus has no byte to attach to.
+    let mut idle = CaptureStore::with_default_channels(1_000_000, 2).unwrap();
+    idle.push_interleaved_bytes(&[3, 3, 1, 3, 3], 1);
+    let filter = DecodeRequest::new().with_channel("scl", 0).with_channel("sda", 1)
+        .with_option("glitch_filter_ns", json!(2000));
+    observed.decode("i2c", &idle, &filter, "idle glitch");
+
     // 4. An overload frame, which no capture in the corpus contains and random signals do
     //    not produce: a real CAN capture with six dominant bits written over the start of
     //    the intermission that follows its first frame.

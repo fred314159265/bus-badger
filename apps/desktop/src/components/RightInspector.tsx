@@ -21,6 +21,7 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  isTauriRuntime,
   getChannelStats,
   getDesktopLogPath,
   type BackendDeviceInfo,
@@ -115,11 +116,11 @@ function getInlineOptionSummary(a: AnalyzerInstance): string {
     const cpol = Number(a.options.cpol ?? 0);
     const cpha = Number(a.options.cpha ?? 0);
     const mode = (cpol << 1) | cpha;
-    return `Mode ${mode}`;
+    return `Mode ${mode} · ${a.options.word_size ?? 8} bit` + (a.options.detail === "bits" ? " · Bits" : "");
   }
   if (a.decoderId === "i2c") {
     const filt = Number(a.options.glitch_filter_ns ?? 0);
-    return filt > 0 ? `${filt}ns filt` : "Pins";
+    return [filt > 0 && `${filt}ns filt`, a.options.pec && "PEC", a.options.detail === "bits" && "Bits"].filter(Boolean).join(" · ") || "Pins";
   }
   if (a.decoderId === "can") {
     const fmt = (bps: number) =>
@@ -733,7 +734,14 @@ export function RightInspector({
                                 <span>Decoder options</span>
                               </div>
                               <div className="analyzer-config-grid">
+                                {["i2c", "spi"].includes(a.decoderId) && <small style={{gridColumn:"1 / -1"}}>
+                                  {isTauriRuntime() ? "Timing limits use a ±1 sample margin. Zero disables a limit." :
+                                    "Browser preview · use desktop for timing checks, filtering and PEC."}
+                                </small>}
                                 {schema.options.map((opt) => {
+                                  if (opt.id === "trace_start_sample" && a.options.detail !== "bits") return null;
+                                  if (["i2c","spi"].includes(a.decoderId) && !isTauriRuntime() &&
+                                      (opt.id.endsWith("_ns") || opt.id === "pec")) return null;
                                   if (a.decoderId === "uart" && (
                                     (opt.id === "baud" && a.options.auto_baud) ||
                                     (opt.id === "invert_tx" && a.channels.tx === undefined)

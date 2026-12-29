@@ -1720,3 +1720,10 @@ export function inspectUartFrame(
 ): Promise<Record<string, unknown> | null> {
   return invoke("inspect_uart_frame", { sessionId, channel, options, start, end });
 }
+
+export function inspectClockFrame(
+  sessionId: string, decoder: string, channels: Record<string, number>,
+  options: Record<string, unknown>, range: [number, number, number]
+): Promise<Record<string, unknown> | null> {
+  return invoke("inspect_clock_frame", { sessionId, decoder, channels, options, range });
+}

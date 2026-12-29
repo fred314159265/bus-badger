@@ -464,12 +464,12 @@ export function collectCanIssues(
 
 /** Serialize frame.fields for Protocol Frames search, excluding wire traces. */
 export function serializeSearchableFrameFields(fields: Record<string, unknown>): string {
-  if (!("can_trace" in fields) && !("uart_trace" in fields)) {
+  if (!("can_trace" in fields) && !("uart_trace" in fields) && !("clock_trace" in fields)) {
     return safeJsonStringify(fields);
   }
   const rest: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(fields)) {
-    if (k === "can_trace" || k === "uart_trace") continue;
+    if (k === "can_trace" || k === "uart_trace" || k === "clock_trace") continue;
     rest[k] = v;
   }
   return safeJsonStringify(rest);

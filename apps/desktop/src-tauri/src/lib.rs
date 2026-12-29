@@ -120,6 +120,7 @@ pub fn run() {
             decode::run_native_decoder,
             decode::inspect_can_frame,
             decode::inspect_uart_frame,
+            decode::inspect_clock_frame,
             decode::cancel_decode,
             decode::run_script_decoder,
             user_files::pick_open_path,

@@ -37,7 +37,7 @@ const DECODE_CACHE_MAX_FRAMES: usize = 2_000_000;
 /// decoded again for each page instead of being kept.
 const DECODE_CACHE_MAX_TRACED_FRAMES: usize = 32;
 /// Large per-frame wire traces excluded from text search and bounded in the cache.
-pub(crate) const TRACE_FIELDS: [&str; 2] = ["can_trace", "uart_trace"];
+pub(crate) const TRACE_FIELDS: [&str; 3] = ["can_trace", "uart_trace", "clock_trace"];
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -259,6 +259,9 @@ pub struct DecodeRunResult {
     /// Window-level estimate, available even on filtered or empty pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uart_auto_baud: Option<Value>,
+    /// Window-level bus observations before filtering or pagination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus_summary: Option<Value>,
     /// `true` when the decoder stopped before the end of the requested range, so the frames
     /// and counts cover only part of it. `truncation` says why and how far it got.
     #[serde(default)]
@@ -2283,6 +2286,61 @@ fn searchable_fields(frame: &DecodedFrame) -> String {
     text.unwrap_or_default()
 }
 
+#[derive(Default, Serialize)]
+struct AddressStats {
+    read: usize,
+    write: usize,
+    nack: usize,
+    write_nack: usize,
+}
+
+fn bus_summary<'a>(id: &str, frames: impl Iterator<Item = &'a DecodedFrame>) -> Option<Value> {
+    if !matches!(id, "i2c" | "spi") { return None; }
+    let mut issues = BTreeMap::<&str, usize>::new();
+    let mut short_pulses = 0u64;
+    let mut addresses = BTreeMap::<&str, AddressStats>::new();
+    let mut current = None;
+    for frame in frames {
+        for issue in frame.fields.get("issues").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(code) = issue["code"].as_str() {
+                // One SPI decode window has at most one clipped boundary at
+                // each end. The transaction and its partial word both explain it.
+                if id == "spi" && matches!(code, "alignment_unknown" | "range_end") {
+                    issues.insert(code, 1);
+                    continue;
+                }
+                if code == "single_sample_clock" {
+                    short_pulses += issue["count"].as_u64().unwrap_or(1);
+                }
+                *issues.entry(code).or_default() += 1;
+            }
+        }
+        match frame.frame_type.as_str() {
+            "start" | "repeated_start" | "stop" => current = None,
+            "address" => {
+                // START bytes, Hs master codes and unresolved 10-bit prefixes
+                // are bus events, not accesses to a 7-bit target.
+                let prefix = matches!(frame.fields.get("raw").and_then(Value::as_u64), Some(0xf0..=0xf7));
+                current = frame.fields.get("hex").and_then(Value::as_str)
+                    .filter(|_| !prefix && !frame.fields.contains_key("special"));
+                if let Some(address) = current {
+                    let stats = addresses.entry(address).or_default();
+                    if frame.fields["rw"] == "read" { stats.read += 1; } else { stats.write += 1; }
+                    if frame.fields["ack"] == false { stats.nack += 1; }
+                }
+            }
+            "data" if frame.fields.get("rw").is_some_and(|v| v == "write") && frame.fields["ack"] == false => {
+                if let Some(address) = current { addresses.entry(address).or_default().write_nack += 1; }
+            }
+            _ => {}
+        }
+    }
+    let mut summary = json!({"issues":issues});
+    if short_pulses > 0 { summary["single_sample_clock_pulses"] = json!(short_pulses); }
+    if id == "i2c" { summary["addresses"] = json!(addresses); }
+    Some(summary)
+}
+
 /// Filter a full decode by the query's window, type, severity and text, and cut the page
 /// it asks for.
 fn page_of(query: &DecodeQuery, store: &CaptureStore, decode: &FullDecode) -> DecodeRunResult {
@@ -2407,6 +2465,7 @@ fn page_of(query: &DecodeQuery, store: &CaptureStore, decode: &FullDecode) -> De
         severity_counts,
         uart_text,
         uart_auto_baud,
+        bus_summary: bus_summary(&query.decoder_id, all_frames.iter().filter(|f| in_window(f))),
         truncated: decode.truncation.is_some(),
         truncation: decode.truncation.clone(),
         frames: page,
@@ -2616,4 +2675,20 @@ fn csv_escape(s: &str) -> String {
     } else {
         s.to_string()
     }
+}
+
+#[test]
+fn i2c_bus_codes_are_not_target_addresses() {
+    let address = DecodedFrame::new(0, 1, "address", "General Call")
+        .with_field("hex", "0x00")
+        .with_field("rw", "write")
+        .with_field("ack", true);
+    let frames = [
+        address.clone().with_field("special", "START byte").with_field("raw", 1),
+        address.clone().with_field("hex", "0x78").with_field("raw", 0xf1),
+        address,
+    ];
+    let summary = bus_summary("i2c", frames.iter()).unwrap();
+    assert_eq!(summary["addresses"].as_object().unwrap().len(), 1);
+    assert_eq!(summary["addresses"]["0x00"]["write"], 1);
 }

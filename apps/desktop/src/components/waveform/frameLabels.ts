@@ -53,6 +53,10 @@ export function formatFrameByRadix(frame: DecodedFrame, radix: RadixFormat): str
   }
 
   const isSpi = SPI_RADIX_FRAME_TYPES.has(frame.frameType) || protoUpper === "SPI";
+  if (frame.frameType === "transfer" && protoUpper === "SPI") {
+    const values = spiValues(frame, radix);
+    if (values.length) return values.map(({ wire, value }) => wire + " " + value).join("  ");
+  }
   const rawVal =
     frame.fields.value ??
     (frame.frameType.includes("mosi") ? frame.fields.mosi : undefined) ??
@@ -86,7 +90,8 @@ export function formatFrameByRadix(frame: DecodedFrame, radix: RadixFormat): str
       formatted = `0x${(val >>> 0).toString(16).toUpperCase().padStart(hexDigits, "0")}`;
     }
     if (typeof frame.fields.ack === "boolean") {
-      return `${formatted} ${frame.fields.ack ? "ACK" : "NACK"}`;
+      const pec = typeof frame.fields.pec_ok === "boolean" ? (frame.fields.pec_ok ? "PEC " : "!PEC ") : "";
+      return `${pec}${formatted} ${frame.fields.ack ? "ACK" : "NACK"}`;
     }
     return formatted;
   }
@@ -126,4 +131,42 @@ export function fitCanSummary(
   }
   const flags = label.slice(id.length).match(/^ (FD|RTR)\b/)?.[0] ?? "";
   return [id + flags, id, compact + flags, compact].find(fits) ?? "";
+}
+
+function spiValues(frame: DecodedFrame, radix: RadixFormat) {
+  return ["mosi", "miso"].flatMap(key => {
+    const value = frame.fields[key];
+    if (typeof value !== "number") return [];
+    const word = { ...frame, frameType: key, fields: { value, word_size: frame.fields.word_size } };
+    return [{ wire: key.toUpperCase(), value: formatFrameByRadix(word, radix) }];
+  });
+}
+
+/** Keep both directions in wire order. Never truncate a numeric word or show just a wire name. */
+export function fitSpiLabel(
+  frame: DecodedFrame, radix: RadixFormat, fits: (s: string) => boolean, canStack: boolean
+): string[] {
+  const f = frame.fields;
+  if (frame.frameType === "transfer") {
+    const words = spiValues(frame, radix);
+    if (words.length) {
+      const labelled = words.map(({ wire, value }) => wire + " " + value).join("  ");
+      const values = words.map(w => w.value);
+      const short = values.map(v => v.replace(/^0x/, ""));
+      const single = [labelled, values.join("/"), short.join("/")].find(fits);
+      if (single) return [single];
+      return canStack && short.every(fits) ? short : [];
+    }
+  }
+  const candidates = [frame.label];
+  if (frame.frameType === "transaction" && typeof f.transaction === "number") {
+    const id = "#" + f.transaction;
+    const words = Array.isArray(f.mosi_words) ? f.mosi_words : f.miso_words;
+    if (Array.isArray(words)) candidates.push(id + " · " + words.length + "w");
+    candidates.push("CS" + id, id);
+  } else if (typeof f.bits === "number" && typeof f.word_size === "number") {
+    candidates.push(f.bits + "/" + f.word_size + "b", f.bits + "b");
+  }
+  const label = candidates.find(fits);
+  return label ? [label] : [];
 }

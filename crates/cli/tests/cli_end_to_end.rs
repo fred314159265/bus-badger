@@ -1414,3 +1414,58 @@ fn uart_retry_hint_ignores_script_fields_without_a_baud() {
     assert!(result.stdout.contains("forwarded"), "{}", result.stdout);
     assert!(!result.stdout.contains("UART bit detail limited"));
 }
+
+#[test]
+fn clocked_cli_locates_timing_issues_and_displays_both_wires() {
+    let (dir, sr) = demo_capture("clocked_detail");
+    let output = run_cli(&["decode", &sr, "-d", "spi", "-c", "clk=1", "-c", "mosi=2",
+        "-c", "miso=3", "-c", "cs=4", "--option", "detail=bits", "--option", "min_high_ns=100000"]);
+    assert_eq!(output.code, Some(0), "{}", output.stderr);
+    assert!(output.stdout.contains("MOSI=1 MISO=1"));
+    assert!(output.stdout.contains("high_short @"));
+    assert!(output.stdout.contains("in decode window"));
+    assert!(output.stdout.contains("CS setup"));
+    assert!(run_cli(&["decode", "--help"]).stdout.contains("trace_start_sample"));
+    assert!(!run_cli(&["capture", "--help"]).stdout.contains("trace_start_sample"));
+    let moved = run_cli(&["decode", &sr, "-d", "spi", "-c", "clk=1", "-c", "mosi=2",
+        "--option", "detail=bits", "--option", "trace_start_sample=40000"]);
+    assert_eq!(moved.code, Some(0));
+    assert!(!moved.stdout.contains("Bit detail omitted"));
+    let result = run_cli_json(&["decode", &sr, "-d", "i2c", "-c", "scl=5", "-c", "sda=6",
+        "--option", "transactions=true", "--json"]);
+    assert_eq!(result["bus_summary"]["addresses"]["0x48"]["read"], 1);
+    assert_eq!(result["frame_type_counts"]["transaction"], 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn spi_cli_distinguishes_short_pulses_from_words_and_counts_clipping_once() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../decoders/tests/fixtures/spi/cc1101-burst-read.sr");
+    let mut args = vec!["decode", path.to_str().unwrap(), "-d", "spi", "-c", "clk=1",
+        "-c", "mosi=0", "-c", "miso=2", "-c", "cs=5"];
+    let text = run_cli(&args);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert!(text.stdout.contains("13 pulses across 8 words"));
+    assert!(text.stdout.contains("First pulse per word"));
+    args.extend(["--option", "detail=bits"]);
+    assert!(run_cli(&args).stdout.contains("high @531, high @535"));
+    args.extend(["--start-sample", "521", "--end-sample", "546",
+        "--frame-type", "partial_capture", "--json"]);
+    let result = run_cli_json(&args);
+    let summary = &result["bus_summary"];
+    assert_eq!(summary["issues"]["single_sample_clock"], 1);
+    assert_eq!(summary["single_sample_clock_pulses"], 2);
+    assert_eq!(summary["issues"]["alignment_unknown"], 1);
+    assert_eq!(summary["issues"]["range_end"], 1);
+    let word = &result["frames"][0]["fields"];
+    assert_eq!(word["miso_bits"], "110011");
+    assert_eq!(word["mosi_bits"], "000000");
+    let issues = word["issues"].as_array().unwrap();
+    assert!(issues.iter().any(|i| i["code"] == "alignment_unknown" && i["sample"] == 521));
+    assert!(issues.iter().any(|i| i["code"] == "range_end" && i["sample"] == 545));
+    let short = issues.iter().find(|i| i["code"] == "single_sample_clock").unwrap();
+    assert_eq!(short["count"], 2);
+    assert_eq!(word["clock_trace"]["pulses"][0]["sample"], 531);
+    assert_eq!(word["clock_trace"]["pulses"][1]["sample"], 535);
+}

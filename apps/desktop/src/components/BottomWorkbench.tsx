@@ -1,3 +1,4 @@
+import { ClockFrameInspector } from "./ClockFrameInspector";
 import { uartSettings } from "../utils/uartTrace";
 import { UartFrameInspector } from "./UartFrameInspector";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
@@ -815,6 +816,8 @@ export function BottomWorkbench({
                               <span className="sev-badge err">ERROR</span>
                             ) : f.severity === "warning" ? (
                               <span className="sev-badge warn">WARN</span>
+                            ) : f.severity === "info" ? (
+                              <span className="sev-badge info">INFO</span>
                             ) : (
                               <span className="sev-badge ok">OK</span>
                             )}
@@ -840,11 +843,14 @@ export function BottomWorkbench({
 
               {selectedFrame && (
                 <aside
-                  className={`frame-detail-pane${isCanFrame(selectedFrame) || selectedFrame.protocol.toUpperCase() === "UART" ? " can-detail-pane" : ""}`}
+                  className={`frame-detail-pane${isCanFrame(selectedFrame) || ["UART","I2C","SPI"].includes(selectedFrame.protocol.toUpperCase()) ? " can-detail-pane" : ""}`}
                   aria-label="Selected frame details"
                 >
                   {selectedFrame.protocol.toUpperCase() === "UART" && selectedFrame.frameType !== "unknown_option" ? (
                     <UartFrameInspector frame={selectedFrame} sampleRate={tab.recordedSampleRate} onJumpToSample={onJumpToSample} />
+                  ) : ["I2C","SPI"].includes(selectedFrame.protocol.toUpperCase()) ? (
+                    <ClockFrameInspector frame={selectedFrame} frames={analyzerById.get(selectedFrame.analyzerId)?.frames ?? []}
+                      sampleRate={tab.recordedSampleRate} onJumpToSample={onJumpToSample} />
                   ) : isCanFrame(selectedFrame) ? (
                     <CanFrameInspector
                       frame={selectedFrame}

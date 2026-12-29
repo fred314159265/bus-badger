@@ -183,7 +183,7 @@ fn cache_get(cache: &Mutex<FrameCache>, key: &str) -> Option<Arc<Vec<DecodedFram
 fn cache_put(cache: &Mutex<FrameCache>, key: String, frames: &Arc<Vec<DecodedFrame>>) {
     // Inspection traces are intentionally ephemeral. This cache is sized by frame
     // count, so keeping even a few full wire traces can displace many summaries.
-    if frames.iter().any(|f| f.fields.contains_key("can_trace") || f.fields.contains_key("uart_trace")) {
+    if frames.iter().any(|f| f.fields.contains_key("can_trace") || f.fields.contains_key("uart_trace") || f.fields.contains_key("clock_trace")) {
         return;
     }
     if let Ok(mut guard) = cache.lock() {
@@ -635,4 +635,77 @@ pub(crate) async fn inspect_uart_frame(
     })
     .await
     .map_err(|e| format!("UART inspection worker failed: {e}"))?
+}
+
+/// SPI words can be replayed directly from the first sampling edge. I2C
+/// requires the preceding START to recover direction and the ninth clock.
+/// Return only the trace, preserving the original frame's diagnostic context.
+pub(crate) fn inspect_clock_frame_core(
+    store: &CaptureStore,
+    decoders: &DecoderRegistry,
+    decoder: &str,
+    channels: BTreeMap<String, usize>,
+    mut options: BTreeMap<String, Value>,
+    (anchor, start, end): (u64, u64, u64),
+) -> Result<Option<Value>, String> {
+    use bus_badger_decoders::{FnSink, SinkControl};
+    if !matches!(decoder, "i2c" | "spi") || anchor > start || start >= end || end > store.sample_count() {
+        return Err("Invalid clocked frame range or protocol".into());
+    }
+    options.insert("detail".into(), Value::from("bits"));
+    options.insert("trace_start_sample".into(), Value::from(start));
+    if decoder == "i2c" {
+        options.insert("transactions".into(), Value::from(false));
+        options.insert("pec".into(), Value::from(false));
+    }
+    // I2C needs START context and the terminating START/STOP
+    // edge, plus enough lookaround for the optional pulse filter.
+    let (from, until) = if decoder == "i2c" {
+        let ns = options.get("glitch_filter_ns").and_then(Value::as_u64).unwrap_or(0);
+        let pad = (u128::from(ns) * u128::from(store.sample_rate()))
+            .div_ceil(1_000_000_000).min(u128::from(store.sample_count())) as u64;
+        (anchor.saturating_sub(pad), end.saturating_add(1).saturating_add(pad).min(store.sample_count()))
+    } else {
+        // Include adjacent one-sample clock pulses, even at the first
+        // trailing edge or final leading edge. Keep CS to clip partial words.
+        let clk = *channels.get("clk").ok_or("Missing SPI clock channel")?;
+        let last_edge = end > 1 && store.sample_at(clk, end - 1).map_err(|e| e.to_string())?
+            != store.sample_at(clk, end - 2).map_err(|e| e.to_string())?;
+        (start.saturating_sub(1), end.saturating_add(u64::from(last_edge)).min(store.sample_count()))
+    };
+    let request = DecodeRequest {
+        channels,
+        options,
+        start_sample: Some(from),
+        end_sample: Some(until),
+    };
+    let mut trace = None;
+    let mut sink = FnSink(|mut frame: DecodedFrame| {
+        if frame.start_sample == start && frame.end_sample == end {
+            trace = frame.fields.remove("clock_trace");
+        }
+        if trace.is_some() || frame.start_sample > start { SinkControl::Stop } else { SinkControl::Continue }
+    });
+    decoders.decode_stream(decoder, store, &request, &mut sink, DecodeControl::new())
+        .map_err(|err| err.to_string())?;
+    Ok(trace)
+}
+
+#[tauri::command]
+pub(crate) async fn inspect_clock_frame(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    decoder: String,
+    channels: BTreeMap<String, usize>,
+    options: BTreeMap<String, Value>,
+    range: (u64, u64, u64),
+) -> Result<Option<Value>, String> {
+    let session = state.get_session(&session_id)?;
+    let decoders = Arc::clone(&state.decoders);
+    tokio::task::spawn_blocking(move || {
+        let store = session.read().map_err(|_| "session lock poisoned".to_string())?;
+        inspect_clock_frame_core(&store, &decoders, &decoder, channels, options, range)
+    })
+    .await
+    .map_err(|e| format!("Clock inspection worker failed: {e}"))?
 }

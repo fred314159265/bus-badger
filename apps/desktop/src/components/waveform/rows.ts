@@ -22,6 +22,13 @@ export type DecoderRow = Extract<RenderRow, { kind: "decoder" }>;
 export const isChannelRow = (row: RenderRow): row is ChannelRow => row.kind === "channel";
 
 function decoderLabels(a: AnalyzerInstance) {
+  if (a.decoderId === "spi") {
+    const wires = [a.channels.mosi !== undefined && "MOSI", a.channels.miso !== undefined && "MISO"].filter(Boolean);
+    const rows = [a.name + " " + wires.join("/")];
+    if (a.channels.cs !== undefined) rows.push(a.name + " Transactions");
+    return rows;
+  }
+  if (a.decoderId === "i2c" && a.options.transactions) return [a.name, a.name + " Transactions"];
   if (a.decoderId === "uart" && a.channels.tx !== undefined) return [a.name + " RX", a.name + " TX"];
   return a.rowLabels.length > 0 ? a.rowLabels : [a.name];
 }
@@ -90,8 +97,9 @@ export function buildRows(
       const uart = a.decoderId === "uart";
       const labels = decoderLabels(a);
       const can = a.decoderId === "can" ? canLayout(a) : undefined;
-      const bitHeight = uart && a.options.detail === "bits" ? VALUE_HEIGHT : can?.bitHeight ?? 0;
       labels.forEach((lbl, rIdx) => {
+        const clocked = rIdx === 0 && (a.decoderId === "i2c" || a.decoderId === "spi");
+        const bitHeight = (uart || clocked) && a.options.detail === "bits" ? VALUE_HEIGHT : can?.bitHeight ?? 0;
         const height = decRowH + bitHeight + (can?.statusHeight ?? 0);
         out.push({
           kind: "decoder",

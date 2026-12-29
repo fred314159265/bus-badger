@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 mod can_trace;
 mod uart_trace;
+mod clock_trace;
 
 #[derive(Parser)]
 #[command(
@@ -237,6 +238,10 @@ enum Commands {
         /// each frame's fields, errors and CRC pair, and `detail=bits` also the wire bits.
         /// UART accepts `auto_baud=true`, optional -c tx=1, and `detail=bits` for sampling
         /// positions and timing estimates. Bit positions are absolute sample indices.
+        /// SPI and I2C accept detail=bits and optional min_setup_ns, min_hold_ns,
+        /// min_low_ns, max_low_ns and min_high_ns. For I2C, transactions=true groups
+        /// repeated STARTs. Use pec=true only for SMBus traffic carrying a PEC byte.
+        /// Set trace_start_sample=N to move the 512-word detail window.
         #[arg(long = "option")]
         options: Vec<String>,
 
@@ -956,6 +961,29 @@ async fn run(cli: Cli) -> Result<()> {
                         ));
                     }
                 }
+                if let Some(bus) = &res.bus_summary {
+                    if let Some(issues) = bus["issues"].as_object() {
+                        for (code, count) in issues {
+                            if code == "single_sample_clock" {
+                                let pulses = &bus["single_sample_clock_pulses"];
+                                let pulse = if pulses == 1 { "pulse" } else { "pulses" };
+                                let word = if count == 1 { "word" } else { "words" };
+                                println!("  {code}  {pulses} {pulse} across {count} {word} in decode window");
+                                if can_options.get("detail").and_then(Value::as_str) != Some("bits") {
+                                    println!("    First pulse per word shown. Use --option detail=bits for all pulse locations.");
+                                }
+                            } else {
+                                println!("  {code}  {count} in decode window");
+                            }
+                        }
+                    }
+                    if let Some(addresses) = bus["addresses"].as_object() {
+                        for (addr, stats) in addresses {
+                            println!("  {addr}  reads {}  writes {}  address NACKs {}  write NACKs {}",
+                                stats["read"], stats["write"], stats["nack"], stats["write_nack"]);
+                        }
+                    }
+                }
                 if res.frames.iter().any(can_trace::has_bits) {
                     println!("{}", can_trace::WIRE_LEGEND);
                 }
@@ -974,6 +1002,8 @@ async fn run(cli: Cli) -> Result<()> {
                     );
                     if res.decoder_id == "uart" {
                         print!("{}", uart_trace::describe(f));
+                    } else if matches!(res.decoder_id.as_str(), "i2c" | "spi") {
+                        print!("{}", clock_trace::describe(f));
                     } else {
                         print!("{}", can_trace::describe(f));
                     }
@@ -981,6 +1011,12 @@ async fn run(cli: Cli) -> Result<()> {
                 if res.decoder_id == "uart" {
                     if let Some(hint) = uart_trace::omitted_hint(&res.frames) {
                         println!("{hint}");
+                    }
+                }
+                if matches!(res.decoder_id.as_str(), "i2c" | "spi") {
+                    let from = can_options.get("trace_start_sample").and_then(Value::as_u64).unwrap_or(0);
+                    if let Some(f) = res.frames.iter().find(|f| f.start_sample >= from && f.fields.contains_key("clock_trace_omitted")) {
+                        println!("Bit detail omitted. Use --option trace_start_sample={} to trace from this word.", f.start_sample);
                     }
                 }
                 if let Some(hint) =
