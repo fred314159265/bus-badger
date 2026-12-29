@@ -367,7 +367,7 @@ mod tests {
                 &store,
                 &DecodeRequest::new()
                     .with_channel("rx", 0)
-                    .with_option("parity", json!("mark")),
+                    .with_option("parity", json!("invalid")),
             ),
             Err(DecoderError::InvalidOption(_, _))
         ));
@@ -420,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn uart_rejects_stop_bit_counts_other_than_one_or_two() {
+    fn uart_rejects_unsupported_stop_bit_counts() {
         let store = uart_capture_from_runs(&uart_frame_runs(0x55, 1), false);
         for bad in [0, 3, 100] {
             let result = default_registry().decode(
@@ -434,7 +434,7 @@ mod tests {
             match result {
                 Err(DecoderError::InvalidOption(option, message)) => {
                     assert_eq!(option, "stop_bits");
-                    assert_eq!(message, "must be 1 or 2");
+                    assert_eq!(message, "must be 0.5, 1, 1.5 or 2");
                 }
                 other => panic!("stop_bits={bad}: expected InvalidOption, got {other:?}"),
             }
@@ -1162,7 +1162,7 @@ mod tests {
         assert_eq!(via_registry, via_object);
 
         assert_eq!(frame_types(&via_registry), ["unknown_option", "unknown_option", "data"]);
-        let valid = "valid options: baud, data_bits, parity, stop_bits, bit_order, invert";
+        let valid = "valid options: baud, data_bits, parity, stop_bits, bit_order, invert, auto_baud, invert_tx, sample_point, detail";
         assert_eq!(
             via_registry[0].label,
             format!("Unknown option 'baudrate' ignored ({valid})")
@@ -1173,7 +1173,7 @@ mod tests {
             assert_eq!((warning.start_sample, warning.end_sample), (0, 1));
             assert_eq!(
                 warning.fields["valid_options"],
-                json!(["baud", "data_bits", "parity", "stop_bits", "bit_order", "invert"])
+                json!(["baud", "data_bits", "parity", "stop_bits", "bit_order", "invert", "auto_baud", "invert_tx", "sample_point", "detail"])
             );
         }
         assert_eq!(via_registry[0].fields["option"], json!("baudrate"));
