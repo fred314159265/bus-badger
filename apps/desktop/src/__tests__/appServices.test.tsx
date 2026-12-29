@@ -477,6 +477,17 @@ describe("the popped-out JS Studio", () => {
     expect(open.mock.calls[0][0]).toMatch(/\?standalone=js_studio$/);
   });
 
+  it("cancels a pending auto-run when the host unmounts", async () => {
+    await openSession();
+    const { send } = openPeer();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await send({ type: "update_source", analyzerId: "an-hla1", source: "// pending", rev: 1 });
+    const before = scriptRuns().length;
+    cleanup();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(scriptRuns()).toHaveLength(before);
+  });
+
   it("gets the state on request and edits, runs and selects scripts", async () => {
     await openSession();
     const { send, last, received } = openPeer();
