@@ -1,3 +1,4 @@
+import { drawClockTrace } from "./drawClockTrace";
 import { drawUartTrace } from "./drawUartTrace";
 import { isTauriRuntime, queryBinsSync } from "../../backend/api";
 import {
@@ -19,7 +20,7 @@ import { resolveSignalColorForTheme } from "../../utils/themeColors";
 import type { OverscanBinsCache } from "../../utils/waveformCache";
 import { timeGrid } from "./canvas";
 import { drawCanStatus, drawCanSummaryErrorTicks, drawCanTraceFrame } from "./drawCanTrace";
-import { fitCanSummary, formatFrameByRadix } from "./frameLabels";
+import { fitCanSummary, fitSpiLabel, formatFrameByRadix } from "./frameLabels";
 import { parseCanTrace } from "../../utils/canTrace";
 import type { WaveformPalette } from "./palette";
 import type { ChannelRow, DecoderRow, RenderRow } from "./rows";
@@ -551,14 +552,15 @@ function drawDecoderRow(
     maxDur
   );
 
+  const spi = analyzer.decoderId === "spi";
+  const clocked = analyzer.decoderId === "i2c" || spi;
   const isCan = analyzer.decoderId === "can";
   const statusHeight = row.can?.statusHeight ?? 0;
   const bitHeight = row.bitHeight ?? row.can?.bitHeight ?? 0;
   const bodyY = row.y + statusHeight;
   const bodyHeight = row.height - statusHeight;
   const pillH = bodyHeight - bitHeight - 5.5;
-  const pillTop = bodyY + bitHeight / 2 + 2.5;
-  const midY = pillTop + pillH / 2;
+  const pillTop = bodyY + (clocked ? 0 : bitHeight / 2) + 2.5;
   const chm = Math.min(5, pillH * 0.35);
 
   // Two-pass / coalesced draw: render standard span pills first while recording their
@@ -576,6 +578,30 @@ function drawDecoderRow(
       continue;
     }
 
+    // Use the unclipped word span so panning and fetching a trace on demand
+    // never change the layout. Bits occupy the reserved space only when legible.
+    const rawX1 = sampleToX(f.startSample);
+    const rawX2 = sampleToX(f.endSample);
+    const x1 = Math.max(-2, rawX1);
+    const x2 = Math.min(canvasWidth + 2, rawX2);
+    const pw = x2 - x1;
+    const i2cBits = f.fields.first_byte_ack === true ? 18 : 9;
+    const wordBits = f.fields.bits ?? f.fields.word_size ?? (spi ? 8 : i2cBits);
+    const overview = clocked && bitHeight > 0 && rowIndex === 0 && typeof wordBits === "number" &&
+      rawX2 - rawX1 < (spi ? 9 : 5) * Math.max(1, wordBits - 1);
+    const narrow = spi && pw < 36;
+    // Introduce bevels gradually so zooming in never reduces the label space.
+    const c = spi ? Math.min(chm, Math.max(0, pw - 36) / 3) : Math.min(chm, pw * (isCan ? 0.08 : 0.28));
+    const innerW = Math.max(0, pw - c * 2 - 2);
+    let spiLabels: string[] = [];
+    if (spi && innerW >= 6) {
+      ctx.font = pw < 16 ? "500 9px 'JetBrains Mono', monospace" : "500 10px 'JetBrains Mono', monospace";
+      spiLabels = fitSpiLabel(f, analyzer.radix, label => ctx.measureText(label).width <= innerW, overview && bitHeight > 0);
+    }
+    const center = overview ? bodyY + (bodyHeight - 1) / 2 : pillTop + pillH / 2;
+    const bar = narrow && !spiLabels.length;
+    const height = bar ? 9 : spiLabels.length === 2 ? 32 : pillH;
+    const top = center - height / 2;
     if (isPointEventFrame(f)) {
       pointEvents.push({
         frame: f,
@@ -585,13 +611,8 @@ function drawDecoderRow(
       continue;
     }
 
-    const rawX1 = sampleToX(f.startSample);
-    const rawX2 = sampleToX(f.endSample);
     spanPills.push({ x1: rawX1, x2: rawX2, width: Math.max(0, rawX2 - rawX1) });
 
-    const x1 = Math.max(-2, rawX1);
-    const x2 = Math.min(canvasWidth + 2, rawX2);
-    const pw = x2 - x1;
     if (pw < 1.5) {
       // Pixel-coalesce ultra-dense zoomed-out frames so 50k+ frames render at 60fps
       const pxCol = Math.floor(x1);
@@ -600,12 +621,12 @@ function drawDecoderRow(
         if (pxCol - lastDenseAlertPx < 2) continue;
         lastDenseAlertPx = pxCol;
         ctx.fillStyle = f.severity === "error" ? errCol : warnCol;
-        ctx.fillRect(x1, pillTop, 1.8, pillH);
+        ctx.fillRect(x1, top, 1.8, height);
       } else {
         if (pxCol - lastDenseNormalPx < 2) continue;
         lastDenseNormalPx = pxCol;
         ctx.fillStyle = row.groupColor ? resolveSignalColorForTheme(row.groupColor, theme) : accent;
-        ctx.fillRect(x1, pillTop, 1.5, pillH);
+        ctx.fillRect(x1, top, 1.5, height);
       }
       continue;
     }
@@ -636,7 +657,8 @@ function drawDecoderRow(
     }
     if (drewTrace) continue;
 
-    const isDataNack = f.frameType === "data" && f.fields.ack === false;
+    const showBits = clocked && !overview && bitHeight && f.fields.clock_trace;
+    const isDataNack = f.frameType === "data" && f.fields.ack === false && f.fields.rw !== "read";
     let fill = pillBg;
     let stroke = row.groupColor ? resolveSignalColorForTheme(row.groupColor, theme) : pillBorder;
     const textCol = textPrimary;
@@ -645,7 +667,8 @@ function drawDecoderRow(
       fill = hlaBg;
       stroke = accent;
     }
-    if (f.severity === "warning" || isDataNack) {
+    if (clocked && f.severity === "info") stroke = accent;
+    if (f.severity === "warning" || (isDataNack && f.severity !== "error")) {
       fill = theme === "dark" ? "rgba(229, 160, 13, 0.16)" : "rgba(180, 83, 9, 0.12)";
       stroke = warnCol;
     } else if (f.severity === "error") {
@@ -653,16 +676,19 @@ function drawDecoderRow(
       stroke = errCol;
     }
 
-    // Hexagonal beveled protocol pill (classic logic analyzer diamond-end packet)
-    const c = Math.min(chm, pw * (isCan ? 0.08 : 0.28));
     ctx.beginPath();
-    ctx.moveTo(x1 + c, pillTop);
-    ctx.lineTo(x2 - c, pillTop);
-    ctx.lineTo(x2, midY);
-    ctx.lineTo(x2 - c, pillTop + pillH);
-    ctx.lineTo(x1 + c, pillTop + pillH);
-    ctx.lineTo(x1, midY);
-    ctx.closePath();
+    if (narrow) {
+      ctx.roundRect(x1, top, pw, height, Math.min(3, pw / 2));
+      if (bar) fill = stroke;
+    } else {
+      ctx.moveTo(x1 + c, top);
+      ctx.lineTo(x2 - c, top);
+      ctx.lineTo(x2, center);
+      ctx.lineTo(x2 - c, top + height);
+      ctx.lineTo(x1 + c, top + height);
+      ctx.lineTo(x1, center);
+      ctx.closePath();
+    }
 
     ctx.fillStyle = fill;
     ctx.fill();
@@ -670,8 +696,15 @@ function drawDecoderRow(
     ctx.lineWidth = isSelected ? 1.8 : 1.1;
     ctx.stroke();
 
-    const innerW = Math.max(0, pw - c * 2 - 2);
-    if (innerW >= 9) {
+    if (spi) {
+      ctx.fillStyle = textCol;
+      ctx.textAlign = "center";
+      for (const [i, label] of spiLabels.entries()) {
+        const offset = spiLabels.length === 2 ? (i === 0 ? -7 : 7) : 0;
+        ctx.fillText(label, (x1 + x2) / 2, center + offset + 3.5);
+      }
+      ctx.textAlign = "left";
+    } else if (innerW >= 9) {
       const full = formatFrameByRadix(f, analyzer.radix);
       ctx.font = `${isHla ? "600" : "500"} 10px 'JetBrains Mono', monospace`;
       ctx.fillStyle = textCol;
@@ -690,7 +723,7 @@ function drawDecoderRow(
           .replace(/^'(.)'$/, "$1")
           .replace(/^W25Q Flash:\s*/i, "")
           .replace(/\s+ACK$/i, "✓")
-          .replace(/\s+NACK$/i, "!")
+          .replace(/\s+NACK$/i, (f.frameType === "data" && f.fields.rw === "read") || f.fields.special ? " N" : "!")
           .replace(/^0x([0-9A-F]{2})\s+/i, "$1 ");
         textToDraw = compact;
         if (ctx.measureText(textToDraw).width > innerW) {
@@ -704,14 +737,19 @@ function drawDecoderRow(
 
       ctx.save();
       ctx.beginPath();
-      ctx.rect(x1 + c + 1, pillTop, innerW, pillH);
+      ctx.rect(x1 + c + 1, top, innerW, pillH);
       ctx.clip();
       ctx.textAlign = "center";
-      if (textToDraw) ctx.fillText(textToDraw, (x1 + x2) / 2, midY + 3.5);
+      if (textToDraw) ctx.fillText(textToDraw, (x1 + x2) / 2, center + 3.5);
       ctx.restore();
       ctx.textAlign = "left";
     }
 
+    if (showBits) drawClockTrace(ctx, view, f, top + pillH);
+    if (clocked && (f.severity === "warning" || f.severity === "error") && (f.fields.issues || f.frameType === "transaction")) {
+      ctx.fillStyle = f.severity === "error" ? errCol : warnCol;
+      ctx.fillRect(x1 + c, top, pw - 2 * c, 2);
+    }
     if (canTrace) {
       drawCanSummaryErrorTicks(
         ctx,
@@ -728,21 +766,20 @@ function drawDecoderRow(
     }
   }
 
-  drawPointEvents(ctx, view, row, spanPills, pointEvents);
+  drawPointEvents(ctx, view, spanPills, pointEvents, pillTop, pillH);
 }
 
 function drawPointEvents(
   ctx: CanvasRenderingContext2D,
   view: WaveformView,
-  row: DecoderRow,
   spanPills: SpanPill[],
-  pointEvents: PointEvent[]
+  pointEvents: PointEvent[],
+  pillTop: number,
+  pillH: number
 ): void {
   const { theme, palette, canvasWidth, sampleToX, selectedFrameId } = view;
   const { textPrimary } = palette;
 
-  const pillTop = row.y + 2.5;
-  const pillH = row.height - 5.5;
   const midY = pillTop + pillH / 2;
 
   // Draw point-event markers (I2C START `S`, REPEATED START `Sr`, STOP `P`)

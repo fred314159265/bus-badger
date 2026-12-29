@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { inspectCanFrame, inspectUartFrame, isTauriRuntime } from "../backend/api";
+import { inspectClockFrame, inspectCanFrame, inspectUartFrame, isTauriRuntime } from "../backend/api";
 import type { CaptureTab } from "../types/studio";
 
 /** Keep at most one on-demand trace, outside the saved session and decoder results. */
@@ -10,14 +10,25 @@ export function useSelectedWireTrace(tab: CaptureTab | null, selectedId: string 
   const selection = useMemo(() => {
     if (!session || !selectedId || !isTauriRuntime()) return null;
     for (const analyzer of analyzers ?? []) {
-      if (analyzer.kind !== "native" || !["can", "uart"].includes(analyzer.decoderId) || !analyzer.enabled) continue;
+      if (analyzer.kind !== "native" || !["can", "uart", "i2c", "spi"].includes(analyzer.decoderId) || !analyzer.enabled) continue;
       const index = analyzer.frames.findIndex((frame) => frame.id === selectedId);
       const frame = analyzer.frames[index];
-      if (!frame || frame.fields.can_trace || frame.fields.uart_trace) continue;
+      if (!frame || frame.fields.can_trace || frame.fields.uart_trace || frame.fields.clock_trace) continue;
       const uart = analyzer.decoderId === "uart";
       if (uart && ["unknown_option", "break"].includes(frame.frameType)) continue;
       if (uart && analyzer.channels[frame.row === 1 ? "tx" : "rx"] === undefined) continue;
-      return { analyzer, index, frame, uart };
+      const clock = ["i2c","spi"].includes(analyzer.decoderId) ? analyzer.decoderId : undefined;
+      if (clock && !["address", "data", "transfer", "incomplete_byte", "incomplete_word", "partial_capture"].includes(frame.frameType)) continue;
+      let anchor = frame.startSample;
+      if (clock === "i2c") {
+        for (let i = index - 1; i >= 0; i--) {
+          if (analyzer.frames[i].frameType === "start") {
+            anchor = analyzer.frames[i].startSample;
+            break;
+          }
+        }
+      }
+      return { analyzer, index, frame, uart, clock, anchor };
     }
     return null;
   }, [session, analyzers, selectedId]);
@@ -25,11 +36,13 @@ export function useSelectedWireTrace(tab: CaptureTab | null, selectedId: string 
   // Changes to waveform presentation must not discard or re-request wire detail.
   const frame = selection?.frame;
   const uart = selection?.uart;
+  const clock = selection?.clock;
+  const anchor = selection?.anchor;
   const channels = selection?.analyzer.channels;
   const options = selection?.analyzer.options;
   const target = useMemo(
-    () => session && frame && channels && options ? { session, revision, frame, channels, options, uart } : null,
-    [session, revision, frame, channels, options, uart]
+    () => session && frame && channels && options ? { session, revision, frame, channels, options, uart, clock, anchor } : null,
+    [session, revision, frame, channels, options, uart, clock, anchor]
   );
 
   const [loaded, setLoaded] = useState<{
@@ -42,7 +55,9 @@ export function useSelectedWireTrace(tab: CaptureTab | null, selectedId: string 
     if (!target) return;
     const { channels, options, frame } = target;
     let active = true;
-    const request = target.uart
+    const request = target.clock
+      ? inspectClockFrame(target.session, target.clock, channels, options, [target.anchor ?? frame.startSample, frame.startSample, frame.endSample])
+      : target.uart
       ? inspectUartFrame(target.session, frame.row === 1 ? channels.tx : channels.rx, {
           ...options,
           baud: frame.fields.baud ?? options.baud ?? options.baud_rate ?? 115200,
@@ -65,8 +80,8 @@ export function useSelectedWireTrace(tab: CaptureTab | null, selectedId: string 
     const frames = analyzer.frames.slice();
     const fields: Record<string, unknown> = selection.uart
       ? { ...loaded.trace, ...frame.fields }
-      : { ...frame.fields, can_trace: loaded.trace };
-    delete fields[selection.uart ? "uart_trace_omitted" : "can_trace_omitted"];
+      : { ...frame.fields, [selection.clock ? "clock_trace" : "can_trace"]: loaded.trace };
+    delete fields[selection.clock ? "clock_trace_omitted" : selection.uart ? "uart_trace_omitted" : "can_trace_omitted"];
     frames[index] = { ...frame, fields };
     return analyzers.map((item) => item === analyzer ? { ...item, frames } : item);
   }, [analyzers, selection, target, loaded]);

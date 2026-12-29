@@ -206,7 +206,7 @@ export async function createDemoTab(params: {
       channels: { clk: 1, mosi: 2, miso: 3, cs: 4 },
       options: { cpol: 0, cpha: 0 },
       frames: [],
-      rowLabels: ["SPI0 MOSI", "SPI0 MISO"],
+      rowLabels: ["SPI0 MOSI/MISO", "SPI0 Transactions"],
     },
     {
       id: "an-w25q",

@@ -1476,3 +1476,64 @@ fn uart_inspection_preserves_stop_after_a_late_glitch() {
     assert_eq!(fields["value"], 0x55);
     assert_eq!(fields["uart_trace"]["bits"][9]["end_sample"], 300);
 }
+
+#[test]
+fn clocked_traces_stay_out_of_desktop_cache() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../crates/decoders/tests/fixtures/i2c/bh1750_hresolutionmode.sr");
+    let (store, _) = load_sr_with_session(&path).unwrap();
+    let decoders = bus_badger_decoders::default_registry();
+    let cache = Mutex::new(FrameCache::default());
+    let result = run_native_decoder_core(&store, &decoders, &cache, "i2c",
+        channel_map(&[("scl", 0), ("sda", 1)]),
+        BTreeMap::from([("detail".into(),Value::from("bits"))]), None, 500).unwrap();
+    assert_eq!(result.frames[1].fields["clock_trace"]["bits"][8]["sample"], 1047);
+    assert_eq!(cache.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn selected_clocked_word_replays_only_its_wire_bits() {
+    let decoders = bus_badger_decoders::default_registry();
+    for (decoder, path, channels, anchor, start, end, n) in [
+        ("i2c", "i2c/bh1750_hresolutionmode.sr", channel_map(&[("scl", 0), ("sda", 1)]),
+         1000, 1055, 1096, 9),
+        ("spi", "spi/spi-count-lsb.sr", channel_map(&[("clk", 0), ("mosi", 2), ("cs", 1)]),
+         9, 9, 40, 8),
+        // An incomplete word is replayed up to the original boundary.
+        ("spi", "spi/spi-count-lsb.sr", channel_map(&[("clk", 0), ("mosi", 2), ("cs", 1)]),
+         9, 9, 21, 3),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../crates/decoders/tests/fixtures").join(path);
+        let (store, _) = load_sr_with_session(&path).unwrap();
+        let inspect = |s| crate::decode::inspect_clock_frame_core(
+            &store, &decoders, decoder, channels.clone(), BTreeMap::new(), (anchor, s, end)
+        ).unwrap();
+        let trace = inspect(start).unwrap();
+        assert_eq!(trace["bits"].as_array().unwrap().len(), n);
+        assert_eq!(trace["bits"][0]["sample"], start);
+        assert!(trace["bits"][n-1]["sample"].as_u64().unwrap() < end);
+        assert!(inspect(start+1).is_none());
+    }
+}
+
+#[test]
+fn selected_spi_word_replays_short_pulses_on_both_outer_edges() {
+    let mut store = bus_badger_core::CaptureStore::with_default_channels(1_000_000, 3).unwrap();
+    let mut samples = vec![4, 0];
+    samples.extend([1, 0].repeat(8));
+    samples.push(4);
+    store.push_interleaved_bytes(&samples, 1);
+    let decoders = bus_badger_decoders::default_registry();
+    for phase in [0, 1] {
+        let start = 2 + phase;
+        let trace = crate::decode::inspect_clock_frame_core(&store, &decoders, "spi",
+            channel_map(&[("clk",0),("mosi",1),("cs",2)]),
+            BTreeMap::from([("cpha".into(), Value::from(phase))]), (start, start, start+15)
+        ).unwrap().unwrap();
+        let pulses = trace["pulses"].as_array().unwrap();
+        assert_eq!(pulses.len(), 15);
+        assert_eq!(pulses[0]["sample"], 2);
+        assert_eq!(pulses[14]["sample"], 16);
+    }
+}

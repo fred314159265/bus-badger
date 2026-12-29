@@ -33,6 +33,17 @@ export interface NativeDecoderSchema {
   swappablePair?: [string, string];
 }
 
+const clockOptions: DecoderOptionField[] = [
+  { id: "detail", label: "Detail", kind: "select", defaultValue: "summary",
+    choices: [{ label: "Summary", value: "summary" }, { label: "Wire bits", value: "bits" }] },
+  { id: "trace_start_sample", label: "Bits from sample", kind: "number", defaultValue: 0, min: 0, step: 1 },
+  { id: "min_setup_ns", label: "Min setup (ns)", kind: "number", defaultValue: 0, min: 0, step: 1 },
+  { id: "min_hold_ns", label: "Min hold (ns)", kind: "number", defaultValue: 0, min: 0, step: 1 },
+  { id: "min_high_ns", label: "Min high (ns)", kind: "number", defaultValue: 0, min: 0, step: 1 },
+  { id: "min_low_ns", label: "Min low (ns)", kind: "number", defaultValue: 0, min: 0, step: 1 },
+  { id: "max_low_ns", label: "Max clock low (ns)", kind: "number", defaultValue: 0, min: 0, step: 1 },
+];
+
 export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema> = {
   i2c: {
     id: "i2c",
@@ -42,6 +53,9 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
       { id: "sda", label: "SDA (Data)", required: true, nameHint: /(?:^|[\s_\-.])sda(?:$|[\s_\-.0-9])|i2c.*dat/i },
     ],
     options: [
+      ...clockOptions,
+      { id: "transactions", label: "Transaction row", kind: "boolean", defaultValue: false },
+      { id: "pec", label: "SMBus PEC", kind: "boolean", defaultValue: false },
       {
         id: "glitch_filter_ns",
         label: "Glitch Filter (ns)",
@@ -163,6 +177,7 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
       { id: "cs", label: "CS (Chip Select)", required: false, nameHint: /(?:^|[\s_\-.])(cs|ss|nsel)(?:$|[\s_\-.0-9])|cs_?n/i },
     ],
     options: [
+      ...clockOptions,
       {
         id: "cpol",
         label: "CPOL",
@@ -185,15 +200,9 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
       },
       {
         id: "word_size",
-        label: "Word Size",
-        kind: "select",
+        label: "Word Size (bits)",
+        kind: "number", min: 4, max: 32, step: 1,
         defaultValue: 8,
-        choices: [
-          { label: "8-bit", value: 8 },
-          { label: "16-bit", value: 16 },
-          { label: "24-bit", value: 24 },
-          { label: "32-bit", value: 32 },
-        ],
       },
       {
         id: "bit_order",
@@ -453,7 +462,7 @@ export const NATIVE_DECODER_SCHEMAS: Record<NativeDecoderId, NativeDecoderSchema
 };
 
 export function getNativeRowLabels(decoderId: string, baseName: string): string[] {
-  if (decoderId === "spi") return [`${baseName} MOSI`, `${baseName} MISO`];
+  if (decoderId === "spi") return [`${baseName} MOSI/MISO`, `${baseName} Transactions`];
   if (decoderId === "i2s") return [`${baseName} Left`, `${baseName} Right`];
   if (decoderId === "swd") return [`${baseName} Phases`, `${baseName} Transactions`];
   return [baseName];

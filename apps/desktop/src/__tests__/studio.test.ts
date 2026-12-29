@@ -311,18 +311,29 @@ describe("browser fallback waveform, glitch detection, and decoders", () => {
       { clk: 1, mosi: 2, miso: 3, cs: 4 },
       { cpol: 0, cpha: 0 }
     );
+    const tx = spi.frames.find(f => f.frameType === "transaction")!;
     const w25q = runSyntheticScriptDecoder({
       sessionId: sid,
       analyzerId: "an-w25q",
       source: W25Q_FLASH_HLA_SOURCE,
       channels: {},
       options: {},
-      upstreamFrames: spi.frames,
+      // A payload can start with 0x9F after clipping or splitting an assertion.
+      upstreamFrames: [...spi.frames, ...[{continuation: true}, {alignment_unknown: true}]
+        .map(flag => ({ ...tx, fields: { ...tx.fields, ...flag } }))],
     });
     expect(w25q.ok).toBe(true);
     expect(w25q.diagnostic).toBeNull();
     expect(w25q.frames).toHaveLength(1);
     expect(w25q.frames[0].label).toContain("0xEF4018");
+    const other = runSyntheticScriptDecoder({
+      sessionId: sid, analyzerId: "other-flash", source: W25Q_FLASH_HLA_SOURCE,
+      channels: {}, options: {},
+      upstreamFrames: [{ ...tx, fields: { ...tx.fields, miso_words: [0, 0xc2, 0x20, 0x15] } }],
+    });
+    expect(other.frames[0].fields.manufacturer).toBe("0xC2");
+    expect(other.frames[0].label).toContain("0xC22015");
+    expect(other.frames[0].label).not.toContain("W25Q");
 
     const i2c = runSyntheticNativeDecoder(sid, "an-i2c", "i2c", { scl: 5, sda: 6 }, {});
     const tmp102 = runSyntheticScriptDecoder({
@@ -335,6 +346,25 @@ describe("browser fallback waveform, glitch detection, and decoders", () => {
     });
     expect(tmp102.ok).toBe(true);
     expect(tmp102.frames.map((f) => f.label)).toEqual(["TMP102: 25.5 °C", "TMP102: 25.6 °C"]);
+    const transaction = i2c.frames.slice(0, i2c.frames.findIndex(f => f.frameType === "stop") + 1);
+    const [hi, lo] = transaction.filter(f => f.frameType === "data");
+    const decodeTemp = (frames: DecodedFrame[]) => {
+      const result = runSyntheticScriptDecoder({sessionId: sid, analyzerId: "tmp-guard",
+        source: TMP102_HLA_SOURCE, channels: {}, options: {}, upstreamFrames: frames});
+      expect(result.ok).toBe(true);
+      return result.frames;
+    };
+    expect(decodeTemp(transaction.map(f => ({ ...f, fields: {...f.fields, ten_bit: true} })))).toHaveLength(0);
+    for (const frameType of ["stop", "incomplete_byte", "repeated_start"]) {
+      expect(decodeTemp(transaction.flatMap(f => f === hi ? [hi, {...hi, frameType}] : [f]))).toHaveLength(0);
+    }
+    for (const valid of [false, true]) {
+      const pec = {...lo, fields: {...lo.fields, pec_ok: valid}};
+      expect(decodeTemp(transaction.flatMap(f => f === lo ? [{...lo, fields:{...lo.fields, ack:true}}, pec] : [f])))
+        .toHaveLength(valid ? 1 : 0);
+      expect(decodeTemp(transaction.map(f => f === lo ? pec : f))).toHaveLength(0);
+    }
+
     expect(tmp102.logs.some((l) => l.includes("WARN: NACK"))).toBe(true);
 
     const glitchScript = runSyntheticScriptDecoder({
@@ -2041,7 +2071,7 @@ describe("I2S, SWD, CAN FD, and I2C filter decoder schemas and radix formatting"
       fd_variant: "iso",
       recovery: "strict",
     });
-    expect(getDefaultDecoderOptions("i2c")).toEqual({ glitch_filter_ns: 0 });
+    expect(getDefaultDecoderOptions("i2c")).toMatchObject({ glitch_filter_ns: 0, detail: "summary", pec: false, transactions: false });
     expect(getNativeRowLabels("i2s", "I2S")).toEqual(["I2S Left", "I2S Right"]);
     expect(getNativeRowLabels("swd", "SWD")).toEqual(["SWD Phases", "SWD Transactions"]);
 
@@ -2122,3 +2152,21 @@ describe("I2S, SWD, CAN FD, and I2C filter decoder schemas and radix formatting"
 
 
 
+
+it("marks only the SPI window already active at the start of a preview capture", async () => {
+  const sid = "vitest-spi-clipped";
+  await loadSrBytes(sid, buildSrArchiveBytes({
+    sampleRate: 2_000_000, sampleCount: 40,
+    channelNames: ["CLK", "MOSI", "CS"],
+    planes: [new Uint32Array([0xaaaaaaaa, 0xaa]), new Uint32Array([0xffffffff, 0xff]),
+      new Uint32Array([0x000f0000, 0xf0])],
+  }));
+  const { frames } = runSyntheticNativeDecoder(sid, "spi", "spi", {clk:0,mosi:1,cs:2}, {});
+  for (const type of ["transaction", "transfer"]) {
+    const matches = frames.filter(f => f.frameType === type);
+    expect(matches).toHaveLength(2);
+    expect(matches[0]).toMatchObject({severity:"info",fields:{alignment_unknown:true}});
+    expect(matches[1]).toMatchObject({severity:"normal"});
+    expect(matches[1].fields.alignment_unknown).toBeUndefined();
+  }
+});

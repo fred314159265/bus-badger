@@ -37,9 +37,10 @@ import {
 import { prepareCanvas } from "./waveform/canvas";
 import { drawRuler, RULER_HEIGHT, type DrawnMarker } from "./waveform/drawRuler";
 import { FrameNavigation } from "./waveform/FrameNavigation";
+import { clockIssues, clockIssueSeverity, clockPulses } from "../utils/clockTrace";
 import { drawWaveform, type DrawnGlitchBadge } from "./waveform/drawWaveform";
 import { readPalette } from "./waveform/palette";
-import { buildRows, isChannelRow } from "./waveform/rows";
+import { buildRows, isChannelRow, type DecoderRow } from "./waveform/rows";
 import { useWaveformData } from "./waveform/useWaveformData";
 
 interface WaveformViewportProps {
@@ -151,6 +152,12 @@ export function WaveformViewport({
     | { kind: "marker"; id: string }
   >(null);
   const drawnGlitchBadgesRef = useRef<DrawnGlitchBadge[]>([]);
+  const [hoveredIssue, setHoveredIssue] = useState<{
+    frame: DecodedFrame;
+    x: number;
+    row: DecoderRow;
+    above: boolean;
+  } | null>(null);
   const drawnMarkersRef = useRef<DrawnMarker[]>([]);
   const gutterResizeRef = useRef<{ startX: number; startW: number } | null>(null);
 
@@ -400,6 +407,10 @@ export function WaveformViewport({
     showSampleDots,
   ]);
 
+  useEffect(() => {
+    setHoveredIssue(null);
+  }, [rows, sampleToX, tab.id]);
+
   // Gutter resize mouse handlers
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -510,7 +521,36 @@ export function WaveformViewport({
     [tab.cursorsEnabled, tab.cursorA.sample, tab.cursorB.sample, sampleToX]
   );
 
+  const frameAt = (row: DecoderRow, localX: number) => {
+    const sa = xToSample(localX);
+    const maxDur = analyzerMaxDurations.get(row.analyzer.id) ?? 0;
+    const hitTolSa = (12 / Math.max(1, canvasWidth)) * Math.max(1, tab.viewport.endSample - tab.viewport.startSample);
+    const { startIdx, endIdx } = visibleFrameIndexRange(
+      row.analyzer.frames,
+      sa - hitTolSa,
+      sa + hitTolSa,
+      maxDur
+    );
+    let pointHit: DecodedFrame | null = null;
+    let spanHit: DecodedFrame | null = null;
+    for (let fi = startIdx; fi < endIdx; fi++) {
+      const f = row.analyzer.frames[fi];
+      if (f.row !== row.rowIndex) continue;
+      if (isPointEventFrame(f)) {
+        const cx = sampleToX((f.startSample + f.endSample) * 0.5);
+        if (Math.abs(localX - cx) <= 11) {
+          pointHit = f;
+          break;
+        }
+      } else if (sa >= f.startSample && sa <= f.endSample) {
+        spanHit = f;
+      }
+    }
+    return pointHit ?? spanHit;
+  };
+
   const handleCanvasMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    setHoveredIssue(null);
     const rect = canvasHostRef.current?.getBoundingClientRect();
     if (!rect) return;
     const localX = e.clientX - rect.left;
@@ -593,31 +633,7 @@ export function WaveformViewport({
     }
 
     if (row && row.kind === "decoder") {
-      const sa = xToSample(localX);
-      const maxDur = analyzerMaxDurations.get(row.analyzer.id) ?? 0;
-      const hitTolSa = (12 / Math.max(1, canvasWidth)) * Math.max(1, tab.viewport.endSample - tab.viewport.startSample);
-      const { startIdx, endIdx } = visibleFrameIndexRange(
-        row.analyzer.frames,
-        sa - hitTolSa,
-        sa + hitTolSa,
-        maxDur
-      );
-      let pointHit: DecodedFrame | null = null;
-      let spanHit: DecodedFrame | null = null;
-      for (let fi = startIdx; fi < endIdx; fi++) {
-        const f = row.analyzer.frames[fi];
-        if (f.row !== row.rowIndex) continue;
-        if (isPointEventFrame(f)) {
-          const cx = sampleToX((f.startSample + f.endSample) * 0.5);
-          if (Math.abs(localX - cx) <= 11) {
-            pointHit = f;
-            break;
-          }
-        } else if (sa >= f.startSample && sa <= f.endSample) {
-          spanHit = f;
-        }
-      }
-      const hit = pointHit ?? spanHit;
+      const hit = frameAt(row, localX);
       if (hit) {
         onSelectFrame(hit);
         return;
@@ -727,6 +743,17 @@ export function WaveformViewport({
     }
 
     const row = rows.find((r) => localY >= r.y && localY < r.y + r.height);
+    if (row?.kind === "decoder" && ["i2c", "spi"].includes(row.analyzer.decoderId)) {
+      const frame = frameAt(row, localX);
+      if (frame && frame !== hoveredIssue?.frame && clockIssues(frame).length) {
+        const scrollTop = canvasHostRef.current?.parentElement?.scrollTop ?? 0;
+        setHoveredIssue({ frame, row, x: localX, above: row.y - scrollTop >= 100 });
+      } else if (hoveredIssue && frame !== hoveredIssue.frame) {
+        setHoveredIssue(null);
+      }
+    } else if (hoveredIssue) {
+      setHoveredIssue(null);
+    }
     if (!row || row.kind !== "channel") {
       hoverReqSeqRef.current++;
       if (hoveredChannel !== null) setHoveredChannel(null);
@@ -1271,7 +1298,7 @@ export function WaveformViewport({
       </div>
 
       {/* Scrollable Synchronized Left Gutter + Waveform Canvas */}
-      <div className="tracks-scroll-area">
+      <div className="tracks-scroll-area" onScroll={() => setHoveredIssue(null)}>
         {/* Pinned Left Channel Gutter */}
         <div className="channel-gutter" style={{ width: gutterWidth, height: totalHeight }}>
           {rows.map((row) => {
@@ -1486,6 +1513,7 @@ export function WaveformViewport({
             if (canvasHostRef.current) canvasHostRef.current.style.cursor = "";
             hoverReqSeqRef.current++;
             setHoveredChannel(null);
+            setHoveredIssue(null);
             setHoverHud(null);
           }}
         >
@@ -1534,6 +1562,29 @@ export function WaveformViewport({
               </button>
             );
           })}
+
+          {hoveredIssue && (
+            <div
+              role="tooltip"
+              className="hover-pulse-hud clock-issue-tooltip"
+              style={{
+                left: Math.max(4, Math.min(canvasWidth - 284, hoveredIssue.x - 140)),
+                ...(hoveredIssue.above
+                  ? { bottom: totalHeight - hoveredIssue.row.y + 4 }
+                  : { top: hoveredIssue.row.y + hoveredIssue.row.height + 4 }),
+              }}
+            >
+              {clockIssues(hoveredIssue.frame).map((issue, i) => {
+                const severity = clockIssueSeverity(issue);
+                const color = severity === "error" ? palette.errCol : severity === "warning" ? palette.warnCol : palette.accent;
+                const pulses = issue.code === "single_sample_clock" ? clockPulses(hoveredIssue.frame) : [];
+                const locations = pulses.length > 1
+                  ? "Samples " + pulses.slice(0, 4).map(p => p.sample).join(", ") + (pulses.length > 4 ? "…" : "")
+                  : "Sample " + issue.sample;
+                return <div key={i}><strong style={{ color }}>{locations}</strong> · {issue.message}</div>;
+              })}
+            </div>
+          )}
 
           {/* Instant Hover Pulse Measurement HUD (HIGH or LOW pulses) */}
           {hoverHud && (

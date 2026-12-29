@@ -21,32 +21,44 @@ export function decode(ctx) {
   let txStart = 0;
   let bytes = [];
 
+  // A third byte may carry PEC. Wait for the read to end before publishing.
+  function finishRead() {
+    if (!reading || bytes.length !== 2) return;
+    reading = false;
+    const raw = ((bytes[0].fields.value << 8) | bytes[1].fields.value) >> 4;
+    const tempC = raw * 0.0625;
+    ctx.log(\`@\${txStart}  TMP102: \${tempC.toFixed(1)} °C (raw 0x\${raw.toString(16).toUpperCase()})\`);
+    ctx.emit({
+      start: txStart,
+      end: bytes[1].end_sample,
+      type: "temperature",
+      label: \`TMP102: \${tempC.toFixed(1)} °C\`,
+      severity: "info",
+      fields: { celsius: tempC, raw_hex: "0x" + raw.toString(16).toUpperCase() }
+    });
+  }
+
   for (const f of ctx.frames) {
+    if (["start", "repeated_start", "stop", "address"].includes(f.frame_type)) {
+      finishRead();
+      reading = false;
+    }
     if (f.frame_type === "address") {
-      reading = f.fields.address === 0x48 && f.fields.rw === "read" && f.fields.ack === true;
+      reading = !f.fields.ten_bit && f.fields.address === 0x48 &&
+        f.fields.rw === "read" && f.fields.ack === true;
       txStart = f.start_sample;
       bytes = [];
-      if (f.fields.ack === false) {
+      if (f.fields.ack === false && !f.fields.special) {
         ctx.log(\`@\${f.start_sample}  WARN: NACK on addr 0x\${f.fields.address.toString(16).toUpperCase()}\`);
       }
-    } else if (f.frame_type === "data" && reading) {
-      bytes.push(f);
-      if (bytes.length === 2) {
-        const raw = ((bytes[0].fields.value << 8) | bytes[1].fields.value) >> 4;
-        const tempC = raw * 0.0625;
-        ctx.log(\`@\${txStart}  TMP102: \${tempC.toFixed(1)} °C (raw 0x\${raw.toString(16).toUpperCase()})\`);
-        ctx.emit({
-          start: txStart,
-          end: bytes[1].end_sample,
-          type: "temperature",
-          label: \`TMP102: \${tempC.toFixed(1)} °C\`,
-          severity: "info",
-          fields: { celsius: tempC, raw_hex: "0x" + raw.toString(16).toUpperCase() }
-        });
-        reading = false;
-      }
+    } else if (f.frame_type === "incomplete_byte" || f.fields.pec_ok === false) {
+      reading = false;
+    } else if (reading && f.frame_type === "data" && f.fields.pec_ok !== true) {
+      if (bytes.length === 0 && f.fields.ack === false) reading = false;
+      else if (bytes.length < 2) bytes.push(f);
     }
   }
+  finishRead();
 }`;
 
 export const W25Q_FLASH_HLA_SOURCE = `export const meta = {
@@ -58,19 +70,20 @@ export const W25Q_FLASH_HLA_SOURCE = `export const meta = {
 
 export function decode(ctx) {
   for (const f of ctx.frames) {
-    if (f.frame_type !== "transaction") continue;
+    if (f.frame_type !== "transaction" || f.fields.continuation || f.fields.alignment_unknown) continue;
     const mosi = f.fields.mosi_words || [];
     const miso = f.fields.miso_words || [];
     if (mosi[0] === 0x9f && miso.length >= 4) {
+      const winbond = miso[1] === 0xef;
       const jedec = miso.slice(1, 4).map(b => b.toString(16).toUpperCase().padStart(2, "0")).join(" ");
-      ctx.log(\`@\${f.start_sample}  W25Q JEDEC ID: 0x\${jedec.replace(/ /g, "")}\`);
+      ctx.log(\`@\${f.start_sample}  JEDEC ID: 0x\${jedec.replace(/ /g, "")}\`);
       ctx.emit({
         start: f.start_sample,
         end: f.end_sample,
         type: "jedec_id",
-        label: \`W25Q Flash: JEDEC 0x\${jedec.replace(/ /g, "")}\`,
+        label: \`\${winbond ? "W25Q Flash" : "SPI Flash"}: JEDEC 0x\${jedec.replace(/ /g, "")}\`,
         severity: "info",
-        fields: { cmd: "0x9F", manufacturer: "Winbond (0xEF)", jedec }
+        fields: { cmd: "0x9F", manufacturer: winbond ? "Winbond (0xEF)" : "0x" + jedec.slice(0, 2), jedec }
       });
     }
   }

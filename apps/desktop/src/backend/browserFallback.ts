@@ -591,6 +591,11 @@ export function runSyntheticNativeDecoder(
   if (!cap) return { frames: [], elapsedMs: 0 };
   const frames: DecodedFrame[] = [];
 
+  if (["spi", "i2c"].includes(decoderId) && (options.pec ||
+      Object.entries(options).some(([key,value]) => key.endsWith("_ns") && Number(value) !== 0))) {
+    throw new Error("Timing checks, glitch filtering and PEC require the desktop app.");
+  }
+
   if (decoderId === "uart") {
     // The synthetic preview has no native timing estimator. Do not quietly
     // decode at a stale manual rate when a session requests auto detection.
@@ -736,94 +741,79 @@ export function runSyntheticNativeDecoder(
     const clkEdges = cap.edges[clk] ?? [];
     let idx = 0;
 
+    const width = Number(options.word_size ?? 8);
+    if (!Number.isInteger(width) || width < 4 || width > 32) throw new Error("SPI word size must be 4–32");
+    const lsb = options.bit_order === "lsb";
+    const hasCs = csCh !== undefined && cap.planes[csCh] !== undefined;
+    const active = csActiveLow ? 0 : 1;
     const windows: { start: number; end: number }[] = [];
-    if (csCh !== undefined && cap.planes[csCh]) {
-      const csEdges = cap.edges[csCh] ?? [];
-      const activeLevel = csActiveLow ? 0 : 1;
-      for (let i = 0; i < csEdges.length; i++) {
-        if (csEdges[i].level !== activeLevel) continue;
-        windows.push({
-          start: csEdges[i].sample,
-          end: csEdges[i + 1]?.sample ?? cap.sampleCount,
-        });
+    let start = !hasCs || getBit(cap.planes[csCh], 0) === active ? 0 : undefined;
+    for (const edge of hasCs ? cap.edges[csCh] : []) {
+      if (edge.level === active) start = edge.sample;
+      else if (start !== undefined) {
+        windows.push({ start, end: edge.sample });
+        start = undefined;
       }
-    } else {
-      windows.push({ start: 0, end: cap.sampleCount });
     }
-
-    for (const win of windows) {
-      const sampleEdges = clkEdges.filter(
-        (e) =>
-          e.sample >= win.start &&
-          e.sample <= win.end &&
-          (sampleOnRising ? e.level === 1 : e.level === 0)
-      );
-      const mosiWords: number[] = [];
-      const misoWords: number[] = [];
-
-      for (let b = 0; b + 7 < sampleEdges.length; b += 8) {
-        let mo = 0;
-        let mi = 0;
-        for (let k = 0; k < 8; k++) {
-          const s = sampleEdges[b + k].sample;
-          if (mosiCh !== undefined && cap.planes[mosiCh]) {
-            mo = (mo << 1) | getBit(cap.planes[mosiCh], s);
-          }
-          if (misoCh !== undefined && cap.planes[misoCh]) {
-            mi = (mi << 1) | getBit(cap.planes[misoCh], s);
-          }
-        }
-        const wStart = Math.max(0, sampleEdges[b].sample - 3);
-        const wEnd = Math.min(cap.sampleCount, sampleEdges[b + 7].sample + 4);
+    if (start !== undefined) windows.push({ start, end: cap.sampleCount });
+    let cursor = 0;
+    let budget = 512;
+    for (const [transaction, win] of windows.entries()) {
+      const clipped = hasCs && win.start === 0;
+      const alignment = clipped ? { alignment_unknown: true, issues: [{
+        kind: "capture", code: "alignment_unknown", sample: 0,
+        message: "Range starts with CS active. Word alignment unknown",
+      }] } : {};
+      const mosi_words: number[] = [], miso_words: number[] = [];
+      let mosi = 0, miso = 0;
+      let bits = [];
+      while (cursor < clkEdges.length && clkEdges[cursor].sample < win.end) {
+        const e = clkEdges[cursor++];
+        if (e.sample < win.start || e.level !== Number(sampleOnRising)) continue;
+        const shift: number = lsb ? bits.length : width - 1 - bits.length;
+        const mo = mosiCh === undefined ? undefined : getBit(cap.planes[mosiCh], e.sample);
+        const mi = misoCh === undefined ? undefined : getBit(cap.planes[misoCh], e.sample);
+        mosi = (mosi | ((mo ?? 0) << shift)) >>> 0;
+        miso = (miso | ((mi ?? 0) << shift)) >>> 0;
+        bits.push({ sample: e.sample, name: "D" + shift, mosi: mo, miso: mi });
+        if (bits.length < width) continue;
+        const fields: Record<string, unknown> = { transaction, word_size: width, ...alignment };
+        const labels = [];
         if (mosiCh !== undefined) {
-          mosiWords.push(mo);
-          frames.push({
-            id: `${analyzerId}-mo-${idx++}`,
-            analyzerId,
-            protocol: "SPI",
-            layer: "ll",
-            startSample: wStart,
-            endSample: wEnd,
-            frameType: "mosi_word",
-            label: mo.toString(16).toUpperCase().padStart(2, "0"),
-            row: 0,
-            severity: "normal",
-            fields: { value: mo, dir: "MOSI" },
-          });
+          mosi_words.push(mosi);
+          fields.mosi = mosi;
+          labels.push("MOSI:0x" + mosi.toString(16).toUpperCase().padStart(Math.ceil(width / 4), "0"));
         }
         if (misoCh !== undefined) {
-          misoWords.push(mi);
-          frames.push({
-            id: `${analyzerId}-mi-${idx++}`,
-            analyzerId,
-            protocol: "SPI",
-            layer: "ll",
-            startSample: wStart,
-            endSample: wEnd,
-            frameType: "miso_word",
-            label: mi.toString(16).toUpperCase().padStart(2, "0"),
-            row: 1,
-            severity: "normal",
-            fields: { value: mi, dir: "MISO" },
-          });
+          miso_words.push(miso);
+          fields.miso = miso;
+          labels.push("MISO:0x" + miso.toString(16).toUpperCase().padStart(Math.ceil(width / 4), "0"));
         }
+        if (options.detail === "bits") {
+          if (bits[0].sample >= Number(options.trace_start_sample ?? 0) && budget-- > 0) fields.clock_trace = { bits };
+          else fields.clock_trace_omitted = true;
+        }
+        frames.push({id: analyzerId + "-" + idx++, analyzerId, protocol: "SPI", layer:"ll",
+          startSample: bits[0].sample, endSample:e.sample + 1, frameType:"transfer",
+          label:labels.join(" "), row:0, severity:clipped ? "info" : "normal", fields});
+        bits = [];
+        mosi = miso = 0;
       }
-      if (mosiWords.length > 0 || misoWords.length > 0) {
-        frames.push({
-          id: `${analyzerId}-tx-${idx++}`,
-          analyzerId,
-          protocol: "SPI",
-          layer: "ll",
-          startSample: win.start,
-          endSample: win.end,
-          frameType: "transaction",
-          label: `MOSI ${mosiWords.map((v) => v.toString(16).toUpperCase().padStart(2, "0")).join(" ")}`,
-          row: 2,
-          severity: "normal",
-          fields: { mosi_words: mosiWords, miso_words: misoWords },
-        });
+      if (hasCs && bits.length && win.end < cap.sampleCount) {
+        frames.push({id: analyzerId + "-" + idx++, analyzerId, protocol:"SPI", layer:"ll",
+          startSample:bits[0].sample, endSample:win.end, frameType:"incomplete_word",
+          label:"Incomplete word: " + bits.length + " bits of " + width, row:0,
+          severity:clipped ? "info" : "warning", fields:{bits:bits.length,transaction,...alignment}});
+      }
+      const count = Math.max(mosi_words.length, miso_words.length);
+      if (hasCs && count) {
+        frames.push({id: analyzerId + "-" + idx++, analyzerId, protocol:"SPI", layer:"ll",
+          startSample:win.start, endSample:win.end, frameType:"transaction",
+          label:"CS#" + transaction + " (" + count + " words)", row:1, severity:clipped ? "info" : "normal",
+          fields:{transaction, mosi_words, miso_words, ...alignment}});
       }
     }
+    frames.sort((a,b) => a.startSample - b.startSample || a.row - b.row);
   } else if (decoderId === "i2c") {
     const scl = channels.scl ?? 5;
     const sda = channels.sda ?? 6;
@@ -837,16 +827,17 @@ export function runSyntheticNativeDecoder(
       sample: number;
       kind: "start" | "stop" | "bit";
       val?: number;
+      fall?: number;
     }
     const events: Ev[] = [];
     for (const e of sdaEdges) {
-      if (getBit(sclPlane, e.sample) === 1) {
+      if (getBit(sclPlane, e.sample) === 1 && getBit(sclPlane, e.sample - 1) === 1) {
         events.push({ sample: e.sample, kind: e.level === 0 ? "start" : "stop" });
       }
     }
-    for (const e of sclEdges) {
+    for (const [index, e] of sclEdges.entries()) {
       if (e.level === 1) {
-        events.push({ sample: e.sample, kind: "bit", val: getBit(sdaPlane, e.sample) });
+        events.push({ sample: e.sample, kind: "bit", val: getBit(sdaPlane, e.sample), fall: sclEdges[index+1]?.sample });
       }
     }
     events.sort((a, b) => a.sample - b.sample);
@@ -856,9 +847,17 @@ export function runSyntheticNativeDecoder(
     let bits: { sample: number; val: number }[] = [];
     let idx = 0;
 
-    for (const ev of events) {
+    let rw = "write";
+    let transaction = -1;
+    let txStart = 0;
+    let budget = 512;
+    for (const [eventIndex, ev] of events.entries()) {
       if (ev.kind === "start") {
         const isRepeated = inTx;
+        if (!inTx) {
+          transaction++;
+          txStart = frames.length;
+        }
         inTx = true;
         expectAddr = true;
         bits = [];
@@ -873,7 +872,7 @@ export function runSyntheticNativeDecoder(
           label: isRepeated ? "Sr" : "S",
           row: 0,
           severity: "normal",
-          fields: {},
+          fields: { transaction },
         });
       } else if (ev.kind === "stop" && inTx) {
         inTx = false;
@@ -889,19 +888,38 @@ export function runSyntheticNativeDecoder(
           label: "P",
           row: 0,
           severity: "normal",
-          fields: {},
+          fields: { transaction },
         });
+        if (options.transactions === true) {
+          const part = frames.slice(txStart);
+          const summary = part.filter(f => ["address","data"].includes(f.frameType))
+            .slice(0, 16).map(f => f.label.replace(/ ACK$/, "")).join(" ");
+          frames.push({id: analyzerId + "-" + idx++, analyzerId, protocol:"I2C", layer:"ll",
+            startSample:part[0].startSample, endSample:ev.sample + 1, frameType:"transaction",
+            label:summary || "No address", row:1, severity:part.some(f=>f.severity==="warning") ? "warning" : "normal",
+            fields:{transaction}});
+        }
       } else if (ev.kind === "bit" && inTx) {
+        const next = events[eventIndex + 1];
+        if (next && next.kind !== "bit" && getBit(sclPlane, next.sample) === 1 &&
+            (ev.fall ?? Infinity) > next.sample) continue;
         bits.push({ sample: ev.sample, val: ev.val ?? 0 });
         if (bits.length === 9) {
           let byte = 0;
           for (let k = 0; k < 8; k++) byte = (byte << 1) | bits[k].val;
           const ack = bits[8].val === 0;
-          const fStart = bits[0].sample - 4;
-          const fEnd = bits[8].sample + 6;
+          const fStart = bits[0].sample;
+          const fEnd = bits[8].sample + 1;
+          const detail: Record<string, unknown> = { transaction };
+          if (options.detail === "bits") {
+            if (fStart >= Number(options.trace_start_sample ?? 0) && budget-- > 0) detail.clock_trace = { bits: bits.map(({sample,val}, k) => ({
+              sample, sda:val, name:k === 8 ? (ack ? "ACK" : "NACK") : k === 7 && expectAddr ? "R/W" : "D" + (7-k)
+            })) };
+            else detail.clock_trace_omitted = true;
+          }
           if (expectAddr) {
             const addr = byte >> 1;
-            const rw = (byte & 1) === 1 ? "read" : "write";
+            rw = (byte & 1) === 1 ? "read" : "write";
             const hex = `0x${addr.toString(16).toUpperCase().padStart(2, "0")}`;
             frames.push({
               id: `${analyzerId}-${idx++}`,
@@ -914,7 +932,7 @@ export function runSyntheticNativeDecoder(
               label: `${hex} ${rw === "read" ? "R" : "W"} ${ack ? "ACK" : "NACK"}`,
               row: 0,
               severity: ack ? "normal" : "warning",
-              fields: { address: addr, rw, ack, raw: byte },
+              fields: { ...detail, address: addr, hex, rw, ack, raw: byte },
             });
             expectAddr = false;
           } else {
@@ -929,14 +947,15 @@ export function runSyntheticNativeDecoder(
               frameType: "data",
               label: `${hex} ${ack ? "ACK" : "NACK"}`,
               row: 0,
-              severity: "normal",
-              fields: { value: byte, hex, ack },
+              severity: !ack && rw === "write" ? "warning" : "normal",
+              fields: { ...detail, value: byte, hex, ack, rw },
             });
           }
           bits = [];
         }
       }
     }
+    frames.sort((a,b) => a.startSample - b.startSample || a.row - b.row);
   }
 
   return { frames, elapsedMs: Number((performance.now() - t0).toFixed(2)) };
