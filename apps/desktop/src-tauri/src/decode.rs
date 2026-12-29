@@ -183,7 +183,7 @@ fn cache_get(cache: &Mutex<FrameCache>, key: &str) -> Option<Arc<Vec<DecodedFram
 fn cache_put(cache: &Mutex<FrameCache>, key: String, frames: &Arc<Vec<DecodedFrame>>) {
     // Inspection traces are intentionally ephemeral. This cache is sized by frame
     // count, so keeping even a few full wire traces can displace many summaries.
-    if frames.first().is_some_and(|frame| frame.fields.contains_key("can_trace")) {
+    if frames.iter().any(|f| f.fields.contains_key("can_trace") || f.fields.contains_key("uart_trace")) {
         return;
     }
     if let Ok(mut guard) = cache.lock() {
@@ -582,4 +582,57 @@ pub(crate) async fn inspect_can_frame(
     })
     .await
     .map_err(|e| format!("CAN inspection worker failed: {e}"))?
+}
+
+/// Inspect exactly one word on the selected line. The caller supplies the
+/// effective baud because a single word cannot establish a reliable estimate.
+pub(crate) fn inspect_uart_frame_core(
+    store: &CaptureStore,
+    decoders: &DecoderRegistry,
+    channel: usize,
+    mut options: BTreeMap<String, Value>,
+    start: u64,
+    end: u64,
+) -> Result<Option<Value>, String> {
+    if start >= end || end > store.sample_count() {
+        return Err("Invalid UART frame range".into());
+    }
+    options.insert("detail".into(), Value::from("bits"));
+    options.insert("auto_baud".into(), Value::from(false));
+    let request = DecodeRequest {
+        channels: BTreeMap::from([("rx".into(), channel)]),
+        options,
+        start_sample: Some(start),
+        end_sample: Some(end),
+    };
+    let mut frames = Vec::new();
+    let decoder = decoders.get("uart").ok_or("UART decoder unavailable")?;
+    let limit = request.unknown_option_keys(&decoder.meta()).len() + 1;
+    decoder.decode_stream(store, &request, &mut frames, DecodeControl::new().with_max_frames(limit))
+        .map_err(|e| e.to_string())?;
+    Ok(frames.into_iter()
+        .find(|f| f.start_sample == start && f.end_sample == end && f.fields.contains_key("uart_trace"))
+        .map(|mut f| {
+            f.fields.remove("direction");
+            Value::Object(f.fields.into_iter().collect())
+        }))
+}
+
+#[tauri::command]
+pub(crate) async fn inspect_uart_frame(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    channel: usize,
+    options: BTreeMap<String, Value>,
+    start: u64,
+    end: u64,
+) -> Result<Option<Value>, String> {
+    let session = state.get_session(&session_id)?;
+    let decoders = Arc::clone(&state.decoders);
+    tokio::task::spawn_blocking(move || {
+        let store = session.read().map_err(|_| "session lock poisoned".to_string())?;
+        inspect_uart_frame_core(&store, &decoders, channel, options, start, end)
+    })
+    .await
+    .map_err(|e| format!("UART inspection worker failed: {e}"))?
 }

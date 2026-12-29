@@ -20,7 +20,7 @@ import {
   type BackendDeviceInfo,
   type FirmwareRequiredPayload,
 } from "./backend/api";
-import { useSelectedCanTrace } from "./hooks/useSelectedCanTrace";
+import { useSelectedWireTrace } from "./hooks/useSelectedWireTrace";
 import { BottomWorkbench } from "./components/BottomWorkbench";
 import { CaptureRecoveryBanner } from "./components/CaptureRecoveryBanner";
 import { CloseTabConfirmModal } from "./components/CloseTabConfirmModal";
@@ -405,7 +405,7 @@ export function App() {
     : DEFAULT_TAB_UI;
   const channelFilter = activeTabUi.channelFilter;
   const selectedFrameId = activeTabUi.selectedFrameId;
-  const inspectedTab = useSelectedCanTrace(activeTab, selectedFrameId);
+  const inspectedTab = useSelectedWireTrace(activeTab, selectedFrameId);
   const activeJsAnalyzerId = activeTabUi.activeJsAnalyzerId;
   const activeGlitchIndex = activeTabUi.activeGlitchIndex;
   const workbenchFilterState = activeTabUi.workbenchFilterState;
@@ -1015,6 +1015,10 @@ export function App() {
     updateTab(tabId, (t) => addAnalyzer(t, newAn));
     setInspectorPanel("analyzers");
     setNewlyAddedAnalyzerId(newId);
+    if (kind === "uart" && channels.rx === undefined) {
+      notify("Select the UART data channel to start decoding.");
+      return;
+    }
     setDecodingAnalyzerId(newId);
 
     try {

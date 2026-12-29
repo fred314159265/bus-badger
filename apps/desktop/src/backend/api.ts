@@ -1710,3 +1710,13 @@ export function inspectCanFrame(
 ): Promise<Record<string, unknown> | null> {
   return invoke("inspect_can_frame", { sessionId, channels, options, start, end });
 }
+
+export function inspectUartFrame(
+  sessionId: string,
+  channel: number,
+  options: Record<string, unknown>,
+  start: number,
+  end: number
+): Promise<Record<string, unknown> | null> {
+  return invoke("inspect_uart_frame", { sessionId, channel, options, start, end });
+}

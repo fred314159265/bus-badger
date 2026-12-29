@@ -1,3 +1,4 @@
+import { drawUartTrace } from "./drawUartTrace";
 import { isTauriRuntime, queryBinsSync } from "../../backend/api";
 import {
   formatDuration,
@@ -552,7 +553,7 @@ function drawDecoderRow(
 
   const isCan = analyzer.decoderId === "can";
   const statusHeight = row.can?.statusHeight ?? 0;
-  const bitHeight = row.can?.bitHeight ?? 0;
+  const bitHeight = row.bitHeight ?? row.can?.bitHeight ?? 0;
   const bodyY = row.y + statusHeight;
   const bodyHeight = row.height - statusHeight;
   const pillH = bodyHeight - bitHeight - 5.5;
@@ -610,6 +611,8 @@ function drawDecoderRow(
     }
 
     const isSelected = f.id === selectedFrameId;
+    if (analyzer.decoderId === "uart" && f.fields.uart_trace &&
+        drawUartTrace(ctx, view, row, f, analyzer.radix, bitHeight)) continue;
     const canTrace = f.fields.can_trace !== undefined ? parseCanTrace(f.fields) : null;
     const drewTrace = canTrace && drawCanTraceFrame({
       ctx,
@@ -676,6 +679,11 @@ function drawDecoderRow(
       let textToDraw = full;
       if (isCan) {
         textToDraw = fitCanSummary(full, (label) => ctx.measureText(label).width <= innerW);
+      } else if (analyzer.decoderId === "uart" && f.severity !== "normal") {
+        const short = f.frameType === "break" ? "BREAK" : f.frameType === "truncated_frame"
+          ? "CUT" : f.frameType === "parity_error" ? "PAR" : f.frameType === "framing_error" ? "STOP" : "!";
+        const hex = typeof f.fields.hex === "string" ? " " + f.fields.hex : "";
+        textToDraw = [short + hex, short, "!"].find(s => ctx.measureText(s).width <= innerW) ?? "";
       } else if (ctx.measureText(textToDraw).width > innerW) {
         // Try compact domain-aware label before falling back to ellipsis
         const compact = full

@@ -592,49 +592,137 @@ export function runSyntheticNativeDecoder(
   const frames: DecodedFrame[] = [];
 
   if (decoderId === "uart") {
-    const rx = channels.rx ?? 0;
+    // The synthetic preview has no native timing estimator. Do not quietly
+    // decode at a stale manual rate when a session requests auto detection.
+    if (options.auto_baud) throw new Error("Auto baud requires the desktop app. Set a manual baud for browser preview.");
     const baud = Number(options.baud ?? options.baud_rate ?? 115200);
-    const bitSamples = cap.sampleRate / Math.max(1, baud);
-    const invert = Boolean(options.invert ?? false);
-    const plane = cap.planes[rx];
-    const edges = cap.edges[rx] ?? [];
-    if (plane) {
-      let nextAllowed = 0;
-      let idx = 0;
-      for (const e of edges) {
-        const startLevel = invert ? 1 : 0;
-        if (e.level !== startLevel || e.sample < nextAllowed) continue;
-        const start = e.sample;
-        let val = 0;
-        for (let b = 0; b < 8; b++) {
-          const samplePos = Math.round(start + (b + 1.5) * bitSamples);
-          const rawBit = samplePos < cap.sampleCount ? getBit(plane, samplePos) : 1;
-          const bit = invert ? (rawBit ^ 1) : rawBit;
-          if (bit) {
-            val |= 1 << b;
-          }
+    const width = cap.sampleRate / baud;
+    const count = Number(options.data_bits ?? 8);
+    const parity = String(options.parity ?? "none");
+    const stops = Number(options.stop_bits ?? 1);
+    const percent = Number(options.sample_point ?? 50);
+    const point = percent / 100;
+    const detailed = options.detail === "bits";
+    if (!Number.isFinite(width) || width < 2 || !Number.isInteger(count) || count < 5 || count > 9 ||
+        ![0.5, 1, 1.5, 2].includes(stops) || !Number.isInteger(percent) || !(point >= 0.1 && point <= 0.9) ||
+        !["none", "odd", "even", "ignore", "space", "mark"].includes(parity)) throw new Error("Invalid UART timing or format");
+    if (!cap.planes[channels.rx]) throw new Error("Select a valid UART RX / Data channel.");
+    const wires = [channels.rx];
+    if (channels.tx !== undefined) {
+      if (channels.tx === wires[0]) throw new Error("RX and TX must be different channels");
+      wires.push(channels.tx);
+    }
+    const duration = 1 + count + Number(parity !== "none") + stops;
+    const cursors = wires.map(() => ({ index: 0, next: 0, previous: -1, rejected: 0 }));
+    for (;;) {
+      const rx = cap.edges[wires[0]]?.[cursors[0].index];
+      const tx = wires.length > 1 ? cap.edges[wires[1]]?.[cursors[1].index] : undefined;
+      if (!rx && !tx) break;
+      const row = tx && (!rx || tx.sample < rx.sample) ? 1 : 0;
+      const c = cursors[row];
+      const wire = wires[row];
+      const edge = cap.edges[wire][c.index++];
+      const start = edge.sample;
+      const invert = Number(Boolean(row ? options.invert_tx : options.invert));
+      if (start < c.next || edge.level !== invert) continue;
+      const fields: Record<string, unknown> = {};
+      const bits: Record<string, unknown>[] = [];
+      const boundary = (n: number) => start + Math.round(n * width);
+      let offset = 0, last = start, missing = "";
+      const cell = (name: string, expected?: number, size = 1) => {
+        const start_sample = boundary(offset);
+        const end_sample = Math.min(cap.sampleCount, boundary(offset + size));
+        const sample = Math.min(boundary(offset + size) - 1, boundary(offset + size * point));
+        offset += size;
+        if (sample >= cap.sampleCount) {
+          if (!missing) missing = name;
+          return 0;
         }
-        const stopPos = Math.round(start + 9.5 * bitSamples);
-        const rawStop = stopPos < cap.sampleCount ? getBit(plane, stopPos) : 1;
-        const stopBit = invert ? (rawStop ^ 1) : rawStop;
-        const end = Math.round(start + 10 * bitSamples);
-        const hex = val.toString(16).toUpperCase().padStart(2, "0");
-        const ascii = val >= 0x20 && val <= 0x7e ? String.fromCharCode(val) : `0x${hex}`;
-        frames.push({
-          id: `${analyzerId}-${idx++}`,
-          analyzerId,
-          protocol: "UART",
-          layer: "ll",
-          startSample: start,
-          endSample: end,
-          frameType: stopBit === 1 ? "data" : "framing_error",
-          label: stopBit === 1 ? hex : `ERR ${hex}`,
-          row: 0,
-          severity: stopBit === 1 ? "normal" : "error",
-          fields: { value: val, hex: `0x${hex}`, ascii, framing_ok: stopBit === 1 },
-        });
-        nextAllowed = end - Math.floor(bitSamples * 0.25);
+        last = sample;
+        const value = getBit(cap.planes[wire], sample) ^ invert;
+        if (detailed && frames.length < 512) {
+          const issue = expected === undefined || value === expected ? undefined
+            : name === "Parity" ? "Parity mismatch" : "Invalid stop bit";
+          bits.push({ name, value, start_sample, end_sample, sample, expected, issue });
+        }
+        return value;
+      };
+      const previous = frames[c.previous];
+      if (previous?.endSample === cap.sampleCount) continue;
+      if (cell("Start", 0)) { c.rejected++; continue; }
+      if (missing && (!detailed || (previous && start < previous.endSample))) continue;
+      // Once the start is sampled, it ends the preceding stop on this wire,
+      // even when the capture cuts off the rest of the new word.
+      if (previous && start < previous.endSample) {
+        previous.endSample = start;
+        const trace = previous.fields.uart_trace as { bits: { end_sample: number }[] } | undefined;
+        const stop = trace?.bits.at(-1);
+        if (stop) stop.end_sample = start;
       }
+      const held = (cap.edges[wire][c.index]?.sample ?? cap.sampleCount) - start;
+      let end = Math.min(cap.sampleCount, boundary(duration));
+      let frameType = "data", label = "";
+      if (missing) {
+        frameType = "truncated_frame";
+        label = "Incomplete UART start";
+        fields.missing = missing;
+        c.next = cap.sampleCount;
+      } else if (held >= width * duration) {
+        frameType = "break";
+        label = "BREAK";
+        end = c.next = start + held;
+        fields.duration_bits = Math.round(held / width * 10) / 10;
+        fields.duration_samples = held;
+      } else {
+        let value = 0, odd = 0;
+        for (let i = 0; i < count; i++) {
+          const index = options.bit_order === "msb" ? count - 1 - i : i;
+          const bit = cell("D" + index);
+          value |= bit << index;
+          odd ^= bit;
+        }
+        const expected = ({ odd: odd ^ 1, even: odd, mark: 1, space: 0 } as Record<string, number>)[parity];
+        const received = parity === "none" ? undefined : cell("Parity", expected);
+        const parity_ok = expected === undefined || received === expected;
+        let framing_ok = true;
+        for (let i = 0; i < stops; i++) {
+          const size = Math.min(1, stops - i);
+          if (!cell(size < 1 ? "Stop ½" : i ? "Stop 2" : "Stop", 1, size)) framing_ok = false;
+        }
+        c.next = missing ? cap.sampleCount : framing_ok ? last + 1 : end;
+        if (missing) {
+          if (!detailed) continue;
+          fields.missing = missing;
+          label = "Incomplete UART word";
+          frameType = "truncated_frame";
+        } else {
+          frameType = !framing_ok ? "framing_error" : !parity_ok ? "parity_error" : "data";
+          const hex = "0x" + value.toString(16).toUpperCase().padStart(2, "0");
+          const ascii = value >= 32 && value < 127 ? String.fromCharCode(value) : hex;
+          Object.assign(fields, { value, hex, ascii, framing_ok, parity_ok });
+          if (detailed && received !== undefined) fields.parity_received = received;
+          if (detailed && expected !== undefined) fields.parity_expected = expected;
+          label = hex;
+        }
+        if (detailed) {
+          if (frames.length < 512) fields.uart_trace = { bits };
+          else fields.uart_trace_omitted = true;
+        }
+      }
+      const direction = row ? "TX" : "RX";
+      if (wires.length > 1 || detailed) fields.direction = direction;
+      if (detailed) {
+        fields.baud = baud;
+        if (previous) fields.gap_samples = start - previous.endSample;
+        const prev = frames.at(-1);
+        if (prev && prev.row !== row && prev.endSample <= start) fields.turnaround_samples = start - prev.endSample;
+        if (c.rejected) fields.rejected_starts = c.rejected;
+      }
+      c.rejected = 0;
+      c.previous = frames.length;
+      frames.push({ id: analyzerId + "-" + frames.length, analyzerId, protocol: "UART", layer: "ll",
+        startSample: start, endSample: end, frameType, label: wires.length > 1 ? direction + " " + label : label,
+        row, fields, severity: frameType === "data" ? "normal" : frameType.endsWith("error") ? "error" : "warning" });
     }
   } else if (decoderId === "spi") {
     const clk = channels.clk ?? 1;

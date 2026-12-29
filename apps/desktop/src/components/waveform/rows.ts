@@ -1,5 +1,5 @@
 import type { AnalyzerInstance, BusGroup, CaptureTab, ChannelConfig } from "../../types/studio";
-import { canLayout, type CanLayout } from "./canLayout";
+import { VALUE_HEIGHT, canLayout, type CanLayout } from "./canLayout";
 
 export type RenderRow =
   | { kind: "group"; group: BusGroup; height: number; y: number }
@@ -9,6 +9,7 @@ export type RenderRow =
       analyzer: AnalyzerInstance;
       rowIndex: number;
       can?: CanLayout;
+      bitHeight?: number;
       label: string;
       groupColor: string | null;
       height: number;
@@ -19,6 +20,11 @@ export type ChannelRow = Extract<RenderRow, { kind: "channel" }>;
 export type DecoderRow = Extract<RenderRow, { kind: "decoder" }>;
 
 export const isChannelRow = (row: RenderRow): row is ChannelRow => row.kind === "channel";
+
+function decoderLabels(a: AnalyzerInstance) {
+  if (a.decoderId === "uart" && a.channels.tx !== undefined) return [a.name + " RX", a.name + " TX"];
+  return a.rowLabels.length > 0 ? a.rowLabels : [a.name];
+}
 
 const GROUP_ROW_HEIGHT = 22;
 
@@ -81,14 +87,17 @@ export function buildRows(
     }
 
     for (const a of ordered) {
-      const labels = a.rowLabels.length > 0 ? a.rowLabels : [a.name];
+      const uart = a.decoderId === "uart";
+      const labels = decoderLabels(a);
       const can = a.decoderId === "can" ? canLayout(a) : undefined;
+      const bitHeight = uart && a.options.detail === "bits" ? VALUE_HEIGHT : can?.bitHeight ?? 0;
       labels.forEach((lbl, rIdx) => {
-        const height = decRowH + (can ? can.bitHeight + can.statusHeight : 0);
+        const height = decRowH + bitHeight + (can?.statusHeight ?? 0);
         out.push({
           kind: "decoder",
           analyzer: a,
           can,
+          bitHeight,
           rowIndex: rIdx,
           label: lbl,
           groupColor,
@@ -114,7 +123,7 @@ export function buildRows(
           (a) =>
             a.name.toLowerCase().includes(q) ||
             a.decoderId.toLowerCase().includes(q) ||
-            a.rowLabels.some((lbl) => lbl.toLowerCase().includes(q))
+            decoderLabels(a).some((lbl) => lbl.toLowerCase().includes(q))
         )
       : grpAnalyzers;
     if (!q) {
